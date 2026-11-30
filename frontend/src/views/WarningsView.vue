@@ -396,7 +396,7 @@ function onDrawerVisible(visible: boolean): void {
               <div>
                 <div class="empty-hero__title">{{ emptyTitle }}</div>
                 <div v-if="!loadError && !loading && !filtersActive" class="empty-hero__desc">现场预警和演练预警生成后会出现在此处。</div>
-                <router-link v-if="!loadError && !loading && !filtersActive" class="empty-hero__action" to="/monitor">查看监测 →</router-link>
+                <router-link v-if="!loadError && !loading && !filtersActive" class="empty-hero__action" to="/dashboard#monitor">查看监测 →</router-link>
               </div>
             </div>
           </template>
@@ -486,6 +486,9 @@ function onDrawerVisible(visible: boolean): void {
           <!-- 助手页的「解释一条预警」要 wrn_ 编号，此前整个界面没有一处显示它，
                那条芯片点下去只能得到"缺少预警编号"。编号得在能读到它的地方。 -->
           <a-descriptions-item label="预警标识">{{ current.warning_id }}</a-descriptions-item>
+          <a-descriptions-item label="数据证据">
+            <RouterLink :to="{ path: '/data-processing', query: { warning: current.warning_id } }">查看关联数据与处理回执</RouterLink>
+          </a-descriptions-item>
           <a-descriptions-item label="标题">{{ current.title_zh }}</a-descriptions-item>
           <a-descriptions-item label="中文正文">{{ current.body_zh }}</a-descriptions-item>
           <a-descriptions-item label="藏文正文">
@@ -550,7 +553,13 @@ function onDrawerVisible(visible: boolean): void {
           :pagination="false"
           size="small"
           :scroll="compact ? { x: 540 } : undefined"
-        />
+        >
+          <template #bodyCell="{ column, record }">
+            <RouterLink v-if="column.key === 'task_unit_id'"
+              :to="{ path: '/data-processing', query: { task: record.task_unit_id } }">{{ record.task_unit_id }}</RouterLink>
+            <template v-else>{{ record[column.dataIndex] }}</template>
+          </template>
+        </a-table>
       </template>
     </a-drawer>
   </div>
@@ -568,6 +577,11 @@ function onDrawerVisible(visible: boolean): void {
   --warning-glow: var(--aeg-color-command-glow);
   font-variant-numeric: tabular-nums;
 }
+html[data-theme='dark'] .warnings-page {
+  --warning-line: var(--aeg-color-border-surface);
+  --warning-panel: var(--aeg-color-overview-panel);
+  --warning-raised: var(--aeg-color-overview-tile);
+}
 .warnings-board {
   display: grid;
   grid-template-columns: minmax(224px, 19.5fr) minmax(0, 80.5fr);
@@ -581,7 +595,7 @@ function onDrawerVisible(visible: boolean): void {
   border-radius: var(--aeg-radius-lg);
   background:
     radial-gradient(ellipse at 12% -12%, var(--warning-glow), transparent 61%) padding-box,
-    linear-gradient(155deg, var(--warning-panel), var(--warning-deep) 68%, var(--warning-panel)) padding-box,
+    linear-gradient(155deg, var(--warning-panel), color-mix(in srgb, var(--warning-panel) 82%, var(--warning-deep)) 68%, var(--warning-panel)) padding-box,
     linear-gradient(140deg, var(--warning-card-edge), var(--warning-line) 42%, color-mix(in srgb, var(--warning-accent) 42%, var(--warning-line))) border-box;
 }
 .warnings-ledger {

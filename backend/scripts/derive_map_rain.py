@@ -8,26 +8,22 @@ import math
 from itertools import pairwise
 from pathlib import Path
 
-from derive_precip_station_daily import (
-    _LAT_NAMES,
-    _LON_NAMES,
-    _coord_name,
-    _date_decoder,
-    _find_precip_variable,
-    _require_xarray,
-)
+if __package__:
+    from . import derive_precip_station_daily as precip
+else:
+    import derive_precip_station_daily as precip
 
 DEFAULT_DATA = Path(__file__).resolve().parents[1] / "data" / "precip"
 
 
 def extract(path: Path) -> dict:
-    xr = _require_xarray()
+    xr = precip._require_xarray()
     with xr.open_dataset(path) as ds:
-        lat_name = _coord_name(ds, _LAT_NAMES)
-        lon_name = _coord_name(ds, _LON_NAMES)
+        lat_name = precip._coord_name(ds, precip._LAT_NAMES)
+        lon_name = precip._coord_name(ds, precip._LON_NAMES)
         if lat_name is None or lon_name is None:
             raise ValueError("源文件缺少经纬度轴")
-        field = ds[_find_precip_variable(ds)].sortby([lat_name, lon_name])
+        field = ds[precip._find_precip_variable(ds)].sortby([lat_name, lon_name])
         field = field.sel({lat_name: slice(27.9, 28.7), lon_name: slice(84.9, 85.9)})
         field = field.transpose("time", lat_name, lon_name)
         lats = [round(float(value), 4) for value in field[lat_name].values]
@@ -40,7 +36,7 @@ def extract(path: Path) -> dict:
             if spacing <= 0 or any(abs(b - a - spacing) > 0.0002 for a, b in pairwise(axis)):
                 raise ValueError("源文件网格轴间隔不一致")
 
-        decode = _date_decoder(ds)
+        decode = precip._date_decoder(ds)
         frames = []
         for index, array in enumerate(field.values):
             end = decode(index)
@@ -75,7 +71,7 @@ def main() -> None:
             continue
         target = args.out / (path.stem.rsplit("_", 1)[1] + ".json")
         temporary = target.with_suffix(".tmp")
-        temporary.write_text(json.dumps(archive, separators=(",", ":"), allow_nan=False), encoding="utf-8")
+        temporary.write_text(json.dumps(archive, separators=(",", ":"), allow_nan=False), encoding="utf-8", newline="\n")
         temporary.replace(target)
         written += 1
         print(f"{target.name}: {len(archive['frames'])} 个日雨量帧")

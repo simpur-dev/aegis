@@ -58,7 +58,7 @@ html {
 /* —— 卡片：白卡 + 细描边 + 微妙投影（Arco/Linear 那一档，不是玻璃）——
      悬停只加深投影与描边，不再 translateY：卡片里常嵌表格与地图，位移会让浮层锚点抖一下。 */
 body .ant-card {
-  border: 1px solid var(--aeg-color-border);
+  border: 1px solid var(--aeg-color-border-surface);
   border-radius: var(--aeg-radius-lg);
   background: var(--aeg-color-card);
   box-shadow: var(--aeg-shadow-sm);
@@ -66,8 +66,11 @@ body .ant-card {
     box-shadow var(--aeg-motion-base) ease,
     border-color var(--aeg-motion-base) ease;
 }
+html:where([data-theme='dark']) body .ant-card {
+  background: var(--aeg-color-overview-panel);
+}
 body .ant-card-hoverable:hover {
-  border-color: var(--aeg-color-border-strong);
+  border-color: color-mix(in srgb, var(--aeg-color-brand-hover) 32%, var(--aeg-color-border-surface));
   box-shadow: var(--aeg-shadow-md);
 }
 

@@ -15,7 +15,7 @@ import httpx
 from pydantic import BaseModel
 
 from aegis.config import Settings
-from aegis.connectors.precip_hourly import MAX_HOURLY_MM, _parse_utc
+from aegis.domain.precipitation import MAX_HOURLY_MM, parse_openmeteo_hour
 
 FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
 GYIRONG_POINTS = (
@@ -97,7 +97,7 @@ def _rain(rain: Any, showers: Any) -> float | None:
 
 def parse_weather_point(point_id: str, payload: dict, now: datetime) -> WeatherPoint | None:
     current = payload.get("current") or {}
-    valid_at = _parse_utc(str(current.get("time", "")))
+    valid_at = parse_openmeteo_hour(str(current.get("time", "")))
     interval = _number(current.get("interval"), minimum=60, maximum=3600)
     if valid_at is None or interval is None or not now - timedelta(minutes=90) <= valid_at <= now + timedelta(minutes=15):
         return None
@@ -106,7 +106,7 @@ def parse_weather_point(point_id: str, payload: dict, now: datetime) -> WeatherP
     hourly = payload.get("hourly") or {}
     forecast = []
     for time, rain, showers in zip(hourly.get("time") or [], hourly.get("rain") or [], hourly.get("showers") or [], strict=False):
-        end = _parse_utc(str(time))
+        end = parse_openmeteo_hour(str(time))
         if end is not None and valid_at < end <= valid_at + timedelta(hours=6):
             forecast.append(ForecastHour(end=end, rain_mm=_rain(rain, showers)))
     return WeatherPoint(
@@ -150,22 +150,28 @@ class MapWeather:
 
     async def _fetch(self) -> list[WeatherPoint]:
         async with httpx.AsyncClient(timeout=6) as client:
-            response = await client.get(FORECAST_URL, params={
-                "latitude": ",".join(str(lat) for _, _, lat in GYIRONG_POINTS),
-                "longitude": ",".join(str(lon) for _, lon, _ in GYIRONG_POINTS),
-                "current": "temperature_2m,weather_code,is_day,rain,showers,wind_speed_10m",
-                "hourly": "rain,showers",
-                "forecast_hours": "7",
-                "cell_selection": "nearest",
-                "timezone": "GMT",
-            })
+            response = await client.get(
+                FORECAST_URL,
+                params={
+                    "latitude": ",".join(str(lat) for _, _, lat in GYIRONG_POINTS),
+                    "longitude": ",".join(str(lon) for _, lon, _ in GYIRONG_POINTS),
+                    "current": "temperature_2m,weather_code,is_day,rain,showers,wind_speed_10m",
+                    "hourly": "rain,showers",
+                    "forecast_hours": "7",
+                    "cell_selection": "nearest",
+                    "timezone": "GMT",
+                },
+            )
             response.raise_for_status()
             payload = response.json()
         if not isinstance(payload, list) or len(payload) != len(GYIRONG_POINTS):
             return []
         now = datetime.now(UTC)
-        return [point for (point_id, _, _), row in zip(GYIRONG_POINTS, payload, strict=True)
-                if isinstance(row, dict) and (point := parse_weather_point(point_id, row, now)) is not None]
+        return [
+            point
+            for (point_id, _, _), row in zip(GYIRONG_POINTS, payload, strict=True)
+            if isinstance(row, dict) and (point := parse_weather_point(point_id, row, now)) is not None
+        ]
 
 
 def _data_root(settings: Settings) -> Path:
@@ -213,7 +219,7 @@ def _read_hourly(stations: Path, hourly: Path, stations_mtime: int, hourly_mtime
             raise ValueError("小时降水文件缺少必要列")
         series: dict[datetime, dict[str, float | None]] = {}
         for row in reader:
-            end = _parse_utc(row.get("datetime_utc") or "")
+            end = parse_openmeteo_hour(row.get("datetime_utc") or "")
             station = row.get("station_id") or ""
             if end is not None and station in points:
                 series.setdefault(end.astimezone(UTC), {})[station] = _number(row.get("precip_mm_h"), maximum=MAX_HOURLY_MM)

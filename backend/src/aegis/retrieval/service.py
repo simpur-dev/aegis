@@ -230,6 +230,7 @@ class HybridRetrievalService:
         if default_budget_ms <= 0:
             raise RetrievalArgumentError("default_budget_ms 必须为正", detail={"default_budget_ms": default_budget_ms})
         self._embedder = embedder
+        self.dataset_index: HybridIndex | None = None
         self._lexicon = lexicon
         self._conn = conn
         self._acquire = acquire
@@ -311,7 +312,7 @@ class HybridRetrievalService:
             degradations.append(
                 Degradation(leg=LEG_DENSE, reason="未注入连接（conn/acquire）也没有外部索引，密集腿跳过", outcome=_OUTCOME_SKIPPED)
             )
-        if self._index is not None or not self._lexicon.is_empty:
+        if self._index is not None or not self._lexicon.is_empty or self.dataset_index is not None:
             legs.append(LEG_LEXICAL)
             jobs.append(lambda: self._lexical_leg(query))
         else:
@@ -399,49 +400,62 @@ class HybridRetrievalService:
         """密集腿：query -> 嵌入（工作线程）-> 向量 top-k（外部索引或 pgvector）。"""
         # 先嵌入再借连接：CPU 推理可能跑几百毫秒，握着池里的连接等推理等于白占协同链路的槽位。
         embedding = await asyncio.to_thread(embed_one, self._embedder, query.text)
+        limit = query.candidate_k(self._candidate_multiplier)
         if self._index is not None:
             rows = await self._index.dense_topk(
                 embedding,
                 limit=query.candidate_k(self._candidate_multiplier),
                 filter=_index_filter(query),
             )
-            return [_Candidate.from_row(LEG_DENSE, row) for row in rows]
-        async with self._connection() as conn:
-            hits = await search_top_k(
-                conn,
-                embedding,
-                k=query.candidate_k(self._candidate_multiplier),
-                hazard_type=query.hazard_type,
-                region_code=query.region_code,
-                since=query.since,
-                until=query.until,
-                score_threshold=query.score_threshold,
-            )
-        return [_Candidate.from_hit(hit) for hit in hits]
+            legacy = [_Candidate.from_row(LEG_DENSE, row) for row in rows]
+        else:
+            async with self._connection() as conn:
+                hits = await search_top_k(
+                    conn,
+                    embedding,
+                    k=limit,
+                    hazard_type=query.hazard_type,
+                    region_code=query.region_code,
+                    since=query.since,
+                    until=query.until,
+                    score_threshold=query.score_threshold,
+                )
+            legacy = [_Candidate.from_hit(hit) for hit in hits]
+        if self.dataset_index is None:
+            return legacy
+        extra = await self.dataset_index.dense_topk(embedding, limit=limit, filter=_index_filter(query))
+        return sorted((*legacy, *(_Candidate.from_row(LEG_DENSE, row) for row in extra)), key=lambda item: (-item.score, item.doc_id))[
+            :limit
+        ]
 
     async def _lexical_leg(self, query: RetrievalQuery) -> Sequence[_Candidate]:
         """词法腿：外部索引按引擎自己的相关性打分，否则进程内 BM25；过滤语义两边一致。"""
+        limit = query.candidate_k(self._candidate_multiplier)
+        candidates: list[_Candidate] = []
         if self._index is not None:
             rows = await self._index.lexical_topk(
                 query.text,
-                limit=query.candidate_k(self._candidate_multiplier),
+                limit=limit,
                 filter=_index_filter(query),
             )
-            return [_Candidate.from_row(LEG_LEXICAL, row) for row in rows]
-        if self._lexicon.is_empty:
-            return ()
-        hits = await asyncio.to_thread(
-            rank,
-            self._lexicon,
-            query.text,
-            k=query.candidate_k(self._candidate_multiplier),
-            where=_filter_for(query),
-        )
-        candidates: list[_Candidate] = []
-        for hit in hits:
-            doc = self._lexicon.get(hit.doc_id)
-            if doc is not None:
-                candidates.append(_Candidate.from_doc(doc, hit.score))
+            candidates.extend(_Candidate.from_row(LEG_LEXICAL, row) for row in rows)
+        elif not self._lexicon.is_empty:
+            hits = await asyncio.to_thread(rank, self._lexicon, query.text, k=limit, where=_filter_for(query))
+            for hit in hits:
+                doc = self._lexicon.get(hit.doc_id)
+                if doc is not None:
+                    candidates.append(_Candidate.from_doc(doc, hit.score))
+        if self.dataset_index is not None:
+            # BM25 and PostgreSQL text ranks have different scales. Interleave the two rankings.
+            extra = await self.dataset_index.lexical_topk(query.text, limit=limit, filter=_index_filter(query))
+            from itertools import zip_longest
+
+            return [
+                item
+                for pair in zip_longest(candidates, (_Candidate.from_row(LEG_LEXICAL, row) for row in extra))
+                for item in pair
+                if item is not None
+            ][:limit]
         return candidates
 
     @asynccontextmanager

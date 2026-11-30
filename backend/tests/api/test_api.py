@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import AsyncIterator
 from datetime import timedelta
 from typing import Any
@@ -69,6 +70,39 @@ class TestOpsEndpoints:
         body = response.json()
         assert body["status"] == "ok"
         assert body["contract"] == "agent_message.v1"
+
+    async def test_rain_tool_runs_and_exports_with_memory_backend(self, client: httpx.AsyncClient) -> None:
+        root = "/api/v1/datasets"
+        catalog = (await client.get(root)).raise_for_status().json()
+        assert catalog["storage"] == "memory"
+        daily = next(item for item in catalog["items"] if item["id"] == "precip-daily")
+        request = {
+            "tool": "rain-summary",
+            "version": daily["version"],
+            "region_code": "540121",
+            "date_from": "2020-01-01",
+            "date_to": "2020-01-03",
+        }
+        path = root + "/precip-daily/tools"
+        preview = (await client.post(path, json=request)).raise_for_status().json()
+        assert preview["counts"]["kept"] == 3
+        assert preview["produced"] == 1
+        summary = preview["output_preview"][0]
+        assert summary["station_id"] == "PR-540121-01"
+        assert summary["aggregation"] == "24h" and summary["valid"] == 3
+        download = (await client.post(path, params={"download": True}, json=request)).raise_for_status()
+        assert download.headers["content-type"] == "application/x-ndjson"
+        assert [json.loads(row) for row in download.text.splitlines()] == [summary]
+        assert preview["counts"]["date"] > 0
+        assert preview["counts"]["region"] > 0
+        calls = {(fn["library"], fn["name"]) for step in preview["steps"] for fn in step["functions"]}
+        assert {("csv", "DictReader"), ("datetime", "date.fromisoformat"), ("statistics", "fmean")} <= calls
+        assert ("json", "dumps") not in calls
+        assert preview["samples"][0]["status"] == "kept"
+        assert (await client.post(path, json={**request, "source": "../unregistered.csv"})).status_code == 422
+        assert (await client.post(path, json={**request, "tool": "event-filter"})).status_code == 422
+        assert (await client.post(path, json={**request, "deduplicate": False})).status_code == 422
+        assert (await client.post(path, json={**request, "version": "0" * 20})).status_code == 422
 
     async def test_model_cards_endpoint_reports_real_config_without_fabricated_scores(
         self, client: httpx.AsyncClient, container: PlatformContainer

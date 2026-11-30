@@ -94,7 +94,7 @@ class FeedbackAgent(AgentKit):
             "decided_by": "agent" if is_llm else "local",
         }
 
-        if self.memory is not None:
+        if self.memory is not None and not payload.get("historical_replay"):
             try:
                 await self.memory.write_shared(
                     kind="lesson",

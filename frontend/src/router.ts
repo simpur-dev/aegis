@@ -30,24 +30,23 @@ export const WORKSPACES = [
       { to: '/warnings', label: '告警与任务' },
     ],
   },
-  { key: 'research', label: '多智能体研究', short: '研究', to: '/workflow' },
+  {
+    key: 'research', label: '多智能体研究', short: '研究', to: '/workflow',
+    pages: [
+      { to: '/workflow', label: '流程编排' },
+      { to: '/metrics', label: '指标量测' },
+    ],
+  },
   {
     key: 'data',
     label: '数据处理',
     short: '数据',
     to: '/data-processing',
-    pages: [
-      { to: '/data-processing', label: '处理流水线' },
-      { to: '/monitor', label: '监测数据' },
-      { to: '/metrics', label: '指标量测' },
-    ],
   },
   { key: 'assistant', label: '助手', short: '助手', to: '/assistant' },
 ] as const satisfies readonly Workspace[]
 
 export function workspaceFor(route: { name?: unknown; hash: string; meta: { workspace?: WorkspaceKey } }): Workspace {
-  // 同一监测页面保留演练深链接，演练仍属于值班处置。
-  if (route.name === 'monitor' && route.hash === '#drill') return WORKSPACES[0]
   return WORKSPACES.find((workspace) => workspace.key === route.meta.workspace) ?? WORKSPACES[0]
 }
 
@@ -70,7 +69,7 @@ const routes: RouteRecordRaw[] = [
     path: '/monitor',
     name: 'monitor',
     component: () => import('./views/MonitorView.vue'),
-    meta: { title: '监测数据', workspace: 'data' },
+    meta: { title: '监测数据', workspace: 'duty' },
   },
   {
     path: '/warnings',
@@ -82,7 +81,7 @@ const routes: RouteRecordRaw[] = [
     path: '/map',
     name: 'map',
     component: () => import('./views/MapView.vue'),
-    meta: { title: '一张图', workspace: 'duty' },
+    meta: { title: '区域风险地图', workspace: 'duty' },
   },
   {
     path: '/workflow',
@@ -94,7 +93,7 @@ const routes: RouteRecordRaw[] = [
     path: '/metrics',
     name: 'metrics',
     component: () => import('./views/MetricsView.vue'),
-    meta: { title: '指标量测', workspace: 'data' },
+    meta: { title: '指标量测', workspace: 'research' },
   },
   {
     path: '/simulation',
@@ -113,6 +112,13 @@ const routes: RouteRecordRaw[] = [
 export const router = createRouter({
   history: createWebHistory(),
   routes,
+})
+
+router.beforeEach((to) => {
+  if (to.name === 'monitor' && to.hash !== '#drill') {
+    return { name: 'dashboard', hash: '#monitor', query: to.query }
+  }
+  return true
 })
 
 router.afterEach((to) => {

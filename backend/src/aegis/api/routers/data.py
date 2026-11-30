@@ -10,9 +10,10 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from aegis.api.deps import get_container
-from aegis.connectors.trace import RoundDetail, RoundList
+from aegis.connectors.trace import RoundDetail, RoundList, RoundSummary
 from aegis.container import PlatformContainer
 from aegis.persistence import geo
+from aegis.services.case_rain import CaseRainArchive, case_rain
 from aegis.services.map_weather import CurrentMapWeather, MapWeather, RainArchive, RainCatalog, rain_catalog, rain_daily, rain_hourly
 from aegis.storage.store import geo_query_port
 
@@ -80,6 +81,10 @@ def build_router() -> APIRouter:
     def map_rain_hourly(ctn: PlatformContainer = Depends(get_container)) -> RainArchive:
         return read_archive(rain_hourly, ctn.settings)
 
+    @router.get("/api/v1/map/rain/case/gyirong", tags=["data"])
+    def map_case_rain(ctn: PlatformContainer = Depends(get_container)) -> CaseRainArchive:
+        return case_rain(ctn.settings)
+
     @router.get("/api/v1/map/rain/daily/{year}", tags=["data"])
     def map_rain_daily(year: int, ctn: PlatformContainer = Depends(get_container)) -> RainArchive:
         return read_archive(rain_daily, ctn.settings, year)
@@ -99,7 +104,15 @@ def build_router() -> APIRouter:
         limit: int = Query(default=24, ge=1, le=120),
     ) -> RoundList:
         """最近的实际遥测摄取轮次，按完成时间从新到旧。"""
-        return ctn.ingest.recent_rounds(limit)
+        current = ctn.ingest.recent_rounds(limit)
+        if len(current.items) < limit:
+            existing = {row.id for row in current.items}
+            for detail in await ctn.datasets.telemetry_history(limit):
+                if detail.id not in existing:
+                    current.items.append(RoundSummary.model_validate(detail, from_attributes=True))
+            current.items.sort(key=lambda row: row.started_at, reverse=True)
+            current.items = current.items[:limit]
+        return current
 
     @router.get("/api/v1/telemetry/processing/{round_id}", tags=["data"])
     async def processing_round(
@@ -109,7 +122,10 @@ def build_router() -> APIRouter:
         """指定摄取轮次的拉取、规范化、写入、投递及分析记录。"""
         detail = ctn.ingest.round_detail(round_id)
         if detail is None:
-            raise HTTPException(status_code=404, detail="摄取批次已移出当前进程的记录窗口，或批次不存在")
+            archived = await ctn.datasets.telemetry_history(1, batch_id=round_id)
+            if not archived:
+                raise HTTPException(status_code=404, detail="找不到摄取批次")
+            detail = archived[0]
         return detail
 
     @router.get("/api/v1/stations", tags=["data"])
@@ -256,12 +272,16 @@ def build_router() -> APIRouter:
     ) -> dict[str, Any]:
         """区域级站点画像：静态孕灾属性（坡度/流域面积/坝高等），不含动态触发量。"""
         rows = await ctn.store.list_site_profiles(region_code=region_code, limit=limit)
+        if not ctn.datasets.research:
+            rows = [visible for row in rows if (visible := row.operational_view()) is not None]
         return {"count": len(rows), "items": [r.model_dump(mode="json") for r in rows]}
 
     @router.get("/api/v1/site-profiles/{region_code}", tags=["data"])
     async def get_site_profile(region_code: str, ctn: PlatformContainer = Depends(get_container)) -> dict[str, Any]:
         """按区划读单个画像；没有就明确 404，不返回空对象让人误以为"属性为空"。"""
         profile = await ctn.store.get_site_profile(region_code)
+        if profile is not None and not ctn.datasets.research:
+            profile = profile.operational_view()
         if profile is None:
             raise HTTPException(
                 status_code=404,

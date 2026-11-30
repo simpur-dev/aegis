@@ -17,7 +17,7 @@
 import { message } from 'ant-design-vue'
 import {
   ApartmentOutlined, BellOutlined, DownOutlined, LockOutlined, PlayCircleOutlined, RightOutlined,
-  SearchOutlined, SendOutlined, ToolOutlined, UploadOutlined,
+  SearchOutlined, SendOutlined, SettingOutlined, ThunderboltOutlined, ToolOutlined, UploadOutlined, UserOutlined,
 } from '@ant-design/icons-vue'
 import { useMediaQuery } from '@vueuse/core'
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, useId, watch } from 'vue'
@@ -56,11 +56,18 @@ const { turns, mainFrames, quietFrames, collapseQuiet } = useConversationModel(f
 
 const reportOpen = ref(false)
 const composerBox = ref<HTMLElement | null>(null)
+const contextOpen = ref(false)
+const showShortcuts = ref(false)
+const replacementExample = ref('')
+const hasConversation = computed(() => frames.value.length > 0 || streaming.value)
+const contextId = useId()
+const shortcutsId = useId()
 
 // 抽屉「会话优先」：告警/处置收进两枚图标，点开才占空间，一次只开一块
 const dockPane = ref<'alerts' | 'handling' | null>(null)
 const panelRoot = ref<HTMLElement | null>(null)
 const pendingAlertsOnly = ref(false)
+const dockPaneId = useId()
 const { openCards, refresh: refreshAlerts } = useAlerts()
 const { detail: handlingDetail, refresh: refreshHandling } = useHandlingSpace()
 const dockAlertCount = computed(() => openCards.value.length)
@@ -74,6 +81,14 @@ async function showPendingAlerts(): Promise<void> {
   if (compact.value) dockPane.value = 'alerts'
   await nextTick()
   panelRoot.value?.querySelector<HTMLElement>('[data-testid="alert-stack"]')?.focus()
+}
+async function showSeatSetup(): Promise<void> {
+  if (compact.value) dockPane.value = 'alerts'
+  await nextTick()
+  const alerts = panelRoot.value?.querySelector<HTMLElement>('[data-testid="alert-stack"]')
+  const input = alerts?.querySelector<HTMLInputElement>('[data-testid="alert-seat"]:not(:disabled)')
+  const target = input ?? alerts
+  target?.focus()
 }
 defineExpose({ showPendingAlerts })
 /** Esc 先收展开层、再按才关抽屉：capture 阶段拦在 AssistantDock 的 bubble 监听之前。 */
@@ -124,8 +139,44 @@ const progressText = computed(() => {
 /** 点建议条只填句子、不代发：发不发仍是值班员的决定，这里任何时候都不替人按下发送。 */
 function useExample(spec: ActionSpecDto): void {
   if (spec.example === '') return
-  draft.value = spec.example
+  if (draft.value.trim() && draft.value !== spec.example) {
+    replacementExample.value = spec.example
+    return
+  }
+  applyExample(spec.example)
+}
+
+function applyExample(example: string): void {
+  draft.value = example
+  replacementExample.value = ''
+  showShortcuts.value = false
   composerBox.value?.querySelector('textarea')?.focus({ preventScroll: true })
+}
+
+async function toggleShortcuts(): Promise<void> {
+  showShortcuts.value = !showShortcuts.value
+  if (!showShortcuts.value) return
+  dockPane.value = null
+  await nextTick()
+  const actions = panelRoot.value?.querySelector<HTMLElement>(`[id="${shortcutsId}"]`)
+  const firstAction = actions?.querySelector<HTMLButtonElement>('.quick-task:not(:disabled)')
+    ?? actions?.querySelector<HTMLButtonElement>('button:not(:disabled)')
+  firstAction?.focus()
+}
+
+const reporterInvalid = computed(() => {
+  const length = reporter.value.trim().length
+  return length > 0 && (length < CHAT_LIMITS.reporter.min || length > CHAT_LIMITS.reporter.max)
+})
+const regionInvalid = computed(() => Boolean(regionCode.value.trim()) && !CHAT_LIMITS.region_code.pattern.test(regionCode.value.trim()))
+
+function submitPrompt(): void {
+  replacementExample.value = ''
+  showShortcuts.value = false
+  dockPane.value = null
+  if (reporterInvalid.value || regionInvalid.value) contextOpen.value = true
+  followsLatest.value = true
+  void send()
 }
 
 const catalogId = useId()
@@ -181,13 +232,13 @@ function onMessageKeydown(event: KeyboardEvent): void {
   // keyCode 229 是旧 Safari 在合成期给的同一个信号。
   if (event.isComposing || event.keyCode === 229) return
   // 只有 Enter 才是"发送"：以前这里漏了键名判断，打字/退格都会被 preventDefault 并触发一轮发送
-  if (event.key !== 'Enter' || event.shiftKey) return
+  if (event.key !== 'Enter' || event.shiftKey || narrowViewport.value) return
   event.preventDefault()
   if (streaming.value) {
     streamError.value = '上一轮还在进行中，等它回来再发下一条（要先换行用 Shift+Enter）。'
     return
   }
-  void send()
+  submitPrompt()
 }
 
 async function confirmProposal(proposal: ProposalFrame): Promise<void> {
@@ -629,7 +680,7 @@ onBeforeUnmount(() => {
       :style="!compact ? deskStyle : undefined"
       :data-testid="props.mode === 'page' ? 'assistant-desk' : undefined"
     >
-      <div class="chat" :class="{ 'workspace-surface': props.mode === 'page' }">
+      <div class="chat">
         <!-- 抽屉模式会话优先：两块收进图标栏，点开才滑出；问答框常驻底 -->
         <template v-if="compact">
           <div class="dockbar" role="group" aria-label="值班工具" data-testid="dock-bar">
@@ -638,7 +689,7 @@ onBeforeUnmount(() => {
               class="dockbar__button"
               :class="{ 'is-open': dockPane === 'alerts' }"
               :aria-expanded="dockPane === 'alerts'"
-              aria-controls="dock-pane"
+              :aria-controls="dockPaneId"
               :title="`在案告警 · ${dockAlertCount} 条`"
               data-testid="dock-toggle-alerts"
               @click="toggleDockPane('alerts')"
@@ -653,7 +704,7 @@ onBeforeUnmount(() => {
               class="dockbar__button"
               :class="{ 'is-open': dockPane === 'handling' }"
               :aria-expanded="dockPane === 'handling'"
-              aria-controls="dock-pane"
+              :aria-controls="dockPaneId"
               :title="`处置空间 · ${dockHandlingCount} 任务`"
               data-testid="dock-toggle-handling"
               @click="toggleDockPane('handling')"
@@ -665,25 +716,25 @@ onBeforeUnmount(() => {
             </button>
           </div>
           <Transition name="dockpane">
-            <div v-if="dockPane !== null" id="dock-pane" class="dockpane" data-testid="dock-pane">
+            <div v-if="dockPane !== null" :id="dockPaneId" class="dockpane" data-testid="dock-pane">
               <AlertStack v-show="dockPane === 'alerts'" v-model:pending-only="pendingAlertsOnly" />
-              <HandlingBar v-show="dockPane === 'handling'" />
+              <HandlingBar v-show="dockPane === 'handling'" @request-seat="showSeatSetup" />
             </div>
           </Transition>
         </template>
-        <div ref="scrollHost" class="chat__scroll" data-testid="timeline" role="region" aria-label="会话记录" @scroll="updateScrollPosition">
-        <div v-if="!frames.length && !streaming" class="welcome" data-testid="timeline-empty">
-          <section class="welcome__intro">
+        <div v-show="!compact || dockPane === null" ref="scrollHost" class="chat__scroll" data-testid="timeline" role="region" aria-label="会话记录" @scroll="updateScrollPosition">
+        <div v-if="!hasConversation || showShortcuts" class="welcome" :data-testid="hasConversation ? undefined : 'timeline-empty'">
+          <section v-if="!hasConversation" class="welcome__intro">
             <span class="welcome__mark" aria-hidden="true">✦</span>
             <div class="welcome__copy">
-              <h2>有什么可以帮你？</h2>
-              <p>查预警、回看处置，或把现场情况整理成一份上报提案。</p>
+              <h2>今天要查看什么？</h2>
+              <p>查预警、追踪事件，或整理现场情况。</p>
             </div>
           </section>
 
-          <section v-if="capabilities && (quickTasks.length || catalogGroups.length)" class="welcome__actions" data-testid="caps-actions">
+          <section v-if="capabilities && (quickTasks.length || catalogGroups.length)" :id="shortcutsId" class="welcome__actions" data-testid="caps-actions">
             <header class="welcome__head">
-              <h3>{{ quickTasks.length ? '快捷任务' : '可用任务' }}</h3>
+              <h3>快捷指令</h3>
               <button
                 v-if="quickTasks.length && catalogGroups.length"
                 type="button"
@@ -693,7 +744,7 @@ onBeforeUnmount(() => {
                 data-testid="caps-disclosure"
                 @click="showCatalog = !showCatalog"
               >
-                {{ showCatalog ? '收起能力' : '更多能力' }} <DownOutlined aria-hidden="true" />
+                {{ showCatalog ? '收起指令' : '全部指令' }} <DownOutlined aria-hidden="true" />
               </button>
             </header>
 
@@ -753,7 +804,7 @@ onBeforeUnmount(() => {
             </div>
           </section>
 
-          <details v-if="capabilities" class="welcome__retention">
+          <details v-if="capabilities && !hasConversation" class="welcome__retention">
             <summary>会话与操作记录</summary>
             <p data-testid="caps-ttl">
               会话保留 {{ Math.round(capabilities.session_ttl_seconds / 60) }} 分钟 ·
@@ -769,7 +820,10 @@ onBeforeUnmount(() => {
             <p v-if="turn.frames[0]?.type === 'meta' && turn.frames[0].context_reset" class="session-reset">
               已开启新上下文。上方对话可回看。
             </p>
-            <div v-if="turn.userText !== null" class="bubble-user">{{ turn.userText }}</div>
+            <div v-if="turn.userText !== null" class="turn__user">
+              <span class="turn__user-label">你</span>
+              <div class="bubble-user">{{ turn.userText }}</div>
+            </div>
             <div class="turn__assistant">
               <span v-if="mainFrames(turn).length" class="reply-author"><span aria-hidden="true">✦</span> AEGIS 助手</span>
               <template v-for="(frame, frameIndex) in mainFrames(turn)" :key="frameIndex">
@@ -864,7 +918,12 @@ onBeforeUnmount(() => {
           <DownOutlined aria-hidden="true" /> 回到最新回复
         </button>
         <p v-if="streamError" role="status" class="error" data-testid="stream-error">{{ streamError }}</p>
-        <div class="composer__context">
+        <div v-if="replacementExample" class="composer__suggestion" role="group" aria-label="套用快捷指令">
+          <span>用快捷指令替换当前草稿？</span>
+          <button type="button" class="composer__tool" @click="replacementExample = ''">保留草稿</button>
+          <button type="button" class="composer__tool" data-testid="replace-draft" @click="applyExample(replacementExample)">替换</button>
+        </div>
+        <div v-show="contextOpen" :id="contextId" class="composer__context">
           <div class="composer__field">
             <label :for="`${fieldId}-reporter`">上报人</label>
             <a-input
@@ -873,6 +932,7 @@ onBeforeUnmount(() => {
               :maxlength="CHAT_LIMITS.reporter.max"
               placeholder="上报人名义"
               data-testid="field-reporter"
+              :aria-invalid="reporterInvalid"
             />
           </div>
           <div class="composer__field">
@@ -883,9 +943,9 @@ onBeforeUnmount(() => {
               :maxlength="24"
               placeholder="如 540121"
               data-testid="field-region"
+              :aria-invalid="regionInvalid"
             />
           </div>
-          <a-button size="small" data-testid="open-report" @click="reportOpen = true">人工上报</a-button>
         </div>
         <div ref="composerBox" class="composer__box">
           <a-textarea
@@ -896,16 +956,37 @@ onBeforeUnmount(() => {
             aria-label="输入你的问题或指令"
             placeholder="例如：最近有哪些预警？"
             data-testid="field-message"
+            @focus="dockPane = null"
             @keydown="onMessageKeydown"
           />
         </div>
         <!-- 计数自己渲染而不是用 antd 的 show-count：那一个的文本挂在 data-count 上，界面上看得见却测不着 -->
         <div class="composer__meta">
+          <div class="composer__tools" role="group" aria-label="消息工具">
+            <button type="button" class="composer__tool" :aria-expanded="contextOpen" :aria-controls="contextId" data-testid="toggle-context" @click="contextOpen = !contextOpen">
+              <SettingOutlined aria-hidden="true" /> <span>上下文</span><span v-if="regionCode.trim()" class="composer__region">{{ regionCode.trim() }}</span>
+            </button>
+            <button type="button" class="composer__tool" data-testid="open-report" @click="reportOpen = true">
+              <UploadOutlined aria-hidden="true" /> <span>人工上报</span>
+            </button>
+            <button v-if="hasConversation && capabilities && (quickTasks.length || catalogGroups.length)" type="button" class="composer__tool" :aria-expanded="showShortcuts" :aria-controls="showShortcuts ? shortcutsId : undefined" data-testid="reopen-shortcuts" @click="toggleShortcuts">
+              <ThunderboltOutlined aria-hidden="true" /> <span>快捷指令</span>
+            </button>
+          </div>
+          <div class="composer__actions">
+            <a-button v-if="streaming" danger size="small" data-testid="stop" @click="stopStream">停止</a-button>
+            <a-button v-else type="primary" data-testid="send" @click="submitPrompt">
+              <template #icon><SendOutlined aria-hidden="true" /></template>
+              发送
+            </a-button>
+          </div>
+        </div>
+        <div class="composer__foot">
           <div class="composer__info">
             <div class="composer__identity">
-              <span class="composer__seat" :title="operatorSeat ? `当前值班席位 ${operatorSeat}` : '访客可以查询。处置前请在告警面板确认值班席位。'">
-                {{ operatorSeat ? `席位 ${operatorSeat}` : '访客查询' }}
-              </span>
+              <button type="button" class="composer__tool composer__seat" data-testid="open-seat" @click="showSeatSetup">
+                <UserOutlined aria-hidden="true" /> {{ operatorSeat ? `席位 ${operatorSeat}` : '设置值班席位' }}
+              </button>
               <span v-if="sessionId" class="composer__session" data-testid="session-id" :title="sessionId">会话 {{ sessionId }}</span>
             </div>
             <span class="composer__count" data-testid="char-count">
@@ -913,14 +994,7 @@ onBeforeUnmount(() => {
               <span class="composer__keys">Enter 发送，Shift+Enter 换行</span>
             </span>
           </div>
-          <div class="composer__actions">
-            <a-button v-if="streaming" danger size="small" data-testid="stop" @click="stopStream">停止</a-button>
-            <a-button size="small" type="text" data-testid="clear" :disabled="streaming || !frames.length" @click="clearTimeline">清空记录</a-button>
-            <a-button type="primary" :loading="streaming" data-testid="send" @click="send">
-              <template #icon><SendOutlined aria-hidden="true" /></template>
-              发送
-            </a-button>
-          </div>
+          <button v-if="frames.length" type="button" class="composer__tool" data-testid="clear" :disabled="streaming" @click="clearTimeline">清空记录</button>
         </div>
       </div>
       </div>
@@ -931,14 +1005,14 @@ onBeforeUnmount(() => {
           v-for="pane in PANES"
           :key="pane.kind"
           :ref="(el) => setPaneRef(pane.kind, el)"
-          class="side-pane workspace-surface"
+          class="side-pane"
           :class="`side-pane--${pane.kind}`"
           :style="paneHeights[pane.kind] !== null ? { height: `${paneHeights[pane.kind]}px` } : undefined"
           :data-testid="`${pane.kind}-pane`"
         >
           <div class="side-pane__body">
             <AlertStack v-if="pane.kind === 'alerts'" v-model:pending-only="pendingAlertsOnly" />
-            <HandlingBar v-else />
+            <HandlingBar v-else @request-seat="showSeatSetup" />
           </div>
           <div
             class="side-pane__handle"
@@ -984,7 +1058,7 @@ onBeforeUnmount(() => {
       <span class="side-pane__grip" aria-hidden="true"></span>
     </div>
 
-    <a-modal v-model:open="reportOpen" title="人工上报（与监测事件同一条链路）" :footer="null" width="720px" data-testid="report-modal">
+    <a-modal v-model:open="reportOpen" title="人工上报" :footer="null" width="720px" wrap-class-name="assistant-report-dialog" data-testid="report-modal">
       <ReportForm :initial-region-code="regionCode" :initial-reporter="reporter" />
     </a-modal>
   </div>
@@ -992,10 +1066,32 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .panel {
+  --assistant-surface: var(--aeg-color-card);
+  --assistant-card-top: var(--aeg-color-card);
+  --assistant-card-base: var(--aeg-color-overview-panel);
+  --assistant-card-fill: linear-gradient(145deg, var(--assistant-card-top), var(--assistant-card-base));
+  --assistant-field: var(--aeg-color-card);
+  --assistant-edge: var(--aeg-color-border-surface);
+  --assistant-field-edge: var(--aeg-color-border-strong);
+  --assistant-copy: var(--aeg-color-text-secondary);
+  --assistant-reply: var(--aeg-color-overview-panel);
+  --assistant-message: var(--aeg-color-brand-soft);
+  --assistant-message-edge: var(--aeg-color-brand-line);
   display: flex;
   flex-direction: column;
   gap: var(--aeg-space-s3);
   min-height: 0;
+}
+html[data-theme='dark'] .panel {
+  --assistant-surface: var(--aeg-color-overview-panel);
+  --assistant-card-top: color-mix(in srgb, var(--aeg-color-overview-tile) 93%, var(--aeg-color-text));
+  --assistant-card-base: var(--aeg-color-overview-tile);
+  --assistant-field: var(--aeg-color-sunken);
+  --assistant-field-edge: color-mix(in srgb, var(--assistant-edge) 74%, var(--aeg-color-text));
+  --assistant-copy: color-mix(in srgb, var(--aeg-color-text-secondary) 52%, var(--aeg-color-text));
+  --assistant-reply: var(--assistant-card-base);
+  --assistant-message: color-mix(in srgb, var(--aeg-color-command-selected) 67%, var(--aeg-color-overview-panel));
+  --assistant-message-edge: color-mix(in srgb, var(--aeg-color-overview-accent) 65%, var(--aeg-color-command-line));
 }
 .panel--page {
   width: 100%;
@@ -1008,7 +1104,7 @@ onBeforeUnmount(() => {
   display: grid;
   flex: none;
   min-height: 0;
-  grid-template-columns: minmax(0, 1.8fr) minmax(0, 1fr);
+  grid-template-columns: minmax(0, 2.15fr) minmax(290px, 1fr);
   grid-template-rows: minmax(0, 1fr);
   gap: var(--aeg-space-s4);
 }
@@ -1030,8 +1126,8 @@ onBeforeUnmount(() => {
   max-height: 100%;
   display: flex;
   flex-direction: column;
-  background: linear-gradient(145deg, var(--aeg-color-overview-panel), var(--aeg-color-overview-tile));
-  border: 1px solid var(--aeg-color-border);
+  background: linear-gradient(165deg, var(--assistant-card-base), var(--assistant-surface) 68%);
+  border: 1px solid var(--assistant-edge);
   border-radius: var(--aeg-radius-xl);
   overflow: hidden;
   /* 与驾驶舱同一口径：自成合成层，面板内滚动只动纹理，不重栅整页 */
@@ -1068,7 +1164,7 @@ onBeforeUnmount(() => {
   cursor: row-resize;
   touch-action: none;
   border-top: 1px solid var(--aeg-color-border-subtle);
-  background: var(--aeg-color-alter);
+  background: transparent;
   transition: background-color var(--aeg-motion-base) ease;
 }
 .side-pane__handle:hover,
@@ -1131,8 +1227,8 @@ onBeforeUnmount(() => {
   container: assistant-chat / inline-size;
   display: flex;
   flex-direction: column;
-  background: var(--aeg-color-overview-tile);
-  border: 1px solid var(--aeg-color-border);
+  background: var(--assistant-surface);
+  border: 1px solid var(--assistant-edge);
   border-radius: var(--aeg-radius-xl);
   box-shadow: inset 0 1px 0 var(--aeg-color-glass-border), var(--aeg-shadow-md);
   overflow: hidden;
@@ -1155,7 +1251,7 @@ onBeforeUnmount(() => {
 @supports (backdrop-filter: blur(14px)) {
   @media (prefers-reduced-transparency: no-preference) {
     html:not([data-theme='dark']) .panel--page .chat {
-      background: color-mix(in srgb, var(--aeg-color-overview-tile) 86%, transparent);
+      background: color-mix(in srgb, var(--assistant-surface) 86%, transparent);
       backdrop-filter: blur(14px) saturate(125%);
     }
   }
@@ -1180,9 +1276,9 @@ onBeforeUnmount(() => {
   gap: var(--aeg-space-s1);
   margin: var(--aeg-space-s3) var(--aeg-space-s3) 0;
   padding: var(--aeg-space-s1);
-  border: 1px solid var(--aeg-color-border);
+  border: 1px solid var(--assistant-edge);
   border-radius: var(--aeg-radius-lg);
-  background: var(--aeg-color-sunken);
+  background: var(--assistant-card-base);
 }
 .dockbar__button {
   display: inline-flex;
@@ -1206,8 +1302,8 @@ onBeforeUnmount(() => {
   font-size: var(--aeg-font-md);
 }
 .dockbar__button:is(:hover, .is-open) {
-  background: var(--aeg-color-overview-panel);
-  border-color: var(--aeg-color-brand-line);
+  background: var(--assistant-card-fill);
+  border-color: var(--assistant-message-edge);
 }
 .dockbar__chevron {
   margin-left: auto;
@@ -1230,16 +1326,14 @@ onBeforeUnmount(() => {
   color: var(--aeg-tag-red-text);
   box-shadow: inset 0 0 0 1px var(--aeg-tag-red-line);
 }
-/* 展开层：点开才占空间，上限抽屉 45%，内部滚；一次只开一块 */
 .dockpane {
-  flex: 0 1 auto;
+  flex: 1 1 auto;
   min-height: 0;
   overscroll-behavior: contain;
-  max-height: 45%;
   overflow-y: auto;
   padding: var(--aeg-space-s2) var(--aeg-space-s3);
-  border-bottom: 1px solid var(--aeg-color-border-subtle);
 }
+.dockpane :deep(.handling__tasks) { max-height: none; }
 .dockpane-enter-active {
   animation: dockpane-in var(--aeg-motion-base) ease;
 }
@@ -1261,8 +1355,11 @@ onBeforeUnmount(() => {
   gap: var(--aeg-space-s4);
   min-width: 0;
   width: 100%;
-  max-width: 920px;
+  max-width: 760px;
   margin-inline: auto;
+}
+.welcome[data-testid='timeline-empty'] {
+  margin-block: auto;
 }
 .welcome__intro {
   position: relative;
@@ -1271,21 +1368,21 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: var(--aeg-space-s3);
   overflow: hidden;
-  padding: clamp(16px, 3cqi, 28px);
-  border: 1px solid var(--aeg-color-brand-line);
+  padding: clamp(18px, 4cqi, 32px);
+  border: 1px solid var(--assistant-edge);
   border-radius: var(--aeg-radius-xl);
   background:
-    radial-gradient(ellipse at 86% 8%, var(--aeg-color-brand-soft), transparent 64%),
-    linear-gradient(135deg, var(--aeg-color-overview-panel), var(--aeg-color-overview-tile));
+    radial-gradient(ellipse at 84% 38%, var(--aeg-color-brand-soft), transparent 64%),
+    var(--assistant-card-fill);
   box-shadow: inset 0 1px 0 var(--aeg-color-glass-border);
 }
 .welcome__intro::before {
   position: absolute;
   z-index: -1;
-  inset: 0 0 0 29%;
-  background: url('/backgrounds/tibet-relief.webp') 66% 46% / cover;
-  opacity: 0.28;
-  mask-image: linear-gradient(90deg, transparent, black);
+  inset: 0 0 0 48%;
+  background: url('/backgrounds/assistant-heading-radar.webp') right center / contain no-repeat;
+  opacity: 0.45;
+  mask-image: linear-gradient(90deg, transparent, black 33%);
   content: '';
 }
 .welcome__mark,
@@ -1302,6 +1399,10 @@ onBeforeUnmount(() => {
   font-size: var(--aeg-font-md);
 }
 .welcome__mark {
+  width: 44px;
+  height: 44px;
+  flex-basis: 44px;
+  border-radius: 15px;
   font-size: var(--aeg-font-xl);
 }
 .welcome__copy {
@@ -1318,7 +1419,7 @@ onBeforeUnmount(() => {
   line-height: var(--aeg-lh-tight);
 }
 .welcome__copy p {
-  color: var(--aeg-color-text-secondary);
+  color: var(--assistant-copy);
   font-size: var(--aeg-font-base);
   line-height: var(--aeg-lh-normal);
   margin: var(--aeg-space-s2) 0 0;
@@ -1357,10 +1458,10 @@ onBeforeUnmount(() => {
   min-width: 0;
   min-height: 82px;
   padding: var(--aeg-space-s3);
-  border: 1px solid var(--aeg-color-border);
+  border: 1px solid var(--assistant-edge);
   border-radius: var(--aeg-radius-lg);
-  background: linear-gradient(145deg, var(--aeg-color-overview-panel), var(--aeg-color-overview-tile) 76%);
-  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--aeg-color-glass-border) 43%, transparent);
+  background: var(--assistant-card-fill);
+  box-shadow: inset 0 1px 0 var(--aeg-color-glass-border), var(--aeg-shadow-sm);
   color: var(--aeg-color-text);
   text-align: left;
   cursor: pointer;
@@ -1373,8 +1474,8 @@ onBeforeUnmount(() => {
 }
 .quick-task:focus-visible { outline-offset: -2px; }
 .quick-task:hover:not(:disabled) {
-  border-color: var(--aeg-color-overview-accent);
-  background: var(--aeg-color-overview-panel);
+  border-color: var(--assistant-message-edge);
+  background: var(--assistant-card-top);
 }
 @media (prefers-reduced-motion: no-preference) and (hover: hover) {
   .quick-task:hover:not(:disabled) { transform: translateY(-2px); }
@@ -1409,7 +1510,7 @@ onBeforeUnmount(() => {
 }
 .quick-task__detail,
 .quick-task__rules {
-  color: var(--aeg-color-text-secondary);
+  color: var(--assistant-copy);
   font-size: var(--aeg-font-sm);
 }
 .quick-task__rules {
@@ -1474,6 +1575,8 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   gap: var(--aeg-space-s3);
+  width: min(100%, 760px);
+  margin-inline: auto;
 }
 .session-reset {
   align-self: center;
@@ -1481,31 +1584,56 @@ onBeforeUnmount(() => {
   color: var(--aeg-color-text-secondary);
   font-size: var(--aeg-font-xs);
 }
-.bubble-user {
+.turn__user {
+  display: grid;
+  justify-items: end;
   align-self: flex-end;
-  max-width: 78%;
-  background: var(--aeg-color-brand-soft);
-  border: 1px solid var(--aeg-color-brand-line);
+  gap: 5px;
+  min-width: 0;
+  max-width: 87%;
+}
+.turn__user-label {
+  padding-inline-end: 3px;
+  color: var(--aeg-color-text-secondary);
+  font-size: var(--aeg-font-sm);
+  font-weight: var(--aeg-weight-semibold);
+}
+.bubble-user {
+  max-width: 100%;
+  background: var(--assistant-message);
+  border: 1px solid var(--assistant-message-edge);
   border-radius: var(--aeg-radius-lg);
   border-bottom-right-radius: var(--aeg-radius-sm);
-  padding: var(--aeg-space-s2) var(--aeg-space-s4);
-  font-size: var(--aeg-font-base);
-  line-height: var(--aeg-lh-normal);
+  padding: 10px 15px;
+  color: var(--aeg-color-text);
+  font-size: 15px;
+  line-height: 1.6;
   white-space: pre-wrap;
-  word-break: break-word;
+  overflow-wrap: anywhere;
 }
 .turn__assistant {
   display: flex;
   flex-direction: column;
   gap: var(--aeg-space-s2);
-  max-width: 94%;
+  max-width: 96%;
 }
 .reply-author {
+  display: flex;
+  align-items: center;
+  gap: 8px;
   color: var(--aeg-color-text-secondary);
-  font-size: var(--aeg-font-xs);
+  font-size: var(--aeg-font-sm);
   font-weight: var(--aeg-weight-semibold);
 }
-.reply-author span { color: var(--aeg-color-overview-accent); }
+.reply-author span {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 8px;
+  background: var(--aeg-color-brand-soft);
+  color: var(--aeg-color-overview-accent);
+}
 .frame {
   display: flex;
   gap: var(--aeg-space-s2);
@@ -1525,19 +1653,44 @@ onBeforeUnmount(() => {
   padding: 0 var(--aeg-space-s2);
 }
 .frame .body {
+  min-width: 0;
   color: var(--aeg-color-text-secondary);
-  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+.frame--answer {
+  align-self: flex-start;
+  max-width: 100%;
+  padding: 12px 16px;
+  border: 1px solid var(--assistant-edge);
+  border-start-start-radius: var(--aeg-radius-sm);
+  border-start-end-radius: var(--aeg-radius-lg);
+  border-end-end-radius: var(--aeg-radius-lg);
+  border-end-start-radius: var(--aeg-radius-lg);
+  background: var(--assistant-reply);
+  box-shadow: inset 0 1px 0 var(--aeg-color-glass-border);
 }
 .frame--answer .body {
   color: var(--aeg-color-text);
-  font-size: var(--aeg-font-base);
-  line-height: var(--aeg-lh-relaxed);
+  font-size: 16px;
+  line-height: 1.65;
   white-space: pre-wrap;
-  max-width: 68ch;
+  max-width: 66ch;
+}
+.frame.refusal {
+  flex-wrap: wrap;
+  padding: var(--aeg-space-s2) var(--aeg-space-s3);
+  border: 1px solid var(--aeg-tag-red-line);
+  border-radius: var(--aeg-radius-md);
+  background: color-mix(in srgb, var(--assistant-card-base) 82%, var(--aeg-tag-red-bg));
 }
 .frame.refusal .body {
-  color: var(--aeg-color-status-danger);
   font-weight: var(--aeg-weight-semibold);
+  color: var(--aeg-color-text);
+}
+.frame.refusal .kind {
+  color: var(--aeg-tag-red-text);
+  background: var(--aeg-tag-red-bg);
+  border-color: var(--aeg-tag-red-line);
 }
 .process summary {
   display: inline-flex;
@@ -1599,8 +1752,7 @@ onBeforeUnmount(() => {
 .proposal {
   border: 1px solid color-mix(in srgb, var(--aeg-tag-orange-line) 62%, var(--aeg-color-border));
   border-inline-start: 3px solid var(--aeg-tag-orange-text);
-  background: linear-gradient(135deg, color-mix(in srgb, var(--aeg-tag-orange-bg) 32%, var(--aeg-color-overview-panel)),
-    var(--aeg-color-overview-panel));
+  background: linear-gradient(145deg, color-mix(in srgb, var(--assistant-reply) 87%, var(--aeg-tag-orange-bg)), var(--assistant-card-base));
   border-radius: var(--aeg-radius-lg);
   padding: var(--aeg-space-s3) var(--aeg-space-s4);
   display: flex;
@@ -1608,8 +1760,8 @@ onBeforeUnmount(() => {
   gap: var(--aeg-space-s2);
 }
 .proposal[data-state='cancelled'], .proposal[data-state='result'] {
-  border-color: var(--aeg-color-border);
-  background: var(--aeg-color-overview-panel);
+  border-color: var(--assistant-edge);
+  background: var(--assistant-card-fill);
 }
 .proposal__head {
   display: flex;
@@ -1635,6 +1787,8 @@ onBeforeUnmount(() => {
 .proposal__summary {
   color: var(--aeg-color-text);
   overflow-wrap: anywhere;
+  font-size: 15px;
+  line-height: 1.5;
 }
 .proposal__targets, .proposal__impact, .proposal__warnings {
   display: flex;
@@ -1687,19 +1841,19 @@ onBeforeUnmount(() => {
 .composer {
   flex: none;
   margin: 0 var(--aeg-space-s3) var(--aeg-space-s3);
-  border: 1px solid var(--aeg-color-border);
+  border: 1px solid var(--assistant-edge);
   border-radius: var(--aeg-radius-xl);
-  padding: var(--aeg-space-s3);
-  background: linear-gradient(150deg, var(--aeg-color-overview-panel), var(--aeg-color-overview-tile));
+  padding: 10px var(--aeg-space-s3) 6px;
+  background: var(--assistant-card-base);
   box-shadow: inset 0 1px 0 var(--aeg-color-glass-border), var(--aeg-shadow-sm);
 }
 .panel--compact .composer {
-  margin: 0 var(--aeg-space-s2) var(--aeg-space-s2);
-  padding: var(--aeg-space-s2);
+  margin: 0 var(--aeg-space-s3) var(--aeg-space-s3);
+  padding: 8px 9px 4px;
 }
 .composer__context {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr) auto;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: var(--aeg-space-s2);
   align-items: end;
   margin-bottom: var(--aeg-space-s2);
@@ -1713,30 +1867,28 @@ onBeforeUnmount(() => {
   color: var(--aeg-color-text-secondary);
   font-size: var(--aeg-font-sm);
 }
-.composer__context :deep(.ant-input),
-.composer__context :deep(.ant-btn) {
+.composer__context :deep(.ant-input) {
   min-height: 32px;
-  border-color: var(--aeg-color-border-strong);
+  border-color: var(--assistant-field-edge);
   border-radius: var(--aeg-radius-md);
-  background: var(--aeg-color-sunken);
+  background: var(--assistant-field);
   box-shadow: none;
 }
-.composer__context :deep(.ant-btn:not(:disabled):hover) {
-  border-color: var(--aeg-color-overview-accent);
-  color: var(--aeg-color-overview-accent);
+.composer__context :deep(.ant-input[aria-invalid='true']) {
+  border-color: var(--aeg-color-status-danger);
 }
 .composer__box {
   display: flex;
   align-items: flex-end;
-  border: 1px solid var(--aeg-color-border-strong);
+  border: 1px solid var(--assistant-field-edge);
   border-radius: var(--aeg-radius-lg);
-  background: var(--aeg-color-sunken);
+  background: var(--assistant-field);
   padding: var(--aeg-space-s2) var(--aeg-space-s3);
   transition: border-color var(--aeg-motion-base), box-shadow var(--aeg-motion-base);
 }
 .composer__box:focus-within {
   border-color: var(--aeg-color-overview-accent);
-  box-shadow: 0 0 0 2px var(--aeg-color-brand-soft);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--aeg-color-overview-accent) 30%, transparent);
 }
 .composer__box :deep(.ant-input) {
   min-height: 40px;
@@ -1745,11 +1897,12 @@ onBeforeUnmount(() => {
   box-shadow: none;
   background: transparent;
   resize: none;
-  font-size: var(--aeg-font-base);
-  line-height: var(--aeg-lh-normal);
+  color: var(--aeg-color-text);
+  font-size: 16px;
+  line-height: 1.5;
 }
 .composer :deep(.ant-input::placeholder) {
-  color: var(--aeg-color-text-muted);
+  color: var(--assistant-copy);
 }
 .composer__actions {
   flex: none;
@@ -1774,22 +1927,73 @@ onBeforeUnmount(() => {
 .composer__actions :deep(.ant-btn-text) {
   color: var(--aeg-color-text-secondary);
 }
-.composer__meta {
+.composer__meta,
+.composer__foot {
   margin-top: var(--aeg-space-s2);
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: var(--aeg-space-s2);
 }
+.composer__foot {
+  padding-top: 2px;
+  margin-top: 3px;
+  border-top: 1px solid var(--assistant-edge);
+}
+.composer__tools,
+.composer__suggestion {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 6px;
+  min-width: 0;
+}
+.composer__suggestion {
+  padding: 4px 7px;
+  margin-bottom: var(--aeg-space-s2);
+  border-radius: var(--aeg-radius-md);
+  background: var(--aeg-color-brand-soft);
+  color: var(--aeg-color-text);
+  font-size: var(--aeg-font-sm);
+}
+.composer__tool {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 30px;
+  padding: 3px 7px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--assistant-copy);
+  font-size: var(--aeg-font-sm);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.composer__tool:is(:hover, [aria-expanded='true']):not(:disabled) {
+  color: var(--aeg-color-text);
+  background: var(--aeg-color-brand-soft);
+}
+.composer__tool:disabled { opacity: .5; cursor: default; }
+.composer__region {
+  max-width: 8ch;
+  overflow: hidden;
+  color: var(--aeg-color-text-muted);
+  font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
+}
 .composer__info {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 8px;
   min-width: 0;
   color: var(--aeg-color-text-secondary);
   font-size: var(--aeg-font-sm);
 }
 .composer__seat {
   display: block;
-  color: var(--aeg-color-brand-hover);
-  font-size: var(--aeg-font-xs);
+  color: var(--aeg-color-overview-accent);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1799,9 +2003,8 @@ onBeforeUnmount(() => {
   align-items: baseline;
   gap: var(--aeg-space-s2);
   min-width: 0;
-  margin-bottom: 2px;
 }
-.composer__identity .composer__seat { flex: none; max-width: 48%; }
+.composer__identity .composer__seat { flex: none; max-width: 22ch; }
 .composer__count {
   display: flex;
   flex-wrap: wrap;
@@ -1813,24 +2016,16 @@ onBeforeUnmount(() => {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  max-width: 23ch;
+  font-size: var(--aeg-font-xs);
 }
 
 .panel--page .chat,
 .panel--page .side-pane {
   border-radius: 15px;
 }
-.panel--page .side-pane--alerts {
-  --data-highlight-position: 24%;
-}
-.panel--page .side-pane--handling {
-  --data-highlight-position: 62%;
-}
 .panel--page:not(.panel--compact) .welcome {
-  max-width: none;
-  gap: var(--aeg-space-s2);
-}
-.panel--page:not(.panel--compact) .welcome__intro {
-  padding: clamp(12px, 2cqi, 19px);
+  gap: var(--aeg-space-s3);
 }
 .panel--page:not(.panel--compact) .quick-task {
   min-height: 72px;
@@ -1839,51 +2034,34 @@ onBeforeUnmount(() => {
 .panel--page .composer {
   border-radius: var(--aeg-radius-lg);
 }
+:global(.assistant-report-dialog .ant-modal-content) {
+  border: 1px solid var(--aeg-color-border-strong);
+  border-radius: var(--aeg-radius-xl);
+  background: var(--aeg-color-elevated);
+  box-shadow: var(--aeg-shadow-lg);
+}
+:global(.assistant-report-dialog .ant-modal-header) {
+  padding-block-end: var(--aeg-space-s3);
+  border-bottom: 1px solid var(--aeg-color-border);
+  background: transparent;
+}
+:global(.assistant-report-dialog .ant-modal-title) { font-size: 18px; }
+:global(.assistant-report-dialog :is(.ant-input, .ant-input-number)) {
+  border-color: var(--aeg-color-border-strong);
+  background: var(--aeg-color-card);
+}
+:global(.assistant-report-dialog :is(.ant-input, .ant-input-number-input)::placeholder) {
+  color: var(--aeg-color-text-secondary);
+  opacity: 1;
+}
 
-html[data-theme='dark'] .panel--page {
-  --assistant-inner-edge: color-mix(in srgb, var(--aeg-color-overview-accent) 26%, var(--aeg-color-command-line));
-  --assistant-inner-panel: linear-gradient(150deg, var(--aeg-color-command-panel), var(--aeg-color-command-deep) 92%);
-}
-html[data-theme='dark'] .panel--page :is(.chat, .side-pane)::before {
-  inset: 0;
-}
-html[data-theme='dark'] .panel--page .welcome__intro {
-  border-color: var(--assistant-inner-edge);
-  border-radius: var(--aeg-radius-lg);
-  background: var(--assistant-inner-panel);
-}
-html[data-theme='dark'] .panel--page .welcome__intro::before {
-  opacity: .35;
-}
-html[data-theme='dark'] .panel--page :is(.quick-task, .composer) {
-  border-color: var(--assistant-inner-edge);
-  background:
-    radial-gradient(ellipse at 29% -12%, color-mix(in srgb, var(--aeg-color-overview-accent) 20%, transparent), transparent 69%),
-    var(--assistant-inner-panel);
-}
-html[data-theme='dark'] .panel--page .quick-task:hover:not(:disabled) {
-  border-color: var(--aeg-color-overview-accent);
-  box-shadow: inset 0 1px 12px var(--aeg-color-command-glow);
-}
-html[data-theme='dark'] .panel--page .side-pane :deep(:is(.alert, .handling__task)) {
-  border-color: var(--assistant-inner-edge);
-  background: var(--assistant-inner-panel);
-}
-html[data-theme='dark'] .panel--page .side-pane :deep(.alert--drill) {
-  border-inline-start-color: var(--aeg-tag-orange-line);
-}
-html[data-theme='dark'] .panel--page .side-pane :deep(:is(.alerts__seat-input, .handling__select)) {
-  border-color: var(--assistant-inner-edge);
-  background: var(--aeg-color-command-deep);
-}
 @media (max-height: 850px) {
   .panel--page:not(.panel--compact) .chat__scroll { padding: var(--aeg-space-s3); }
-  .panel--page:not(.panel--compact) .welcome__intro { padding-block: 10px; }
+  .panel--page:not(.panel--compact) .welcome__intro { padding-block: 15px; }
   .panel--page:not(.panel--compact) .welcome__copy h2 { font-size: clamp(22px, 3.6cqi, 26px); }
   .panel--page:not(.panel--compact) .welcome__copy p { margin-top: var(--aeg-space-s1); }
   .panel--page:not(.panel--compact) .quick-task { min-height: 68px; }
   .panel--page:not(.panel--compact) .quick-task__copy { gap: 2px; }
-  .panel--page:not(.panel--compact) .composer { padding-block: 10px; }
 }
 @container assistant-chat (max-width: 320px) {
   .composer__keys {
@@ -1908,9 +2086,10 @@ html[data-theme='dark'] .panel--page .side-pane :deep(:is(.alerts__seat-input, .
   .dockbar__chevron {
     display: none;
   }
-  .composer__keys {
-    font-size: var(--aeg-font-xs);
-  }
+  .composer__keys { display: none; }
+  .composer__tool { min-height: 34px; padding-inline: 4px; }
+  .composer__region { display: none; }
+  .composer__session { max-width: 15ch; }
   .panel--page.panel--compact .welcome {
     gap: var(--aeg-space-s3);
   }
@@ -1926,5 +2105,23 @@ html[data-theme='dark'] .panel--page .side-pane :deep(:is(.alerts__seat-input, .
     min-height: 60px;
     padding: var(--aeg-space-s2);
   }
+}
+@container assistant-chat (max-width: 340px) {
+  .panel--compact .welcome { gap: var(--aeg-space-s2); }
+  .panel--compact .welcome__intro { padding: var(--aeg-space-s2); }
+  .welcome__intro::before { display: none; }
+  .welcome__mark { width: 32px; height: 32px; flex-basis: 32px; }
+  .welcome__copy p { font-size: var(--aeg-font-sm); margin-top: 4px; }
+  .panel--page.panel--compact .quick-task { min-height: 49px; }
+}
+@container assistant-chat (max-width: 300px) {
+  .composer__tools { gap: 2px; }
+  .composer__tools .composer__tool :deep(.anticon) { display: none; }
+  .composer__actions :deep(.ant-btn) { padding-inline: 9px; }
+  .composer__identity .composer__session { display: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .dockpane-enter-active,
+  .dockpane-leave-active { animation: none; }
 }
 </style>

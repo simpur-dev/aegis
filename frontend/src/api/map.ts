@@ -23,7 +23,7 @@ import axios, { AxiosError, type AxiosInstance, type AxiosRequestConfig } from '
 import type { ChainSummary, TelemetryReading, WarningRecord } from './types'
 import { describeValidationDetail, type FieldLabels } from '@/utils/validationDetail'
 import { installServiceToken } from '@/api/serviceToken'
-import type { CurrentMapWeather, RainArchive, RainCatalog } from '@/components/map/weather'
+import type { CaseRainArchive, CurrentMapWeather, RainArchive, RainCatalog } from '@/components/map/weather'
 
 /** 一张图只发查询参数，这一层的字段叫法与通用客户端一致。 */
 const MAP_QUERY_LABELS: FieldLabels = {
@@ -195,6 +195,7 @@ export function createMapApiClient(instance: AxiosInstance) {
   return {
     currentWeather: () => request<CurrentMapWeather>({ url: '/api/v1/map/weather/current' }),
     rainCatalog: () => request<RainCatalog>({ url: '/api/v1/map/rain' }),
+    caseRain: () => request<CaseRainArchive>({ url: '/api/v1/map/rain/case/gyirong' }),
     rainDaily: (year: number) => request<RainArchive>({ url: `/api/v1/map/rain/daily/${year}` }),
     rainHourly: () => request<RainArchive>({ url: '/api/v1/map/rain/hourly' }),
 

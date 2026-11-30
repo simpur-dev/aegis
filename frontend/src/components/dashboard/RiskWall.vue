@@ -82,7 +82,7 @@ const mockNotice = computed<string>(() => {
       <div>
         <div class="empty-hero__title">还没有研判结论</div>
         <div class="empty-hero__desc">可在地图上查看监测站点和地形。</div>
-        <router-link class="empty-hero__action" to="/map">查看一张图 →</router-link>
+        <router-link class="empty-hero__action" to="/dashboard#risk-map">区域风险地图 ↓</router-link>
       </div>
     </div>
   </div>

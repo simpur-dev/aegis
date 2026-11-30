@@ -60,6 +60,8 @@ class Settings(BaseSettings):
     # 运行态存储面：memory 只保留内存读视图；postgres 在同一读视图前加 PostGIS/pgvector 落库。
     # 选 postgres 但连不上时不降级成另一种实现，而是保留读视图 + 有界写缓冲重试（见 integrations）。
     store_backend: StoreBackend = "memory"
+    dataset_research_enabled: bool = False
+    dataset_live_chain_enabled: bool = False
     # 唯一的 PostgreSQL 连接串入口（asyncpg 口径；SQLAlchemy 的 +asyncpg 后缀由 persistence.dsn 收敛）。
     # store_backend=postgres 而这里留空是配置错误，容器构造即报错——静默回落到内存视图会把
     # "以为在落库、其实没有"变成最难查的一类事故。

@@ -119,6 +119,7 @@ class WorkflowChain:
         preset_hits: list[TriggerHit] | None = None,
         preset_verdict: RiskVerdict | None = None,
         intake: str = "telemetry",
+        data_inputs: list[dict[str, Any]] | None = None,
     ) -> ChainResult:
         """开一盘 → 起实例跑模板 → 收盘 → 补 skipped → 落库回调。
 
@@ -138,6 +139,17 @@ class WorkflowChain:
                 preset_verdict=preset_verdict,
             )
         )
+        if data_inputs:
+            board.result.stage_notes["data.inputs"] = data_inputs
+        elif intake == "report":
+            board.result.stage_notes["data.inputs"] = [
+                {"dataset_id": "reports", "version": "runtime", "batch_id": board.result.event_id},
+            ]
+        elif readings and intake == "telemetry":
+            kind = "drills" if all(r.source == "simulator" for r in readings) else "telemetry"
+            board.result.stage_notes["data.inputs"] = [{"dataset_id": kind, "version": "runtime"}]
+        if intake == "replay":
+            board.result.stage_notes["data.replay"] = True
 
         async def body() -> ChainResult:
             detail: dict[str, Any] = {}
@@ -155,7 +167,9 @@ class WorkflowChain:
 
         return await run_under_root(trace, body, region=region, reading_count=len(readings), intake=intake)
 
-    async def process_many(self, grouped: dict[str, list[TelemetryReading]]) -> list[ChainResult | BaseException]:
+    async def process_many(
+        self, grouped: dict[str, list[TelemetryReading]], *, batch_id: str | None = None
+    ) -> list[ChainResult | BaseException]:
         """多区域并发：一区域一个实例、一盘，互不阻塞（与固定顺序版同语义）。
 
         `return_exceptions=True`：一个区域的链路抛异常时，其余区域的链路**照样跑完**
@@ -164,7 +178,22 @@ class WorkflowChain:
         列表的原位置，调用方按 `isinstance(item, Exception)` 处置。
         """
         outcomes = await asyncio.gather(
-            *(self.process(readings, region_code=region) for region, readings in grouped.items()),
+            *(
+                self.process(
+                    readings,
+                    region_code=region,
+                    data_inputs=[
+                        {
+                            "dataset_id": "drills" if readings and all(r.source == "simulator" for r in readings) else "telemetry",
+                            "version": "runtime",
+                            "batch_id": batch_id,
+                        },
+                    ]
+                    if batch_id
+                    else None,
+                )
+                for region, readings in grouped.items()
+            ),
             return_exceptions=True,
         )
         failures = [(index, outcome) for index, outcome in enumerate(outcomes) if isinstance(outcome, BaseException)]

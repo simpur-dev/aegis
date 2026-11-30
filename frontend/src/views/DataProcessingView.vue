@@ -3,11 +3,13 @@ import {
   ApiOutlined, ApartmentOutlined, CheckCircleOutlined, DatabaseOutlined, DownOutlined, ExperimentOutlined, FilterOutlined,
   OrderedListOutlined, ReloadOutlined, SendOutlined, WarningOutlined,
 } from '@ant-design/icons-vue'
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
 
 import api, { ApiError } from '@/api/client'
 import type { ProcessingDetail, ProcessingList, ProcessingStageKey, ProcessingStatus } from '@/api/types'
 import DataWorkspaceHeader from '@/components/DataWorkspaceHeader.vue'
+import DatasetWorkbench from '@/components/DatasetWorkbench.vue'
 import ProcessingPayload from '@/components/ProcessingPayload.vue'
 import { formatOperatingTime, operatingClock } from '@/utils/clock'
 
@@ -27,6 +29,8 @@ const sourceLabels: Record<string, string> = {
   precip_hourly: '逐小时降水 CSV', precip_daily: '逐日降水 CSV',
 }
 
+const route = useRoute()
+const liveView = computed(() => route.query.view === 'live')
 const history = ref<ProcessingList | null>(null)
 const detail = ref<ProcessingDetail | null>(null)
 const selectedId = ref('')
@@ -117,10 +121,18 @@ function switchFilter(showIssues: boolean): void {
   goLatest()
 }
 
-onMounted(() => {
+function openLive(): void {
+  if (!liveView.value) return
+  const batch = typeof route.query.batch === 'string' ? route.query.batch : ''
+  if (batch) selectRound(batch)
   void refresh()
+}
+
+watch(() => [route.query.view, route.query.batch], openLive)
+onMounted(() => {
+  openLive()
   timer = setInterval(() => {
-    if (document.visibilityState === 'visible') void refresh()
+    if (liveView.value && document.visibilityState === 'visible') void refresh()
   }, 5_000)
 })
 
@@ -133,6 +145,12 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="processing data-workspace-content">
+    <nav class="processing-modes" aria-label="数据处理视图">
+      <RouterLink :to="{ query: {} }" :aria-current="!liveView ? 'page' : undefined"><DatabaseOutlined />离线处理</RouterLink>
+      <RouterLink :to="{ query: { view: 'live' } }" :aria-current="liveView ? 'page' : undefined"><ApartmentOutlined />实时摄取批次</RouterLink>
+    </nav>
+    <DatasetWorkbench v-if="!liveView" />
+    <template v-else>
     <DataWorkspaceHeader
       title="数据处理流水线"
       caption="按批次检查遥测从原始输入到可查读数、数据库提交与事件投递的过程。"
@@ -291,10 +309,35 @@ onBeforeUnmount(() => {
         </section>
       </div>
     </div>
+    </template>
   </div>
 </template>
 
 <style scoped>
+.processing-modes {
+  display: flex;
+  align-self: flex-start;
+  inline-size: fit-content;
+  gap: 4px;
+  padding: 4px;
+  border: 1px solid var(--data-edge);
+  border-radius: 14px;
+  background: var(--aeg-color-command-panel);
+}
+.processing-modes a {
+  display: flex;
+  min-height: 39px;
+  align-items: center;
+  gap: 8px;
+  padding: 0 15px;
+  border-radius: 10px;
+  color: var(--aeg-color-text-secondary);
+  font-weight: 650;
+}
+.processing-modes a[aria-current='page'] {
+  color: var(--aeg-color-text);
+  background: color-mix(in srgb, var(--aeg-color-brand) 20%, var(--aeg-color-command-raised));
+}
 .processing {
   container-type: inline-size;
   display: grid;

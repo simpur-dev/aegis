@@ -219,4 +219,12 @@ describe('设计令牌真源', () => {
     }
     expect(ratio(colorSlots.dark['masthead-tab-ink'], colorSlots.dark.brand)).toBeGreaterThanOrEqual(4.5)
   })
+
+  it('提亮卡面后，次要说明和地图工具栏文字仍清晰可读', () => {
+    for (const slots of Object.values(colorSlots)) {
+      expect(ratio(slots['text-secondary'], slots['overview-panel'])).toBeGreaterThanOrEqual(4.5)
+      expect(ratio(slots['text-muted'], slots['overview-tile'])).toBeGreaterThanOrEqual(4.5)
+      expect(ratio(slots['map-floatbar-text-muted'], slots['map-floatbar-bg'])).toBeGreaterThanOrEqual(4.5)
+    }
+  })
 })

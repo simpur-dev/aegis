@@ -15,8 +15,9 @@
 export interface AMapNamespace {
   Map: new (container: HTMLElement, options: Record<string, unknown>) => AMapMapInstance
   Marker: new (options: Record<string, unknown>) => AMapOverlay
-  CircleMarker: new (options: Record<string, unknown>) => AMapOverlay
+  CircleMarker: new (options: Record<string, unknown>) => AMapCircleMarker
   Polygon: new (options: Record<string, unknown>) => AMapOverlay
+  Polyline: new (options: Record<string, unknown>) => AMapOverlay
   Bounds?: new (southwest: [number, number], northeast: [number, number]) => object
   ImageLayer?: new (options: Record<string, unknown>) => AMapImageLayer
   TileLayer?: { Satellite?: new () => unknown; RoadNet?: new () => unknown }
@@ -30,7 +31,12 @@ export interface AMapMapInstance {
   setZoomAndCenter(zoom: number, center: [number, number], immediately?: boolean): void
   zoomIn(): void
   zoomOut(): void
+  setZoom(zoom: number, immediately?: boolean): void
+  getZooms(): [number, number]
   getZoom(): number
+  getCenter(): AMapLngLat
+  getPitch(): number
+  getRotation(): number
   getBounds(): { getSouthWest?(): AMapLngLat; getNorthEast?(): AMapLngLat } | null
   on(name: 'complete' | 'moveend' | 'zoomend', listener: () => void): void
   on(name: 'click', listener: (event: { lnglat?: AMapLngLat }) => void): void
@@ -50,6 +56,10 @@ export interface AMapOverlay {
 
 export interface AMapImageLayer extends AMapOverlay {
   setOpacity(value: number): void
+}
+
+export interface AMapCircleMarker extends AMapOverlay {
+  setCenter(center: [number, number]): void
 }
 
 export const AMAP_SCRIPT_ID = 'aegis-amap-jsapi'

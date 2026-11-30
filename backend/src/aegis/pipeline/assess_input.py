@@ -22,13 +22,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
-from aegis.domain.assess import AssessEvidence, FactorObservation, UnmappedMetric
+from aegis.domain.assess import AssessEvidence, FactorObservation, HistoricalReference, UnmappedMetric
 from aegis.domain.factors import factor_physical_bound, factor_unit, factor_valid_range
 from aegis.domain.messages import TelemetryReading, TriggerHit, now_iso, parse_iso
 from aegis.domain.provenance import DataKind, DataProvenance
@@ -157,6 +159,8 @@ class AssessEvidenceBuilder:
         max_observations: int = 48,
         max_unmapped: int = 24,
         max_payload_bytes: int = 48_000,
+        historical_lookup: Callable[[str], Awaitable[list[dict[str, Any]]]] | None = None,
+        allow_research_profiles: bool = False,
     ) -> None:
         if not 1 <= window_minutes <= 9_999:
             raise ValueError("window_minutes 必须在 1..9999（window 串最长 4 位数字）")
@@ -165,6 +169,8 @@ class AssessEvidenceBuilder:
         self._max_observations = max_observations
         self._max_unmapped = max_unmapped
         self._max_payload_bytes = max_payload_bytes
+        self._historical_lookup = historical_lookup
+        self._allow_research_profiles = allow_research_profiles
 
     @property
     def window(self) -> str:
@@ -188,8 +194,17 @@ class AssessEvidenceBuilder:
         generated_at = now_iso(moment)
 
         profile = await self._store.get_site_profile(region) if self._store is not None else None
-        raw, store_capped = self._collect(region, readings or (), since, moment)
+        if profile is not None and not self._allow_research_profiles:
+            profile = profile.operational_view()
+        raw, store_capped = self._collect(region, readings or (), since, moment, include_store=intake != "replay")
         notes: list[str] = []
+        historical = []
+        if self._historical_lookup is not None:
+            try:
+                rows = await asyncio.wait_for(self._historical_lookup(region), timeout=0.5)
+                historical = [HistoricalReference.model_validate(row) for row in rows]
+            except Exception:
+                notes.append("历史地理参考暂不可用。")
 
         # 单趟过滤 + 分组：此前对 raw 走了 5 趟（两个 sum、一个 listcomp、一个有限值循环、
         # 一个分组循环）。窗口上限 5,000 条时这些全pass 是白花的；结果口径逐项不变。
@@ -290,6 +305,7 @@ class AssessEvidenceBuilder:
             generated_at=generated_at,
             observations=observations,
             site_profile=profile,
+            historical_references=historical,
             provenance=provenance,
             unmapped_metrics=[UnmappedMetric(metric=metric, samples=samples, reason=reason) for metric, samples, reason in unmapped],
             notes=notes[:16],
@@ -300,7 +316,13 @@ class AssessEvidenceBuilder:
     # ---------- 采集与派生 ----------
 
     def _collect(
-        self, region: str, readings: Sequence[TelemetryReading], since: datetime, until: datetime
+        self,
+        region: str,
+        readings: Sequence[TelemetryReading],
+        since: datetime,
+        until: datetime,
+        *,
+        include_store: bool = True,
     ) -> tuple[list[TelemetryReading], bool]:
         """板面读数优先于库读视图；按 (station_id, metric, observed_at) 去重后再验窗口。
 
@@ -311,7 +333,7 @@ class AssessEvidenceBuilder:
         for reading in readings:
             merged.setdefault((reading.station_id, reading.metric, reading.observed_at), reading)
         store_capped = False
-        if self._store is not None:
+        if include_store and self._store is not None:
             stored = self._store.telemetry.query(
                 region_code=region,
                 since=now_iso(since),

@@ -10,7 +10,7 @@
     "octvertexnormals"
   ],
   "minzoom": 0,
-  "maxzoom": 7,
+  "maxzoom": 11,
   "bounds": [
     -180,
     -90,
@@ -81,6 +81,38 @@
         "endX": 196,
         "startY": 82,
         "endY": 89
+      }
+    ],
+    [
+      {
+        "startX": 377,
+        "endX": 377,
+        "startY": 168,
+        "endY": 168
+      }
+    ],
+    [
+      {
+        "startX": 754,
+        "endX": 755,
+        "startY": 336,
+        "endY": 336
+      }
+    ],
+    [
+      {
+        "startX": 1508,
+        "endX": 1511,
+        "startY": 672,
+        "endY": 673
+      }
+    ],
+    [
+      {
+        "startX": 3017,
+        "endX": 3022,
+        "startY": 1344,
+        "endY": 1347
       }
     ]
   ],

@@ -180,6 +180,27 @@ describe('建议条：点一下填进输入框，不代发', () => {
     expect(mockedChat).not.toHaveBeenCalled()
   })
 
+  it('快捷指令不会覆盖草稿，用户可以明确选择替换', async () => {
+    const wrapper = await renderView()
+    const input = byTestid(wrapper, 'field-message')
+    await input.setValue('尚未写完的现场记录')
+    await byTestid(wrapper, 'action-warning.list').trigger('click')
+    expect((input.element as HTMLTextAreaElement).value).toBe('尚未写完的现场记录')
+    await byTestid(wrapper, 'replace-draft').trigger('click')
+    expect((input.element as HTMLTextAreaElement).value).toBe('最近发布了哪些预警')
+    expect(mockedChat).not.toHaveBeenCalled()
+  })
+
+  it('收到回复后可以重新打开快捷指令，原有会话仍在', async () => {
+    const wrapper = await renderView()
+    mockedChat.mockReturnValue(framesOf([{ type: 'meta', session_id: 'sess_0001', llm_configured: true, actions: [] }]))
+    await sendMessage(wrapper, '最近的预警')
+    expect(byTestid(wrapper, 'caps-actions').exists()).toBe(false)
+    await byTestid(wrapper, 'reopen-shortcuts').trigger('click')
+    expect(byTestid(wrapper, 'action-warning.list').exists()).toBe(true)
+    expect(byTestid(wrapper, 'session-id').text()).toContain('sess_0001')
+  })
+
   it('需确认的动作也照样填得出来，确认这一步留给后端提案', async () => {
     const wrapper = await renderView()
     await wrapper.find('[data-testid="action-drill.start"]').trigger('click')

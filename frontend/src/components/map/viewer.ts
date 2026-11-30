@@ -5,7 +5,7 @@
  * - 纯逻辑（entities.ts / offline.ts 与 terrain.ts / basemap.ts 的决策函数）产出 plain data 与结论；
  * - 本文件把 plain data 变成 entity / imagery / terrain，并把相机事件回吐成 plain BBox + 缩放级；
  *   只回答"怎么画"，不回答"画什么、什么颜色"（那些在 entities.ts，已单测）。
- * - cesium 的**运行时**导入只有一处：`await import('cesium')`（本文件内），
+ * - cesium 的运行时导入在本文件内按需进行，
  *   其余全是 `import type`（编译期抹掉）。于是地图页不进首屏包，单测（jsdom 无 WebGL）永不触发它。
  *
  * 零外部服务口径（可 grep 自证）：
@@ -107,8 +107,10 @@ export interface MapSceneOptions {
   terrainUrl?: string
   basemap?: Partial<BasemapConfig>
   worldReliefUrl?: string
+  embedded?: boolean
   initialRectangle?: BBox
   historicalSites?: readonly HistoricalSite[]
+  regionalLandmarks?: readonly { id: string; label: string; lonlat: LngLat }[]
   historicalRelief?: ReliefImage & { surroundings?: ReliefImage; closeups?: readonly CloseupImage[] }
   historicalGeography?: {
     waterways: readonly ReferenceLine[]
@@ -118,6 +120,7 @@ export interface MapSceneOptions {
   onHistoricalRelief?: (status: HistoricalReliefStatus | null) => void
   onScaleChanged?: (scale: MapScale | null) => void
   onGlobalViewChanged?: (global: boolean) => void
+  onTilesLoading?: (loading: boolean) => void
   /** 探针用 fetch：生产传 window.fetch，特殊环境可注入假实现。 */
   fetchLike?: ProbeFetch
   browserOnline?: () => boolean
@@ -135,9 +138,24 @@ export interface MapSceneInfo {
   terrainMode: 'quantized-mesh' | 'ellipsoid'
 }
 
+export interface MapCameraView {
+  target: LngLat
+  rangeM: number
+  heading: number
+  pitch: number
+  targetElevationM?: number
+}
+
+export interface TerrainProfilePoint {
+  lonlat: LngLat
+  distanceM: number
+  elevationM: number
+}
+
 export interface MapScene {
   /** 幂等：要素 id 集合不变时跳过重建（相机每挪一点就重画会掉帧）。 */
   render(data: RenderData): void
+  setActive(active: boolean): void
   setWeather(layer: WeatherMapLayer): void
   /**
    * 换主题：把地球底色/图元色换到新档，并**重画全部图层**。
@@ -148,8 +166,13 @@ export interface MapScene {
   /** 当前生效的调色板（只读，供真机门禁核对画面确实按主题派生）。 */
   readonly palette: MapPalette
   focusAt(point: LngLat): void
-  fitBBox(box: BBox): void
-  zoomBy(direction: 1 | -1): void
+  fitBBox(box: BBox, duration?: number): void
+  flyView(view: MapCameraView, duration: number): void
+  orientView(overhead: boolean, duration: number): void
+  cancelFlight(): void
+  sampleProfile(from: LngLat, to: LngLat): Promise<TerrainProfilePoint[]>
+  showProfile(points: readonly TerrainProfilePoint[], index: number): void
+  zoomBy(direction: 1 | -1, anchor?: MapCameraView): void
   basemapSwitchBounds(): BBox | null
   currentZoom(): number
   setLayerVisible(layer: LayerName, visible: boolean): void
@@ -170,10 +193,38 @@ declare global {
  * 清单见 public/basemaps/README.md）。不设置则退回按 `import.meta.url` 猜路径，
  * 打包后必猜错，现场表现是"开发环境正常、构建产物白屏"。
  */
-function ensureCesiumBaseUrl(): void {
-  if (typeof window === 'undefined' || window.CESIUM_BASE_URL) return
-  const base = typeof import.meta.env?.BASE_URL === 'string' ? import.meta.env.BASE_URL : '/'
-  window.CESIUM_BASE_URL = `${base}cesium/`
+async function loadCesium(): Promise<CesiumModule> {
+  if (typeof window !== 'undefined' && !window.CESIUM_BASE_URL) {
+    const base = typeof import.meta.env?.BASE_URL === 'string' ? import.meta.env.BASE_URL : '/'
+    window.CESIUM_BASE_URL = `${base}cesium/`
+  }
+  const cesium = await import('cesium')
+  return cesium
+}
+
+async function sampleTerrainProfile(
+  cesium: CesiumModule, provider: Parameters<CesiumModule['sampleTerrainMostDetailed']>[0], from: LngLat, to: LngLat,
+): Promise<TerrainProfilePoint[]> {
+  const geodesic = new cesium.EllipsoidGeodesic(
+    cesium.Cartographic.fromDegrees(from.lon, from.lat),
+    cesium.Cartographic.fromDegrees(to.lon, to.lat),
+  )
+  const intervals = 64
+  const positions = Array.from({ length: intervals + 1 }, (_, index) => geodesic.interpolateUsingFraction(index / intervals))
+  const samples = await cesium.sampleTerrainMostDetailed(provider, positions)
+  if (samples.some(({ height }) => !Number.isFinite(height))) return []
+  return samples.map(({ longitude, latitude, height }, index) => ({
+    lonlat: { lon: cesium.Math.toDegrees(longitude), lat: cesium.Math.toDegrees(latitude) },
+    distanceM: geodesic.surfaceDistance * index / intervals,
+    elevationM: height,
+  }))
+}
+
+/** 与离线地图使用同源 DEM。高德视图无需创建第二个 WebGL 画布。 */
+export async function sampleLocalTerrainProfile(url: string, from: LngLat, to: LngLat): Promise<TerrainProfilePoint[]> {
+  const cesium = await loadCesium()
+  const provider = await cesium.CesiumTerrainProvider.fromUrl(url)
+  return sampleTerrainProfile(cesium, provider, from, to)
 }
 
 function rectArray(box: BBox): [number, number, number, number] {
@@ -379,10 +430,6 @@ const CASE_RELIEF_FADE_START_M = 78_000
 const CASE_RELIEF_FADE_END_M = 120_000
 
 export async function createMapScene(el: HTMLElement, options: MapSceneOptions = {}): Promise<MapScene> {
-  ensureCesiumBaseUrl()
-  const cesium = await import('cesium')
-  applyOfflineCredits(cesium)
-
   const basemapConfig: BasemapConfig = { ...DEFAULT_BASEMAP_CONFIG, ...options.basemap }
   const terrainUrl = options.terrainUrl ?? DEFAULT_TERRAIN_URL
   const fetchLike: ProbeFetch =
@@ -401,28 +448,23 @@ export async function createMapScene(el: HTMLElement, options: MapSceneOptions =
    * 0×420、相机 `setView` 算成全球视野（真机实测：宿主 811×490，画面一片空白且无报错）。
    * 等不到（超时）也照常建场：后面还有 ResizeObserver 兜底，不能因此让页面永远停在 Loading。
    */
-  await waitForContainerSize(el)
-
-  const facts = await collectFacts({
-    fetch: fetchLike,
-    browserOnline: browserOnline(),
-    targets: {
-      api: '/healthz',
-      basemapTemplate: tileUrlForTemplate(basemapConfig.template),
-      terrain: terrainProbeUrl(terrainUrl),
-      localBasemap: basemapConfig.pmtilesUrl,
-    },
-  })
-
-  const terrainSetup = await createTerrainSetup(
-    cesium,
-    chooseTerrainMode({
-      configuredUrl: terrainUrl,
-      layerJsonReachable: facts.terrainReachable,
-      browserOnline: facts.browserOnline,
-      origin: options.origin,
+  const ready = Promise.all([
+    collectFacts({
+      fetch: fetchLike,
+      browserOnline: browserOnline(),
+      targets: {
+        // 业务接口由状态面板独立探测，底图建场只等同源静态资源。
+        api: '',
+        basemapTemplate: tileUrlForTemplate(basemapConfig.template),
+        terrain: terrainProbeUrl(terrainUrl),
+        localBasemap: basemapConfig.pmtilesUrl,
+      },
     }),
-  )
+    waitForContainerSize(el),
+  ])
+  const cesium = await loadCesium()
+  const [facts] = await ready
+  applyOfflineCredits(cesium)
 
   // 探针两路瓦片可达性 → 底图决策入参：basemapReachable=XYZ 模板可取，localBasemapAvailable=PMTiles 文件在。
   const source = chooseBasemapSource(
@@ -430,18 +472,20 @@ export async function createMapScene(el: HTMLElement, options: MapSceneOptions =
     basemapConfig,
     options.origin,
   )
-  const basemapSetup = await createBasemapSetup(cesium, source)
-  let worldLayer: ImageryLayer | null = null
-  if (options.worldReliefUrl) {
-    try {
-      const provider = await cesium.TileMapServiceImageryProvider.fromUrl(options.worldReliefUrl, {
+  const [terrainSetup, basemapSetup, worldLayer] = await Promise.all([
+    createTerrainSetup(cesium, chooseTerrainMode({
+      configuredUrl: terrainUrl,
+      layerJsonReachable: facts.terrainReachable,
+      browserOnline: facts.browserOnline,
+      origin: options.origin,
+    })),
+    createBasemapSetup(cesium, source),
+    options.worldReliefUrl
+      ? cesium.TileMapServiceImageryProvider.fromUrl(options.worldReliefUrl, {
         credit: '全球地形 · Natural Earth II',
-      })
-      worldLayer = new cesium.ImageryLayer(provider)
-    } catch {
-      // 全球影像读取失败时保留自托管全域瓦片。
-    }
-  }
+      }).then((provider) => new cesium.ImageryLayer(provider)).catch(() => null)
+      : null,
+  ])
 
   const viewer: CesiumViewer = new cesium.Viewer(el, {
     baseLayer: worldLayer ?? basemapSetup.layer,
@@ -460,6 +504,8 @@ export async function createMapScene(el: HTMLElement, options: MapSceneOptions =
     // 高原现场多为轻薄本/三防机：只在场景变化时重绘，静置几乎不吃 CPU。
     requestRenderMode: true,
     maximumRenderTimeChange: Number.POSITIVE_INFINITY,
+    useBrowserRecommendedResolution: false,
+    msaaSamples: options.embedded ? 1 : 2,
     terrainProvider: terrainSetup.provider as TerrainProvider,
   })
   if (worldLayer && basemapSetup.layer) viewer.imageryLayers.add(basemapSetup.layer)
@@ -472,7 +518,23 @@ export async function createMapScene(el: HTMLElement, options: MapSceneOptions =
    */
   let viewApplied = el.clientWidth > 0
   let destroyed = false
+  let cameraMoving = false
+  let restoreQualityTimer: ReturnType<typeof setTimeout> | undefined
+  let lastMotionPose: number[] | undefined
   let rainImagery: ImageryLayer | null = null
+  let referenceRainImagery: ImageryLayer | null = null
+
+  function applyRenderQuality(): void {
+    const dpr = globalThis.devicePixelRatio || 1
+    const cssPixels = (el.clientWidth || 1) * (el.clientHeight || 1)
+    const pixelBudget = cameraMoving ? 1_050_000 : 4_000_000
+    const ratioLimit = cameraMoving ? 0.9 : options.embedded ? 1.25 : 1.5
+    const scale = Math.min(1, ratioLimit / dpr, Math.sqrt(pixelBudget / cssPixels) / dpr)
+    if (viewer.resolutionScale !== scale) viewer.resolutionScale = scale
+    viewer.scene.globe.maximumScreenSpaceError = cameraMoving ? 5 : 2
+    viewer.scene.requestRender()
+  }
+  applyRenderQuality()
   /**
    * 容器尺寸变化 → 让 Cesium 跟着重排。
    *
@@ -485,6 +547,7 @@ export async function createMapScene(el: HTMLElement, options: MapSceneOptions =
       ? null
       : new ResizeObserver(() => {
           if (viewer.isDestroyed()) return
+          applyRenderQuality()
           viewer.resize()
           if (!viewApplied && el.clientWidth > 0) {
             viewer.camera.setView({ destination: cesium.Rectangle.fromDegrees(...rectArray(initialRectangle)) })
@@ -532,8 +595,9 @@ export async function createMapScene(el: HTMLElement, options: MapSceneOptions =
    * 现在队列每变一次就要一帧（进队/出队都算），静置时仍然一帧都不多画。
    */
   viewer.scene.globe.tileLoadProgressEvent.addEventListener((remaining) => {
+    options.onTilesLoading?.(remaining > 0)
     viewer.scene.requestRender()
-    if (remaining === 0 && options.onScaleChanged) options.onScaleChanged(mapScale())
+    if (remaining === 0 && !cameraMoving && options.onScaleChanged) options.onScaleChanged(mapScale())
   })
   viewer.scene.screenSpaceCameraController.maximumZoomDistance = GLOBAL_ZOOM_DISTANCE_M
   viewer.scene.screenSpaceCameraController.minimumZoomDistance = 200
@@ -563,6 +627,12 @@ export async function createMapScene(el: HTMLElement, options: MapSceneOptions =
     history.show = false
     void viewer.dataSources.add(history)
   }
+  const landmarks = options.regionalLandmarks?.length ? new cesium.CustomDataSource('regional-landmarks') : null
+  if (landmarks) void viewer.dataSources.add(landmarks)
+  const profileSource = new cesium.CustomDataSource('terrain-profile')
+  void viewer.dataSources.add(profileSource)
+  let activeProfile: readonly TerrainProfilePoint[] = []
+  let profileCursor: Entity | null = null
   const geography = options.historicalGeography ? new cesium.CustomDataSource('gyirong-geography') : null
   const geographyCredit = geography ? new cesium.Credit('© OpenStreetMap', true) : null
   if (geography) {
@@ -571,6 +641,7 @@ export async function createMapScene(el: HTMLElement, options: MapSceneOptions =
   }
   const closeupDetails = options.historicalGeography?.closeup
   const detail = closeupDetails ? new cesium.CustomDataSource('gyirong-closeup') : null
+  let closeupDrawn = false
   if (detail) {
     detail.show = false
     void viewer.dataSources.add(detail)
@@ -579,31 +650,31 @@ export async function createMapScene(el: HTMLElement, options: MapSceneOptions =
   let loadingRelief = false
   let surroundingRelief: ImageryLayer | null = null
   let loadingSurroundings = false
+  let surroundingsFailed = false
   const closeups: CloseupLayer[] = (options.historicalRelief?.closeups ?? []).map((image) => ({ image, layer: null, state: 'idle' }))
   let historicalView = false
   let reliefFailed = false
   let reliefStatus: HistoricalReliefStatus | null = null
 
-  function centerInReliefBounds(bounds: BBox): boolean {
-    const { canvas, globe } = viewer.scene
-    const center = new cesium.Cartesian2(canvas.clientWidth / 2, canvas.clientHeight / 2)
-    const position = viewer.camera.pickEllipsoid(center, globe.ellipsoid)
-    if (!position) return false
-    const { longitude, latitude } = globe.ellipsoid.cartesianToCartographic(position)
-    const lon = cesium.Math.toDegrees(longitude)
-    const lat = cesium.Math.toDegrees(latitude)
-    return bounds.west <= lon && lon <= bounds.east && bounds.south <= lat && lat <= bounds.north
-  }
-
   function updateHistoricalView(): void {
+    if (landmarks) landmarks.show = !historicalView && !globalView
     if (!history) return
-    if (rainImagery && viewer.imageryLayers.indexOf(rainImagery) < viewer.imageryLayers.length - 1) {
+    const top = viewer.imageryLayers.length - 1
+    if (referenceRainImagery && viewer.imageryLayers.indexOf(referenceRainImagery) < top - Number(!!rainImagery)) {
+      viewer.imageryLayers.raiseToTop(referenceRainImagery)
+    }
+    if (rainImagery && viewer.imageryLayers.indexOf(rainImagery) < top) {
       viewer.imageryLayers.raiseToTop(rainImagery)
     }
     const height = viewer.camera.positionCartographic.height
     const inCaseScale = historicalView && height < CASE_RELIEF_FADE_END_M
+    const center = inCaseScale ? viewGround() : null
+    const coordinates = center && viewer.scene.globe.ellipsoid.cartesianToCartographic(center)
+    const lon = coordinates ? cesium.Math.toDegrees(coordinates.longitude) : Number.NaN
+    const lat = coordinates ? cesium.Math.toDegrees(coordinates.latitude) : Number.NaN
+    const centerInBounds = (bounds: BBox) => bounds.west <= lon && lon <= bounds.east && bounds.south <= lat && lat <= bounds.north
     const bounds = options.historicalRelief?.bounds
-    const inCaseArea = inCaseScale && (!bounds || centerInReliefBounds(bounds))
+    const inCaseArea = inCaseScale && (!bounds || centerInBounds(bounds))
     history.show = inCaseArea
     if (geography && geographyCredit && geography.show !== inCaseArea) {
       geography.show = inCaseArea
@@ -612,6 +683,7 @@ export async function createMapScene(el: HTMLElement, options: MapSceneOptions =
     }
 
     const surroundings = options.historicalRelief?.surroundings
+    if (historicalView && (height >= CASE_RELIEF_FADE_START_M || (coordinates && !inCaseArea))) void loadSurroundingRelief()
     if (surroundingRelief) {
       surroundingRelief.alpha = cesium.Math.clamp((360_000 - height) / 140_000, 0, 1)
       surroundingRelief.show = historicalView && surroundingRelief.alpha > 0
@@ -624,7 +696,7 @@ export async function createMapScene(el: HTMLElement, options: MapSceneOptions =
     let closeupStatus: CloseupImage['status'] | null = null
     for (const entry of closeups) {
       const { image } = entry
-      const show = inCaseScale && height < image.maxHeightM && centerInReliefBounds(image.bounds)
+      const show = inCaseScale && height < image.maxHeightM && centerInBounds(image.bounds)
       if (show && entry.state === 'idle') void loadCloseup(entry)
       if (!entry.layer) continue
       entry.layer.show = show
@@ -632,14 +704,17 @@ export async function createMapScene(el: HTMLElement, options: MapSceneOptions =
       if (show) closeupStatus = image.status
     }
     const detailBounds = closeups[0]?.image.bounds
-    if (detail) detail.show = inCaseScale && height < 8_500 && !!detailBounds && centerInReliefBounds(detailBounds)
+    if (detail) {
+      detail.show = inCaseScale && height < 8_500 && !!detailBounds && centerInBounds(detailBounds)
+      if (detail.show && !closeupDrawn) drawCloseup()
+    }
     viewer.scene.screenSpaceCameraController.minimumZoomDistance = detail?.show ? 90 : 200
 
     let nextStatus: HistoricalReliefStatus | null = null
     if (historicalView) {
       if (closeupStatus) nextStatus = closeupStatus
       else if (localRelief && inCaseArea) nextStatus = 'visible'
-      else if (surroundingRelief?.show && surroundings && centerInReliefBounds(surroundings.bounds)) nextStatus = 'surroundings'
+      else if (surroundingRelief?.show && surroundings && centerInBounds(surroundings.bounds)) nextStatus = 'surroundings'
       else if (localRelief) nextStatus = 'outside'
       else if (reliefFailed) nextStatus = 'unavailable'
     }
@@ -696,7 +771,7 @@ export async function createMapScene(el: HTMLElement, options: MapSceneOptions =
 
   async function loadSurroundingRelief(): Promise<void> {
     const relief = options.historicalRelief?.surroundings
-    if (!relief || surroundingRelief || loadingSurroundings) return
+    if (!relief || surroundingRelief || loadingSurroundings || surroundingsFailed) return
     loadingSurroundings = true
     try {
       const provider = await cesium.SingleTileImageryProvider.fromUrl(relief.url, {
@@ -711,6 +786,7 @@ export async function createMapScene(el: HTMLElement, options: MapSceneOptions =
       updateHistoricalView()
       viewer.scene.requestRender()
     } catch {
+      surroundingsFailed = true
       // 周边影像缺失时继续使用全域瓦片和已加载的案例影像。
     } finally {
       loadingSurroundings = false
@@ -720,40 +796,40 @@ export async function createMapScene(el: HTMLElement, options: MapSceneOptions =
   const weather = new cesium.CustomDataSource('map-weather')
   void viewer.dataSources.add(weather)
   let weatherLayer = EMPTY_WEATHER_LAYER
-  let rainRequest = 0
+  const rainRequests = { main: 0, reference: 0 }
 
-  function updateRainOpacity(): void {
-    if (rainImagery) rainImagery.alpha = weatherLayer.subdued ? 0.32 : 1
-  }
-
-  function removeRainImagery(): void {
+  function updateRainPresentation(): void {
+    const comparison = weatherLayer.comparison
+    viewer.scene.splitPosition = comparison?.split ?? 0.5
     if (rainImagery) {
-      viewer.imageryLayers.remove(rainImagery)
-      rainImagery = null
+      rainImagery.alpha = weatherLayer.subdued ? 0.32 : 1
+      rainImagery.splitDirection = comparison ? cesium.SplitDirection.RIGHT : cesium.SplitDirection.NONE
     }
+    if (referenceRainImagery) {
+      referenceRainImagery.alpha = weatherLayer.subdued ? 0.32 : 1
+      referenceRainImagery.splitDirection = cesium.SplitDirection.LEFT
+    }
+    viewer.scene.requestRender()
   }
 
-  async function drawRain(rain: WeatherMapLayer['rain']): Promise<void> {
-    const request = ++rainRequest
-    if (!rain) {
-      removeRainImagery()
-      return
-    }
+  async function drawRain(slot: keyof typeof rainRequests, rain: WeatherMapLayer['rain']): Promise<void> {
+    const request = ++rainRequests[slot]
+    const previous = slot === 'main' ? rainImagery : referenceRainImagery
+    if (previous) viewer.imageryLayers.remove(previous)
+    if (slot === 'main') rainImagery = null
+    else referenceRainImagery = null
+    if (!rain) return
     try {
       const provider = await cesium.SingleTileImageryProvider.fromUrl(rain.url, {
         rectangle: cesium.Rectangle.fromDegrees(...rectArray(rain.bounds)),
       })
-      if (destroyed || request !== rainRequest) return
-      removeRainImagery()
-      rainImagery = viewer.imageryLayers.addImageryProvider(provider)
-      updateRainOpacity()
-      viewer.scene.requestRender()
+      if (destroyed || request !== rainRequests[slot]) return
+      const layer = viewer.imageryLayers.addImageryProvider(provider)
+      if (slot === 'main') rainImagery = layer
+      else referenceRainImagery = layer
+      updateRainPresentation()
     } catch {
-      if (!destroyed && request === rainRequest) {
-        // 失败时清掉过期色面，当前帧仍可查格点读数。
-        removeRainImagery()
-        viewer.scene.requestRender()
-      }
+      if (!destroyed && request === rainRequests[slot]) viewer.scene.requestRender()
     }
   }
 
@@ -880,8 +956,43 @@ export async function createMapScene(el: HTMLElement, options: MapSceneOptions =
   }
   drawHistory()
 
+  function drawLandmarks(): void {
+    if (!landmarks || !options.regionalLandmarks) return
+    landmarks.entities.removeAll()
+    const ground = cesium.HeightReference.CLAMP_TO_GROUND
+    const background = cesium.Color.fromCssColorString(palette.labelBackground)
+    for (const point of options.regionalLandmarks) {
+      landmarks.entities.add({
+        id: point.id,
+        position: cesium.Cartesian3.fromDegrees(point.lonlat.lon, point.lonlat.lat),
+        point: {
+          pixelSize: 10,
+          color: cesium.Color.fromCssColorString(palette.historicalMarker),
+          outlineColor: background,
+          outlineWidth: 2,
+          heightReference: ground,
+          disableDepthTestDistance: Number.POSITIVE_INFINITY,
+        },
+        label: {
+          text: point.label,
+          font: '600 14px "Microsoft YaHei", sans-serif',
+          pixelOffset: new cesium.Cartesian2(0, -16),
+          fillColor: cesium.Color.fromCssColorString(palette.labelText),
+          showBackground: true,
+          backgroundColor: background.withAlpha(0.93),
+          horizontalOrigin: cesium.HorizontalOrigin.CENTER,
+          verticalOrigin: cesium.VerticalOrigin.BOTTOM,
+          heightReference: ground,
+          disableDepthTestDistance: Number.POSITIVE_INFINITY,
+        },
+      })
+    }
+  }
+  drawLandmarks()
+
   function drawCloseup(): void {
     if (!detail || !closeupDetails) return
+    closeupDrawn = true
     detail.entities.removeAll()
     const outline = cesium.Color.fromCssColorString(palette.labelBackground).withAlpha(0.8)
     const road = cesium.Color.fromCssColorString(palette.closeupRoad)
@@ -916,8 +1027,6 @@ export async function createMapScene(el: HTMLElement, options: MapSceneOptions =
       }
     }
   }
-  drawCloseup()
-
   const signatures = {} as Record<LayerName, string>
   for (const name of LAYER_NAMES) signatures[name] = ''
 
@@ -955,7 +1064,8 @@ export async function createMapScene(el: HTMLElement, options: MapSceneOptions =
     for (const name of LAYER_NAMES) signatures[name] = '#aegis-rebuild-for-theme#'
     if (lastData) render(lastData)
     drawHistory()
-    drawCloseup()
+    drawLandmarks()
+    if (closeupDrawn) drawCloseup()
     if (weatherLayer.points.length) drawWeather()
     viewer.scene.requestRender()
   }
@@ -965,7 +1075,9 @@ export async function createMapScene(el: HTMLElement, options: MapSceneOptions =
     const picked = viewer.scene.pick(event.position) as { id?: unknown } | undefined
     const feature = picked?.id
     const id = typeof feature === 'object' && feature !== null && 'id' in feature ? feature.id : feature
-    if (typeof id === 'string' && !id.startsWith('outline-weather-cell-')) {
+    const decoration = typeof id === 'string' && [geography, detail, profileSource]
+      .some((source) => source?.entities.getById(id) === feature)
+    if (typeof id === 'string' && !decoration && !id.startsWith('outline-weather-cell-')) {
       options.onSelect?.(id)
       return
     }
@@ -977,15 +1089,52 @@ export async function createMapScene(el: HTMLElement, options: MapSceneOptions =
     } else options.onSelect?.(null)
   }, cesium.ScreenSpaceEventType.LEFT_CLICK)
 
-  const onCameraChanged = (): void => {
-    updateWorldView()
-    updateHistoricalView()
+  let lastReadout = Number.NEGATIVE_INFINITY
+  const publishReadout = (): void => {
+    lastReadout = performance.now()
     options.onViewChanged?.(currentBBox(), currentZoom())
     if (options.onScaleChanged) options.onScaleChanged(mapScale())
   }
+  const onCameraChanged = (): void => {
+    updateWorldView()
+    updateHistoricalView()
+    if (!cameraMoving || performance.now() - lastReadout >= 120) publishReadout()
+  }
+  const scheduleQualityRestore = (): void => {
+    clearTimeout(restoreQualityTimer)
+    restoreQualityTimer = setTimeout(() => {
+      cameraMoving = false
+      lastMotionPose = undefined
+      applyRenderQuality()
+      publishReadout()
+    }, 220)
+  }
+  const trackCameraMotion = (): void => {
+    if (!cameraMoving) return
+    const { positionWC, directionWC } = viewer.camera
+    // 地形回填产生的亚厘米位移可以让 Cesium 延后发 moveEnd。
+    const pose = [positionWC.x, positionWC.y, positionWC.z, directionWC.x, directionWC.y, directionWC.z]
+    if (lastMotionPose && lastMotionPose.every((value, index) => Math.abs(value - pose[index]) < (index < 3 ? 0.02 : 0.000001))) return
+    lastMotionPose = pose
+    scheduleQualityRestore()
+  }
+  const onMoveStart = (): void => {
+    if (cameraMoving) return
+    cameraMoving = true
+    applyRenderQuality()
+    scheduleQualityRestore()
+  }
+  const onMoveEnd = (): void => {
+    updateWorldView()
+    updateHistoricalView()
+    publishReadout()
+    if (cameraMoving) scheduleQualityRestore()
+  }
   viewer.camera.percentageChanged = options.onScaleChanged ? 0.08 : 0.25
   viewer.camera.changed.addEventListener(onCameraChanged)
-  if (options.onScaleChanged || history) viewer.camera.moveEnd.addEventListener(onCameraChanged)
+  viewer.camera.moveStart.addEventListener(onMoveStart)
+  viewer.camera.moveEnd.addEventListener(onMoveEnd)
+  viewer.scene.postRender.addEventListener(trackCameraMotion)
   // 装配完先推一次：`camera.changed` 只在**变化**时发，不推的话面板一直停在"视野：未就绪"、
   // 缩放报 0，而且按视野过滤图层的那条路一直拿不到 bbox（浏览器实测：不动鼠标就一直是未就绪）。
   onCameraChanged()
@@ -1009,6 +1158,11 @@ export async function createMapScene(el: HTMLElement, options: MapSceneOptions =
   function pickGround(pixel: Cartesian2) {
     const ray = viewer.camera.getPickRay(pixel)
     return (ray && viewer.scene.globe.pick(ray, viewer.scene)) ?? viewer.camera.pickEllipsoid(pixel, viewer.scene.globe.ellipsoid)
+  }
+
+  function viewGround() {
+    const canvas = viewer.scene.canvas
+    return pickGround(new cesium.Cartesian2(canvas.clientWidth / 2, canvas.clientHeight / 2))
   }
 
   function mapScale(): MapScale | null {
@@ -1035,15 +1189,51 @@ export async function createMapScene(el: HTMLElement, options: MapSceneOptions =
   let pendingFitBounds: BBox | null = null
   const clearPendingFit = (): void => { pendingFitBounds = null }
 
+  function terrainPosition(target: LngLat, targetElevationM?: number) {
+    const point = cesium.Cartographic.fromDegrees(target.lon, target.lat)
+    const elevation = targetElevationM ?? viewer.scene.globe.getHeight(point) ?? 0
+    return cesium.Cartesian3.fromRadians(point.longitude, point.latitude, elevation)
+  }
+
+  function flyView(view: MapCameraView, duration: number): void {
+    const center = terrainPosition(view.target, view.targetElevationM)
+    viewer.camera.cancelFlight()
+    viewer.camera.flyToBoundingSphere(new cesium.BoundingSphere(center, 12), {
+      duration,
+      offset: new cesium.HeadingPitchRange(cesium.Math.toRadians(view.heading), cesium.Math.toRadians(view.pitch), view.rangeM),
+      easingFunction: cesium.EasingFunction.CUBIC_IN_OUT,
+    })
+  }
+
+  async function sampleProfile(from: LngLat, to: LngLat): Promise<TerrainProfilePoint[]> {
+    if (terrainSetup.mode !== 'quantized-mesh') return []
+    return sampleTerrainProfile(cesium, viewer.terrainProvider, from, to)
+  }
+
   return {
     render,
+    setActive: (active) => {
+      if (viewer.useDefaultRenderLoop === active) return
+      viewer.useDefaultRenderLoop = active
+      if (!active) {
+        viewer.camera.cancelFlight()
+        clearTimeout(restoreQualityTimer)
+        cameraMoving = false
+        lastMotionPose = undefined
+      } else {
+        applyRenderQuality()
+      }
+    },
     setWeather: (layer) => {
       if (weatherLayer === layer) return
       const rainChanged = weatherLayer.rain !== layer.rain
+      const referenceChanged = weatherLayer.comparison?.reference !== layer.comparison?.reference
+      const markersChanged = weatherLayer.points !== layer.points || weatherLayer.selected !== layer.selected
       weatherLayer = layer
-      if (rainChanged) void drawRain(layer.rain)
-      else updateRainOpacity()
-      drawWeather()
+      if (rainChanged) void drawRain('main', layer.rain)
+      if (referenceChanged) void drawRain('reference', layer.comparison?.reference)
+      updateRainPresentation()
+      if (markersChanged) drawWeather()
     },
     setTheme,
     get palette() {
@@ -1052,25 +1242,83 @@ export async function createMapScene(el: HTMLElement, options: MapSceneOptions =
     focusAt: (point) => {
       viewer.camera.flyTo({ destination: cesium.Cartesian3.fromDegrees(point.lon, point.lat, 20_000), duration: 1.2 })
     },
-    fitBBox: (box) => {
+    flyView,
+    orientView: (overhead, duration) => {
+      const center = viewGround()
+      if (!center) return
+      const target = viewer.scene.globe.ellipsoid.cartesianToCartographic(center)
+      flyView({
+        target: { lon: cesium.Math.toDegrees(target.longitude), lat: cesium.Math.toDegrees(target.latitude) },
+        rangeM: cesium.Cartesian3.distance(viewer.camera.positionWC, center),
+        heading: overhead ? 0 : 24,
+        pitch: overhead ? -90 : -47,
+      }, duration)
+    },
+    cancelFlight: () => viewer.camera.cancelFlight(),
+    sampleProfile,
+    showProfile: (points, index) => {
+      if (points !== activeProfile) {
+        profileSource.entities.removeAll()
+        profileCursor = null
+        activeProfile = points
+        if (points.length > 1) {
+          profileSource.entities.add({
+            polyline: {
+              positions: points.map(({ lonlat }) => cesium.Cartesian3.fromDegrees(lonlat.lon, lonlat.lat)),
+              width: 4,
+              clampToGround: true,
+              material: new cesium.PolylineDashMaterialProperty({
+                color: cesium.Color.fromCssColorString(palette.labelText),
+                dashLength: 20,
+              }),
+            },
+          })
+        }
+      }
+      const point = points[index]
+      if (point) {
+        const position = cesium.Cartesian3.fromDegrees(point.lonlat.lon, point.lonlat.lat)
+        if (profileCursor?.position instanceof cesium.ConstantPositionProperty) profileCursor.position.setValue(position)
+        else profileCursor = profileSource.entities.add({
+          position,
+          point: {
+            pixelSize: 14,
+            color: cesium.Color.fromCssColorString(palette.historicalRoad),
+            outlineColor: cesium.Color.fromCssColorString(palette.labelBackground),
+            outlineWidth: 3,
+            heightReference: cesium.HeightReference.CLAMP_TO_GROUND,
+            disableDepthTestDistance: Number.POSITIVE_INFINITY,
+          },
+        })
+      }
+      viewer.scene.requestRender()
+    },
+    fitBBox: (box, duration = 1.2) => {
       viewer.camera.cancelFlight()
       pendingFitBounds = box
       viewer.camera.flyTo({
         destination: cesium.Rectangle.fromDegrees(...rectArray(box)),
-        duration: 1.2,
+        duration,
         complete: clearPendingFit,
         cancel: clearPendingFit,
       })
     },
-    zoomBy: (direction) => {
+    zoomBy: (direction, anchor) => {
       const position = viewer.camera.positionCartographic
       const ground = viewer.scene.globe.getHeight(position) ?? 0
-      const height = Math.max(0, position.height - ground)
+      const target = anchor ? terrainPosition(anchor.target, anchor.targetElevationM) : viewGround()
+      const distance = target
+        ? cesium.Cartesian3.distance(viewer.camera.positionWC, target)
+        : Math.max(0, position.height - ground)
       const { minimumZoomDistance, maximumZoomDistance: limit } = viewer.scene.screenSpaceCameraController
-      if (direction === -1 && height >= limit) return
-      const next = cesium.Math.clamp(height * (direction === 1 ? 0.66 : 1.5), minimumZoomDistance * 1.3, limit)
+      if (direction === -1 && distance >= limit) return
+      const next = cesium.Math.clamp(distance * (direction === 1 ? 0.66 : 1.5), minimumZoomDistance * 1.3, limit)
+      if (anchor) {
+        flyView({ ...anchor, rangeM: next }, 0)
+        return
+      }
       viewer.camera.cancelFlight()
-      viewer.camera.zoomIn(height - next)
+      viewer.camera.zoomIn(distance - next)
       viewer.scene.requestRender()
     },
     basemapSwitchBounds: () => pendingFitBounds ?? currentBBox(),
@@ -1084,18 +1332,18 @@ export async function createMapScene(el: HTMLElement, options: MapSceneOptions =
       historicalView = visible
       viewer.scene.screenSpaceCameraController.maximumZoomDistance = visible ? CASE_ZOOM_DISTANCE_M : GLOBAL_ZOOM_DISTANCE_M
       updateHistoricalView()
-      if (visible) {
-        void loadHistoricalRelief()
-        void loadSurroundingRelief()
-      }
+      if (visible) void loadHistoricalRelief()
       viewer.scene.requestRender()
     },
     destroy: () => {
       if (destroyed) return
       destroyed = true
+      clearTimeout(restoreQualityTimer)
       resizeObserver?.disconnect()
       viewer.camera.changed.removeEventListener(onCameraChanged)
-      if (options.onScaleChanged || history) viewer.camera.moveEnd.removeEventListener(onCameraChanged)
+      viewer.camera.moveStart.removeEventListener(onMoveStart)
+      viewer.camera.moveEnd.removeEventListener(onMoveEnd)
+      viewer.scene.postRender.removeEventListener(trackCameraMotion)
       handler.removeInputAction(cesium.ScreenSpaceEventType.LEFT_CLICK)
       handler.destroy()
       viewer.dataSources.removeAll(true)

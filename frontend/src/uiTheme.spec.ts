@@ -115,6 +115,9 @@ describe('UI 基座', () => {
     }
     expect(workspaceFor(router.resolve('/map')).key).toBe('duty')
     expect(workspaceFor(router.resolve('/simulation')).key).toBe('research')
+    expect(workspaceFor(router.resolve('/monitor')).key).toBe('duty')
+    expect(workspaceFor(router.resolve('/metrics')).key).toBe('research')
+    expect(WORKSPACES[2]).not.toHaveProperty('pages')
     expect(workspaceFor(router.resolve('/monitor#drill')).key).toBe('duty')
   })
 
@@ -127,7 +130,6 @@ describe('UI 基座', () => {
     const routes = [...routerText.matchAll(/path:\s*'\/([a-z-]+)'[^}]*?meta:\s*\{([^}]*)\}/g)].map((match) => ({
       name: `${match[1]!.split('-').map((part) => part[0]!.toUpperCase() + part.slice(1)).join('')}View.vue`,
       immersive: /immersive:\s*true/.test(match[2] as string),
-      dataWorkspace: /workspace:\s*'data'/.test(match[2] as string),
     }))
     const workspaceHeader = readRepoFile('frontend', 'src', 'components', 'DataWorkspaceHeader.vue')
     expect(workspaceHeader).toContain("import PageHero from '@/components/PageHero.vue'")
@@ -147,13 +149,16 @@ describe('UI 基座', () => {
         expect(text, `${route.name} 模板里没放编辑器头部`).toMatch(/<EditorHeader[\s>]/)
         continue
       }
-      const header = route.dataWorkspace ? 'DataWorkspaceHeader' : 'PageHero'
-      expect(text, `${route.name} 没接页头组件`).toContain(`import ${header} from '@/components/${header}.vue'`)
-      const opening = text.match(new RegExp(`<${header}\\b[^>]*>`))?.[0]
-      expect(opening, `${route.name} 模板里没用页头`).toBeDefined()
-      expect(opening, `${route.name} 的页头没给标题`).toMatch(/[:\s]title=/)
-      expect(opening, `${route.name} 的页头没给说明句（caption）`).toMatch(/[:\s]caption=/)
-      expect(opening, `${route.name} 又传回了单字形图标 icon=`).not.toMatch(/[:\s]icon=/)
+      const registeredHeaders = ['DataWorkspaceHeader', 'PageHero']
+        .filter((header) => text.includes(`import ${header} from '@/components/${header}.vue'`))
+      expect(registeredHeaders.length, `${route.name} 应接入统一页头`).toBeGreaterThan(0)
+      for (const header of registeredHeaders) {
+        const opening = text.match(new RegExp(`<${header}\\b[^>]*>`))?.[0]
+        expect(opening, `${route.name} 模板里没用页头`).toBeDefined()
+        expect(opening, `${route.name} 的页头没给标题`).toMatch(/[:\s]title=/)
+        expect(opening, `${route.name} 的页头没给说明句（caption）`).toMatch(/[:\s]caption=/)
+        expect(opening, `${route.name} 又传回了单字形图标 icon=`).not.toMatch(/[:\s]icon=/)
+      }
     }
   })
 

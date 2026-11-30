@@ -16,7 +16,7 @@ from typing import Any
 
 from pydantic import BaseModel
 
-from aegis.domain.operator import OperatorRole, role_at_least
+from aegis.domain.operator import OperatorRole
 from aegis.services.assistant.base import Action, ActionDomain, ActionError
 
 _NAME_RE = re.compile(r"^[a-z_]+\.[a-z_]+$")
@@ -56,7 +56,7 @@ class ActionRegistry:
         rows: list[dict[str, Any]] = []
         for action in self._actions.values():
             spec = action.spec
-            allowed = role is not None and role_at_least(role, spec.required_role)
+            allowed = spec.allows(role)
             rows.append(
                 {
                     "action": spec.name,

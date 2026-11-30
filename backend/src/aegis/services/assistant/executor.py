@@ -22,7 +22,6 @@ from typing import Any
 from pydantic import ValidationError
 
 from aegis.domain.messages import parse_iso, utc_now
-from aegis.domain.operator import role_at_least
 from aegis.services.assistant.audit import AuditTrail
 from aegis.services.assistant.base import (
     Action,
@@ -387,7 +386,10 @@ class Executor:
         expires_in = self._ttl
         if replayed:
             if (record["operator_id"], record["action"], record.get("space_id"), record["resolved_args"]) != (
-                operator.operator_id, action.spec.name, ctx.space_id, arguments,
+                operator.operator_id,
+                action.spec.name,
+                ctx.space_id,
+                arguments,
             ):
                 raise ActionError("E_ACTION_CONFLICT", "请求标识已用于另一项提案")
             if record["status"] != "proposed":
@@ -431,15 +433,14 @@ class Executor:
     @staticmethod
     def _authorize(action: Action, ctx: ActionContext) -> None:
         spec = action.spec
-        if ctx.operator is None:
-            if spec.writes:
-                raise ActionError("E_OPERATOR_REQUIRED", f"「{spec.title}」需要有效席位（X-Aegis-Operator）")
+        if spec.allows(ctx.operator.role if ctx.operator else None):
             return
-        if not role_at_least(ctx.operator.role, spec.required_role):
-            raise ActionError(
-                "E_ACTION_NOT_ALLOWED",
-                f"「{spec.title}」需要 {spec.required_role.value} 及以上角色，当前是 {ctx.operator.role.value}",
-            )
+        if ctx.operator is None:
+            raise ActionError("E_OPERATOR_REQUIRED", f"「{spec.title}」需要有效席位（X-Aegis-Operator）")
+        raise ActionError(
+            "E_ACTION_NOT_ALLOWED",
+            f"「{spec.title}」需要 {spec.required_role.value} 及以上角色，当前是 {ctx.operator.role.value}",
+        )
 
     @staticmethod
     def _enforce_targets(action: Action, targets: ResolvedTargets) -> None:

@@ -190,7 +190,7 @@ class TestHistoryGroundingEndToEnd:
                 ],
             )
         )
-        builder = AssessEvidenceBuilder(store, window_minutes=60)
+        builder = AssessEvidenceBuilder(store, window_minutes=60, allow_research_profiles=True)
         evidence = await builder.build(region="540121", hits=[], readings=[], intake="telemetry")
 
         a, gw = agent(verdict(1))
@@ -225,7 +225,7 @@ class TestHistoryGroundingEndToEnd:
                 ],
             )
         )
-        builder = AssessEvidenceBuilder(store, window_minutes=60)
+        builder = AssessEvidenceBuilder(store, window_minutes=60, allow_research_profiles=True)
         evidence = await builder.build(region="540121", hits=[], readings=[], intake="telemetry")
         # 模拟裁剪把 history_* 观测全部切掉：证据包里只剩 site_profile 兜底
         evidence = evidence.model_copy(

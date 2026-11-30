@@ -180,7 +180,7 @@ def _date_decoder(ds):
     return legacy
 
 
-def derive_from_file(path: Path, stations: Iterable[Station], out_rows: list[list[str]]) -> int:
+def derive_from_file(path: Path, stations: Iterable[Station], out_rows: list[list[str]], *, audit: dict | None = None) -> int:
     """从一个年度 NetCDF 派生这些站点这一年的逐日降水量。"""
     xr = _require_xarray()
     np = _require_numpy()
@@ -195,21 +195,34 @@ def derive_from_file(path: Path, stations: Iterable[Station], out_rows: list[lis
         lon_values = np.asarray(ds[lon_name].values, dtype=float)
 
         columns = []
+        matches = []
         for station in stations:
-            columns.append((station, _nearest_index(lat_values, station.latitude), _nearest_index(lon_values, station.longitude)))
+            lat_index = _nearest_index(lat_values, station.latitude)
+            lon_index = _nearest_index(lon_values, station.longitude)
+            series = precip.isel({ds[lat_name].dims[0]: lat_index, ds[lon_name].dims[0]: lon_index})
+            columns.append((station, np.asarray(series.values)))
+            if audit is not None:
+                matches.append(
+                    {
+                        "station_id": station.station_id,
+                        "target": [station.longitude, station.latitude],
+                        "grid_point": [float(lon_values[lon_index]), float(lat_values[lat_index])],
+                        "grid_index": {lat_name: lat_index, lon_name: lon_index},
+                    }
+                )
 
         # 逐日写出：源文件的第一个轴是时间。
         steps = int(precip.shape[0])
-        # 一次性把场读进内存再按位置索引：逐点 `isel` 会每次走 xarray 的索引开销，
-        # 而年度文件（365×lat×lon f32）本来就在内存量级。
-        field = np.asarray(precip.values)
+        if audit is not None:
+            audit.update(variable=precip_name, units=precip.attrs.get("units"), shape=list(precip.shape), grid_matches=matches)
+        # 每个站点只读一条时间序列，避免为三个代表点加载全国年度场。
         decode_date = _date_decoder(ds)
         for step in range(steps):
             date = decode_date(step)
             if date is None:
                 continue
-            for station, lat_index, lon_index in columns:
-                value = float(field[step, lat_index, lon_index])
+            for station, series in columns:
+                value = float(series[step])
                 out_rows.append(
                     [
                         date,

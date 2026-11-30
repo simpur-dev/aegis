@@ -32,7 +32,7 @@ from aegis.connectors.weather_api import WeatherApiSource
 from aegis.contracts import ContractRegistry
 from aegis.domain.chain import ChainResult
 from aegis.domain.enums import Channel
-from aegis.domain.messages import AgentMessage, TelemetryReading
+from aegis.domain.messages import AgentMessage, TelemetryReading, new_trace_id, parse_iso, utc_now
 from aegis.integrations import (
     AnalyticsRecorder,
     AssembledEvidence,
@@ -60,6 +60,7 @@ from aegis.integrations import (
     warm_knowledge,
     warm_retrieval,
 )
+from aegis.integrations.dataset_workbench import DatasetWorkbench
 from aegis.knowledge.provider import KnowledgeProvider
 from aegis.observability.instrumentation import register_sla_budgets
 from aegis.observability.metrics import MetricsExporter
@@ -177,6 +178,7 @@ class PlatformContainer:
     drafts: DraftService
     publishing: PublishingService
     bundle: StoreBundle
+    datasets: DatasetWorkbench
     rule_engine: RuleEngine
     #: 人工上报这条腿的入口（P4 起独立成 `pipeline/report_intake.py`）。
     #: 刻意做成必填字段并【不留 `container.submit_report` 委托方法】：两处都能调的入口
@@ -393,6 +395,7 @@ class PlatformContainer:
         # 可选子系统先接线再放行：持久层与分析旁路的可用性在 start 结束时就是已知事实，
         # 而不是第一次有人查指标时才暴露。二者都不阻断启动。
         self._store_state = await start_store(self.bundle, self.settings)
+        await self.datasets.open()
         await self._recover_control_actions()
         await self._backfill_read_model()
         # 阈值版本在启动期就位：第一条预警用的必须是"当前生效那一版"，而不是代码里的种子
@@ -491,6 +494,15 @@ class PlatformContainer:
         # 标准五段模板：D7 退役 chain 的对照物。预算取配置里的 LLM 段事务预算，
         # 两边同源——节点超时若小于段预算，就会出现在链路还在等智能体时节点先被判死。
         await register_standard_chain_template(self.workflow, agent_txn_ms=int(self.settings.sla_agent_txn_ms))
+        if self.datasets.ready:
+            self._tasks.append(asyncio.create_task(self.datasets.serve(), name="dataset-workbench"))
+            self._tasks.append(asyncio.create_task(self.datasets.serve(), name="dataset-workbench-2"))
+            self._tasks.append(
+                asyncio.create_task(
+                    self.datasets.save_telemetry(self.ingest.recent_rounds, self.ingest.round_detail),
+                    name="dataset-telemetry-receipts",
+                )
+            )
 
         if with_ingest_loop and self.ingest.sources:
             period = ingest_interval_seconds or self.settings.simulator_interval_seconds
@@ -825,6 +837,11 @@ def create_container(
     analytics = AnalyticsRecorder(analytics_sink, driver=analytics_state.driver, settings=cfg) if analytics_sink is not None else None
     knowledge, knowledge_state = build_knowledge(cfg, tracer)
     retrieval, retrieval_state = build_retrieval(cfg, tracer, store=bundle.durability)
+    datasets = DatasetWorkbench(
+        bundle.durability, embedder=retrieval.embedder if retrieval else None, research=cfg.dataset_research_enabled and cfg.env != "prod"
+    )
+    if retrieval is not None:
+        retrieval.dataset_index = datasets
     memory, memory_state = build_memory(store=bundle.store, retrieval=retrieval, knowledge=knowledge, settings=cfg)
     # MCP 工具层要在检索/知识/记忆都装配完之后再建：它只是把这些既有端口换个协议面暴露出去。
     # tracer 也要一起给：§4.2 那句"调用留 trace"靠的是账本，不是靠工具面的调用计数。
@@ -848,6 +865,8 @@ def create_container(
 
     async def on_result(result: ChainResult) -> None:
         """单一落库点 + 分析旁路扇出：旁路未启用时这条链只有一步，语义与接入前完全一致。"""
+        if result.stage_notes.get("data.replay"):
+            return
         await store.record_chain(result)
         # 处置空间/任务与读视图在同一落库点建，不靠定时任务补：链路一落地就能被认领。
         await collab.ensure_from_chain(result)
@@ -887,7 +906,12 @@ def create_container(
     # 阈值建议闭环要在链路之前建好：反馈段拿它当入账口，端点拿它当唯一读写面。
     suggestions = ThresholdSuggestionService(store=store, rule_engine=rule_engine)
     # 证据包与 dev 环境同源：窗口取配置，存储不可达时 builder 自己降级成"只有 board 读数"。
-    assess_evidence = AssessEvidenceBuilder(store, window_minutes=cfg.assess_window_minutes)
+    assess_evidence = AssessEvidenceBuilder(
+        store,
+        window_minutes=cfg.assess_window_minutes,
+        historical_lookup=datasets.references,
+        allow_research_profiles=datasets.research,
+    )
     # 校准观测采集（默认关）：填了导出目录才把研判证据旁路落盘——校准骨架的 --observations 直读它。
     evidence_exporter = EvidenceExporter(cfg.evidence_export_dir) if (cfg.evidence_export_dir or "").strip() else None
     # D7 §4.6 第 4 步：段的判定与记账在 `HazardStages`，段的先后由标准五段模板的边决定。
@@ -909,6 +933,7 @@ def create_container(
         suggestions=suggestions,
         assess_evidence=assess_evidence,
         evidence_exporter=evidence_exporter,
+        datasets=datasets,
     )
     # 段的执行口先于引擎：引擎的服务里要摆这个可调用，而它只依赖段与盘面，不依赖引擎本身。
     stations = ChainStations(stages)
@@ -920,6 +945,20 @@ def create_container(
             return await analytics.record_readings(readings)
         return None
 
+    async def process_live_round(readings: Sequence[TelemetryReading], batch_id: str) -> None:
+        # Live automation is an explicit deployment setting. Historical connectors and
+        # simulator readings never enter the live decision path.
+        grouped: dict[str, list[TelemetryReading]] = {}
+        moment = utc_now()
+        for reading in readings:
+            if reading.source in {"precip_daily", "precip_hourly"} or reading.source.startswith("simulator"):
+                continue
+            age = (moment - parse_iso(reading.observed_at)).total_seconds()
+            if -60 <= age <= cfg.assess_window_minutes * 60:
+                grouped.setdefault(reading.region_code, []).append(reading)
+        if grouped:
+            await chain.process_many(grouped, batch_id=batch_id)
+
     ingest = IngestService(
         gateway=gateway,
         store=store,
@@ -927,6 +966,7 @@ def create_container(
         settings=cfg,
         sources=[source for source in (simulator, mqtt_source, weather_source, precip_source, precip_hourly_source) if source is not None],
         on_readings=on_readings if analytics is not None else None,
+        on_round=process_live_round if cfg.dataset_live_chain_enabled else None,
     )
 
     # 持久层实现延迟导入：内存后端部署不必把 asyncpg/pgvector 的依赖树拖进装配路径。
@@ -956,6 +996,33 @@ def create_container(
     # handle_agent_message / warnings）都不改——调用点（`/api/v1/drill/run`、人工上报腿、
     # 演练与报表脚本、总线订阅）要的只是这个形状；改的是"段的先后由谁决定"。
     chain = WorkflowChain(stages, workflow, stations=stations, on_result=on_result)
+
+    async def replay_dataset(rows: list[dict[str, Any]], dataset: str, version: str, batch_id: str, region: str) -> dict[str, Any]:
+        readings = [
+            TelemetryReading(
+                station_id=row["original"]["station_id"],
+                region_code=region,
+                metric="rain_cumulative_24h" if row["aggregation"] == "24h" else "precip_mm_h",
+                value=row["value"],
+                unit=row["unit"],
+                observed_at=row["occurred_at"],
+                source=f"replay:{dataset}",
+                quality_flag=row["quality"],
+            )
+            for row in rows
+        ]
+        trace = await chain.process(
+            readings,
+            trace_id=new_trace_id(),
+            region_code=region,
+            intake="replay",
+            data_inputs=[
+                {"dataset_id": dataset, "version": version, "batch_id": batch_id, "record_ids": [row["record_id"] for row in rows]}
+            ],
+        )
+        return trace.as_dict()
+
+    datasets.replay = replay_dataset
     lineage_locks = LineageLocks()
     drafts = DraftService(workflow.repository, locks=lineage_locks)
     publishing = PublishingService(
@@ -982,6 +1049,7 @@ def create_container(
         drafts=drafts,
         publishing=publishing,
         bundle=bundle,
+        datasets=datasets,
         rule_engine=rule_engine,
         report_intake=ReportIntake(parser=parser, chain=chain, tracer=tracer, workflow=workflow, report_stats=report_stats),
         report_stats=report_stats,

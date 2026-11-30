@@ -1,11 +1,17 @@
 <script setup lang="ts">
-import { AreaChartOutlined, BarChartOutlined, DatabaseOutlined, ExperimentOutlined, ReloadOutlined, SlidersOutlined } from '@ant-design/icons-vue'
+import {
+  AreaChartOutlined, ArrowRightOutlined, BarChartOutlined, CheckCircleOutlined, ClockCircleOutlined,
+  DatabaseOutlined, ExperimentOutlined, InfoCircleOutlined, LineChartOutlined, PlayCircleOutlined,
+  ReloadOutlined, SettingOutlined, SlidersOutlined, ThunderboltOutlined,
+} from '@ant-design/icons-vue'
 import { useMediaQuery } from '@vueuse/core'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 
 import api, { ApiError, type TelemetryQuery } from '@/api/client'
-import type { TelemetryReading } from '@/api/types'
+import { fetchIntegrations, IntegrationsApiError } from '@/api/integrations'
+import { serviceToken } from '@/api/serviceToken'
+import type { DrillResponse, TelemetryReading } from '@/api/types'
 import mapApi, { normalizeAnchors } from '@/api/map'
 import EChart from '@/components/EChart.vue'
 import PageHero from '@/components/PageHero.vue'
@@ -24,21 +30,62 @@ import { ingestLatencyLabel } from '@/utils/ingestLatency'
 const REFRESH_MS = 15_000
 const WINDOW_LIMIT = 2_000
 const PAGE_SIZE = 10
-const compact = useMediaQuery('(max-width: 720px)')
+const props = defineProps<{ embedded?: boolean; regionCode?: string; refreshKey?: number }>()
+const emit = defineEmits<{ 'update:regionCode': [value: string] }>()
+const narrow = useMediaQuery('(max-width: 720px)')
+const compact = computed(() => props.embedded || narrow.value)
 const route = useRoute()
-const drillView = computed(() => route?.hash === '#drill')
+const drillView = computed(() => !props.embedded && route?.hash === '#drill')
 
 const readings = ref<TelemetryReading[]>([])
-const region = ref<string>('')
+const ownRegion = ref('')
+const region = computed({
+  get: () => props.embedded ? props.regionCode ?? '' : ownRegion.value,
+  set: (value: string) => {
+    if (props.embedded) emit('update:regionCode', value)
+    else ownRegion.value = value
+  },
+})
 const metric = ref<string>('rain_10min')
 const loading = ref(false)
 const loadError = ref('')
 /** 最近一次**成功**取遥测的时刻（UTC ISO）；null = 还没取到过。 */
 const fetchedAt = ref<string | null>(null)
+const drillScenarios = {
+  surge: { title: '雨强激增', description: '降雨快速增强，观察规则触发后的研判与预警。', icon: ThunderboltOutlined, bars: [14, 21, 18, 36, 58, 73, 91, 100] },
+  normal: { title: '正常背景', description: '降雨维持在常规水平，观察日常雨情的研判结果。', icon: LineChartOutlined, bars: [29, 38, 32, 41, 34, 40, 31, 35] },
+} as const
+type DrillScenario = keyof typeof drillScenarios
+type SimulatorStatus = 'checking' | 'ready' | 'disabled' | 'unknown' | 'auth'
+const scenario = ref<DrillScenario>('surge')
+const simulatorStatus = ref<SimulatorStatus>('checking')
 const drilling = ref(false)
-const drillResult = ref<{ name: string; readings: number; regions: number; assessed: number; warnings: number } | null>(null)
+const drillResult = ref<{ scenario: DrillScenario; response: DrillResponse; finishedAt: string } | null>(null)
 const drillError = ref('')
 const drillReceipt = ref<HTMLElement | null>(null)
+const drillAccess = ref<HTMLDetailsElement | null>(null)
+let simulatorRequest = 0
+const simulatorLabel = computed(() => ({
+  checking: '正在检查模拟器', ready: '模拟器已就绪', disabled: '模拟器未启用', unknown: '模拟器状态待确认', auth: '需要服务令牌',
+})[simulatorStatus.value])
+const drillBlocked = computed(() => drilling.value || (simulatorStatus.value !== 'ready' && simulatorStatus.value !== 'unknown'))
+const drillCounts = computed(() => {
+  const result = drilling.value ? null : drillResult.value?.response
+  return [
+    { label: '模拟读数', value: result?.ingest.readings, unit: '条' },
+    { label: '覆盖区域', value: result ? (result.regions ?? result.chains.length) : undefined, unit: '个' },
+    { label: '形成研判', value: result?.chains.filter((chain) => chain.acted).length, unit: '条' },
+    { label: '生成预警', value: result?.chains.filter((chain) => Boolean(chain.warning_id)).length, unit: '条' },
+  ]
+})
+const drillFailures = computed(() => drillResult.value?.response.chains.filter((chain) => chain.ok === false).length ?? 0)
+const drillDegradations = computed(() => drillResult.value?.response.chains.filter((chain) => chain.degradations?.length).length ?? 0)
+const drillResultTitle = computed(() => {
+  if (!drillResult.value) return ''
+  const name = drillScenarios[drillResult.value.scenario].title
+  if (drillError.value) return `上次结果 · ${name}`
+  return drillFailures.value ? `${name} · 有链路异常` : `${name}演练完成`
+})
 let timer: ReturnType<typeof setInterval> | null = null
 /**
  * 下拉可选项的底仓：区域来自烘焙好的区域锚点清单（那是全量区域），指标来自一次不带筛选的取样。
@@ -64,25 +111,38 @@ const reportOpen = ref(false)
 const { resolved: themeMode } = useTheme()
 const chartSource = ref('')
 const chartSources = computed(() => {
-  const sources = new Map<string, { id: string; label: string; readings: TelemetryReading[] }>()
+  const sources = new Map<string, { id: string; label: string; source: string; readings: TelemetryReading[] }>()
   for (const reading of readings.value) {
-    const id = JSON.stringify([reading.region_code, reading.station_id, reading.unit])
+    const id = JSON.stringify([reading.region_code, reading.station_id, reading.unit, reading.source])
     let source = sources.get(id)
     if (!source) {
-      source = { id, label: `${reading.station_id} · ${reading.region_code} · ${reading.unit}`, readings: [] }
+      source = {
+        id, label: `${reading.station_id} · ${reading.region_code} · ${reading.unit}`,
+        source: reading.source, readings: [],
+      }
       sources.set(id, source)
     }
     source.readings.push(reading)
   }
-  return [...sources.values()]
+  const list = [...sources.values()]
+  return props.embedded
+    ? list.sort((a, b) => (b.readings.at(-1)?.observed_at ?? '').localeCompare(a.readings.at(-1)?.observed_at ?? ''))
+    : list
 })
 const activeSource = computed(() => chartSources.value.find((source) => source.id === chartSource.value) ?? chartSources.value[0])
 const chartReadings = computed(() => activeSource.value?.readings ?? [])
 const qualityLabels: Record<TelemetryReading['quality_flag'], string> = {
   ok: '有效', suspect: '可疑', missing: '缺测', drift: '漂移',
 }
-const metricLabels: Record<string, string> = { rain_10min: '10 分钟降雨', debris_level: '沟道泥位' }
-const rowKey = (row: TelemetryReading) => JSON.stringify([row.station_id, row.metric, row.observed_at, row.ingested_at])
+const metricLabels: Record<string, string> = {
+  rain_10min: '10 分钟降雨', debris_level: '沟道泥位',
+  precip_mm_h: '小时降水', rain_cumulative_24h: '24 小时降水',
+}
+const readingSources: Record<string, string> = {
+  simulator: '模拟数据', mqtt: 'MQTT 遥测', weather_api: '气象接口',
+  precip_daily: '降水归档', precip_hourly: '降水归档',
+}
+const rowKey = (row: TelemetryReading) => JSON.stringify([row.station_id, row.metric, row.observed_at, row.ingested_at, row.source])
 
 /**
  * 最新一条**有效**读数：画布上劣化读数本来就是断点，右上角这块只报能用的数；
@@ -229,32 +289,61 @@ async function loadCatalog(): Promise<void> {
     regions: sortedUnion(anchorList.map((item) => item.code), sampleList.map((r) => r.region_code)),
     metrics: sortedUnion(sampleList.map((r) => r.metric)),
   }
+  if (props.embedded && metric.value === 'rain_10min' && catalog.value.metrics.length
+      && !catalog.value.metrics.includes('rain_10min')) {
+    const latest = sampleList.reduce((best, reading) => reading.observed_at > best.observed_at ? reading : best)
+    metric.value = latest.metric
+  }
 }
 
-async function drill(scenario: 'surge' | 'normal'): Promise<void> {
-  // 重入守卫：`:loading` 只是让按钮转圈，antd 并不会因此禁用点击（真机实测：
-  // 点击后 120ms 再点一次，第二次请求照样发出去）。一次演练会发布 14 条读数并跑完整链路，
-  // 连点就是把接入量测的样本成倍灌进账本——值班员看到的"激增"就变成了自己手抖的结果。
-  if (drilling.value) return
-  drilling.value = true
-  drillResult.value = null
-  drillError.value = ''
+async function checkSimulator(): Promise<void> {
+  const request = ++simulatorRequest
+  simulatorStatus.value = 'checking'
   try {
-    const result = await api.drill({ scenario, ticks: 1 })
-    drillResult.value = {
-      name: scenario === 'surge' ? '雨强激增' : '正常背景',
-      readings: result.ingest.readings,
-      regions: result.regions ?? 0,
-      assessed: result.chains.filter((chain) => chain.acted).length,
-      warnings: result.chains.filter((chain) => Boolean(chain.warning_id)).length,
-    }
+    const { items } = await fetchIntegrations()
+    if (request !== simulatorRequest) return
+    const simulator = items.find((item) => item.name === 'simulator')
+    simulatorStatus.value = simulator ? (simulator.enabled ? 'ready' : 'disabled') : 'unknown'
+  } catch (error) {
+    if (request === simulatorRequest) simulatorStatus.value = error instanceof IntegrationsApiError && error.status === 401 ? 'auth' : 'unknown'
+  }
+}
+
+function openDrillAccess(): void {
+  if (!drillAccess.value) return
+  drillAccess.value.open = true
+  drillAccess.value.querySelector('input')?.focus()
+}
+
+async function revealDrillReceipt(): Promise<void> {
+  await nextTick()
+  if (drillView.value) drillReceipt.value?.scrollIntoView?.({ block: 'nearest' })
+}
+
+async function drill(): Promise<void> {
+  if (drillBlocked.value) return
+  const selected = scenario.value
+  drilling.value = true
+  drillError.value = ''
+  if (compact.value) void revealDrillReceipt()
+  try {
+    const response = await api.drill({ scenario: selected, ticks: 1 })
+    if (simulatorStatus.value === 'unknown') simulatorStatus.value = 'ready'
+    drillResult.value = { scenario: selected, response, finishedAt: new Date().toISOString() }
     if (!drillView.value) void load()
   } catch (error) {
-    drillError.value = error instanceof ApiError ? `演练失败：${error.message}` : '演练失败，请重试。'
+    if (error instanceof ApiError) {
+      if (error.status === 401) simulatorStatus.value = 'auth'
+      if (error.status === 503 && error.message.includes('模拟器未启用')) simulatorStatus.value = 'disabled'
+    }
+    if (error instanceof ApiError && error.status === 0) {
+      drillError.value = '未收到演练回执。平台可能仍在处理，可先到监测数据或告警台账查看。'
+    } else {
+      drillError.value = error instanceof ApiError ? error.message : '演练请求未完成，请检查连接。'
+    }
   } finally {
     drilling.value = false
-    await nextTick()
-    drillReceipt.value?.scrollIntoView?.({ block: 'nearest' })
+    await revealDrillReceipt()
   }
 }
 
@@ -299,11 +388,15 @@ function loadTelemetry(): void {
   void load()
 }
 watch(drillView, (active) => {
-  if (!active) loadTelemetry()
+  if (active) void checkSimulator()
+  else loadTelemetry()
 })
+watch(serviceToken, () => { if (drillView.value) void checkSimulator() })
+watch(() => props.refreshKey, () => { if (!drillView.value) void load() })
 
 onMounted(() => {
-  if (!drillView.value) loadTelemetry()
+  if (drillView.value) void checkSimulator()
+  else loadTelemetry()
   // 这是盯实时遥测的页面，只取一次数就等于把"最新读数"冻在打开那一刻：
   // 演练发完，表里还是旧数据，而页面标题写着"最新"。与态势总览同一口径——
   // 15 秒一轮，页签切到后台就不打接口，卸载停表。
@@ -315,22 +408,42 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   requestToken++
+  simulatorRequest++
   if (timer !== null) clearInterval(timer)
   timer = null
 })
 </script>
 
 <template>
-  <div class="monitor-page" :class="{ 'data-workspace-content': !drillView }">
+  <div class="monitor-page" :class="{ 'data-workspace-content': !drillView, 'is-monitor-embedded': embedded }">
     <PageHero
       v-if="drillView"
+      class="drill-hero"
       surface
+      hide-ridge
       title="处置演练"
-      badge="模拟场景"
-      caption="选择雨情场景，查看模拟数据触发的研判与预警。"
-    />
+      badge="模拟数据"
+      caption="用雨情场景检验处置链，查看这一轮的研判与预警。"
+    >
+      <template #heading-icon>
+        <span class="drill-hero__icon"><ExperimentOutlined aria-hidden="true" /></span>
+      </template>
+      <template #actions>
+        <span class="drill-status" :data-status="simulatorStatus" role="status" data-testid="drill-simulator-status">
+          {{ simulatorLabel }}
+        </span>
+        <button
+          type="button"
+          class="drill-icon-button"
+          aria-label="刷新模拟器状态"
+          title="刷新模拟器状态"
+          :disabled="simulatorStatus === 'checking' || drilling"
+          @click="checkSimulator"
+        ><ReloadOutlined aria-hidden="true" /></button>
+      </template>
+    </PageHero>
     <DataWorkspaceHeader
-      v-else
+      v-else-if="!embedded"
       class="monitor-heading"
       title="监测数据"
       badge="实时监测"
@@ -344,7 +457,14 @@ onBeforeUnmount(() => {
 
     <a-card v-if="!drillView" class="monitor-card data-workspace-panel monitor-filter" size="small">
       <template #title>
-        <h2 class="monitor-card__title"><SlidersOutlined aria-hidden="true" />数据筛选</h2>
+        <h2 class="monitor-card__title">
+          <AreaChartOutlined v-if="embedded" aria-hidden="true" />
+          <SlidersOutlined v-else aria-hidden="true" />
+          {{ embedded ? '现场监测' : '数据筛选' }}
+        </h2>
+      </template>
+      <template v-if="embedded" #extra>
+        <a-button size="small" type="primary" data-testid="open-report" @click="reportOpen = true">人工上报</a-button>
       </template>
       <div class="ops-filters">
         <div class="ops-filters__field">
@@ -360,7 +480,7 @@ onBeforeUnmount(() => {
             <a-select-option v-for="name in metrics" :key="name" :value="name">{{ metricLabels[name] ?? name }}</a-select-option>
           </a-select>
         </div>
-        <a-button class="monitor-refresh" :loading="loading" @click="load">
+        <a-button v-if="!embedded" class="monitor-refresh" :loading="loading" @click="load">
           <template #icon><ReloadOutlined aria-hidden="true" /></template>
           刷新
         </a-button>
@@ -391,24 +511,33 @@ onBeforeUnmount(() => {
           </template>
           <template #extra>
             <div v-if="activeSource" class="chart-latest">
+              <span v-if="embedded" class="chart-latest__label">最新有效读数</span>
               <span class="chart-latest__value">
                 {{ latestOk ? latestOk.value.toFixed(2) : '—'
                 }}<span class="chart-latest__unit">{{ latestOk?.unit ?? '' }}</span>
               </span>
-              <time v-if="latestOk" class="chart-latest__time" :datetime="latestOk.observed_at">{{ operatingClock(latestOk.observed_at) }}</time>
+              <time v-if="latestOk" class="chart-latest__time" :datetime="latestOk.observed_at">
+                {{ embedded ? formatOperatingTime(latestOk.observed_at) : operatingClock(latestOk.observed_at) }}
+              </time>
               <span v-else class="chart-latest__time">尚无有效读数</span>
             </div>
           </template>
           <div v-if="activeSource" class="chart-source">
             <a-select :value="activeSource.id" aria-label="曲线站点" @update:value="chartSource = String($event)">
-              <a-select-option v-for="source in chartSources" :key="source.id" :value="source.id">{{ source.label }}</a-select-option>
+              <a-select-option v-for="source in chartSources" :key="source.id" :value="source.id">
+                {{ source.label }}<template v-if="embedded && source.source"> · {{ readingSources[source.source] ?? source.source }}</template>
+              </a-select-option>
             </a-select>
+            <span v-if="embedded && activeSource.source" class="monitor-origin"
+              :class="{ 'is-simulated': activeSource.source === 'simulator' }">
+              {{ readingSources[activeSource.source] ?? activeSource.source }}
+            </span>
             <p>无效读数在曲线上留空。时间为 UTC+8。</p>
           </div>
           <EChart
             v-if="activeSource"
             :option="chartOption"
-            :height="compact ? '225px' : '247px'"
+            :height="embedded ? '180px' : compact ? '225px' : '247px'"
             role="img"
             aria-label="所选站点读数趋势，详细观测值见遥测记录"
           />
@@ -417,11 +546,16 @@ onBeforeUnmount(() => {
             <div>
               <p class="empty-hero__title">{{ loading ? '正在读取监测数据' : loadError ? '暂时无法读取趋势' : '当前筛选没有站点读数' }}</p>
               <p v-if="!loading && !loadError" class="empty-hero__desc">可更换监测区域或指标。</p>
+              <RouterLink v-if="embedded && !loading" class="empty-hero__action" :to="{ path: '/data-processing', query: { view: 'live' } }">
+                查看数据摄取批次 <ArrowRightOutlined aria-hidden="true" />
+              </RouterLink>
             </div>
           </div>
         </a-card>
+        <component :is="embedded ? 'details' : 'div'" class="monitor-ledger-wrap">
+        <summary v-if="embedded">遥测明细 <span>{{ readings.length }} 条</span></summary>
         <a-card class="monitor-card data-workspace-panel monitor-ledger" size="small">
-          <template #title>
+          <template v-if="!embedded" #title>
             <h2 class="monitor-card__title"><DatabaseOutlined aria-hidden="true" />遥测记录</h2>
           </template>
           <div v-if="compact" :aria-busy="loading">
@@ -489,38 +623,112 @@ onBeforeUnmount(() => {
             </a-table>
           </div>
         </a-card>
+        </component>
     </div>
 
-    <a-card v-else class="monitor-card monitor-drills ops-surface" size="small" title="处置链演练">
-      <p class="monitor-drills__notice">演练会写入模拟监测数据，并按平台当前配置运行处置链。</p>
-      <div v-if="drillResult" ref="drillReceipt" class="monitor-drills__receipt" role="status" data-testid="drill-result">
-        <strong>{{ drillResult.name }}演练完成</strong>
-        <dl class="monitor-drills__stats">
-          <div><dt>模拟读数</dt><dd>{{ drillResult.readings }} 条</dd></div>
-          <div><dt>覆盖区域</dt><dd>{{ drillResult.regions }} 个</dd></div>
-          <div><dt>形成研判</dt><dd>{{ drillResult.assessed }} 条</dd></div>
-          <div><dt>生成预警</dt><dd>{{ drillResult.warnings }} 条</dd></div>
-        </dl>
-      </div>
-      <p v-else-if="drillError" ref="drillReceipt" class="monitor-drills__receipt is-error" role="alert">{{ drillError }}</p>
-      <div class="monitor-drills__scenarios">
-        <section class="monitor-drills__scenario" aria-labelledby="drill-surge-title">
-          <h2 id="drill-surge-title">雨强激增</h2>
-          <p>输入快速增强的降雨情景，观察处置链的响应。</p>
-          <a-button type="primary" :loading="drilling" :disabled="drilling" data-testid="drill-surge" @click="drill('surge')">
-            <template #icon><ExperimentOutlined aria-hidden="true" /></template>
-            发起演练：雨强激增
-          </a-button>
-        </section>
-        <section class="monitor-drills__scenario" aria-labelledby="drill-normal-title">
-          <h2 id="drill-normal-title">正常背景</h2>
-          <p>以常规雨情作对照，查看各区域的研判结果。</p>
-          <a-button :loading="drilling" :disabled="drilling" data-testid="drill-normal" @click="drill('normal')">发起演练：正常背景</a-button>
-        </section>
-      </div>
-    </a-card>
+    <div v-else class="drill-workspace" data-testid="drill-workspace">
+      <section class="drill-panel drill-setup" aria-labelledby="drill-setup-title">
+        <h2 id="drill-setup-title">选择雨情</h2>
+        <fieldset class="drill-scenarios" aria-labelledby="drill-setup-title" :disabled="drilling">
+          <label v-for="(item, key) in drillScenarios" :key="key" class="drill-scenario" :class="[`is-${key}`, { 'is-selected': scenario === key }]">
+            <input v-model="scenario" class="drill-scenario__radio" type="radio" name="drill-scenario" :value="key" :data-testid="`drill-${key}`" :aria-labelledby="`drill-${key}-title`" :aria-describedby="`drill-${key}-description`" />
+            <span class="drill-scenario__top" aria-hidden="true">
+              <span class="drill-scenario__icon"><component :is="item.icon" /></span>
+              <span class="drill-scenario__indicator"><CheckCircleOutlined v-if="scenario === key" /></span>
+            </span>
+            <span :id="`drill-${key}-title`" class="drill-scenario__title">{{ item.title }}</span>
+            <span :id="`drill-${key}-description`" class="drill-scenario__description">{{ item.description }}</span>
+            <span class="drill-profile" aria-hidden="true">
+              <i v-for="(height, index) in item.bars" :key="index" :style="{ '--bar-height': `${height}%` }" />
+            </span>
+            <span class="drill-scenario__hint">雨强变化示意</span>
+          </label>
+        </fieldset>
 
-    <div v-if="!drillView" class="monitor-tools">
+        <div class="drill-start">
+          <div class="drill-start__copy">
+            <p class="drill-start__note">
+              <InfoCircleOutlined aria-hidden="true" />
+              <span>演练会写入模拟读数。处置链也可能使用台账里已有的读数。</span>
+            </p>
+            <p v-if="simulatorStatus === 'auth'" id="drill-start-blocker" class="drill-notice" role="status">
+              校验服务令牌后即可启动。
+              <button class="drill-inline-button" type="button" @click="openDrillAccess">配置令牌</button>
+            </p>
+            <p v-else-if="simulatorStatus === 'disabled'" id="drill-start-blocker" class="drill-notice" data-testid="drill-unavailable" role="status">
+              当前部署关闭了模拟器。请在测试环境启用后刷新状态。
+            </p>
+          </div>
+          <a-button
+            type="primary"
+            class="drill-start__button"
+            :loading="drilling"
+            :disabled="drillBlocked"
+            :aria-describedby="simulatorStatus === 'auth' || simulatorStatus === 'disabled' ? 'drill-start-blocker' : undefined"
+            data-testid="drill-start"
+            @click="drill"
+          >
+            <template #icon><PlayCircleOutlined aria-hidden="true" /></template>
+            {{ drilling ? '演练进行中' : '开始演练' }}
+          </a-button>
+        </div>
+      </section>
+
+      <section ref="drillReceipt" class="drill-panel drill-receipt" aria-labelledby="drill-receipt-title">
+        <div class="drill-receipt__heading">
+          <h2 id="drill-receipt-title">演练回执</h2>
+          <time v-if="drillResult && !drilling" class="drill-receipt__time" :datetime="drillResult.finishedAt" :title="`${formatOperatingTime(drillResult.finishedAt)}（UTC+8）`">{{ operatingClock(drillResult.finishedAt) }}</time>
+        </div>
+        <div v-if="drilling" class="drill-receipt__state" role="status">
+          <ClockCircleOutlined aria-hidden="true" /><div><strong>正在运行「{{ drillScenarios[scenario].title }}」</strong><p>正在等待平台返回本轮结果。</p></div>
+        </div>
+        <div v-else-if="drillError" class="drill-receipt__state is-error" role="alert" data-testid="drill-error">
+          <InfoCircleOutlined aria-hidden="true" /><div><strong>本轮未拿到结果</strong><p>{{ drillError }}</p></div>
+        </div>
+        <div :data-testid="drillResult && !drilling ? 'drill-result' : undefined">
+          <div v-if="drillResult && !drilling" class="drill-receipt__state" :class="{ 'has-issue': drillFailures || drillDegradations }" role="status">
+            <component :is="drillFailures || drillDegradations ? InfoCircleOutlined : CheckCircleOutlined" aria-hidden="true" />
+            <div>
+              <strong>{{ drillResultTitle }}</strong>
+              <p v-if="drillFailures || drillDegradations">{{ drillFailures }} 条链路异常 · {{ drillDegradations }} 条链路降级</p>
+              <p v-else-if="drillResult.response.note">{{ drillResult.response.note }}</p>
+            </div>
+          </div>
+          <div v-else-if="!drilling && !drillError" class="drill-receipt__state is-empty">
+            <BarChartOutlined aria-hidden="true" /><div><strong>尚无演练结果</strong><p>启动演练后，平台回执会显示在这里。</p></div>
+          </div>
+
+          <dl class="drill-stats" :aria-busy="drilling">
+            <div v-for="stat in drillCounts" :key="stat.label">
+              <dt>{{ stat.label }}</dt>
+              <dd v-if="stat.value !== undefined">{{ stat.value }} <span>{{ stat.unit }}</span></dd>
+              <dd v-else aria-label="尚无结果">—</dd>
+            </div>
+          </dl>
+        </div>
+        <details v-if="drillResult?.response.chains.length && !drilling" class="drill-details">
+          <summary>查看链路明细</summary>
+          <ul>
+            <li v-for="(chain, index) in drillResult.response.chains" :key="chain.trace_id ?? index">
+              <div><strong>{{ chain.risk?.region_code ? `区域 ${chain.risk.region_code}` : `链路 ${index + 1}` }}</strong><span>{{ chain.ok === false ? '链路异常' : chain.warning_id ? '已生成预警' : chain.acted ? '已研判' : '未触发预警' }}</span></div>
+              <p v-for="(text, noteIndex) in [...(chain.errors ?? []), ...(chain.degradations ?? [])]" :key="noteIndex">{{ text }}</p>
+              <p v-if="chain.trace_id" class="drill-details__id">{{ chain.trace_id }}</p>
+            </li>
+          </ul>
+        </details>
+        <div v-if="(drillResult || drillError) && !drilling" class="drill-receipt__links">
+          <RouterLink to="/dashboard#monitor">查看监测数据 <ArrowRightOutlined aria-hidden="true" /></RouterLink>
+          <RouterLink v-if="drillCounts[3]?.value || drillError" to="/warnings">查看告警台账 <ArrowRightOutlined aria-hidden="true" /></RouterLink>
+        </div>
+      </section>
+
+      <details ref="drillAccess" class="drill-access" :open="simulatorStatus === 'auth' || undefined">
+        <summary><SettingOutlined aria-hidden="true" /> 服务访问设置</summary>
+        <ServiceTokenBar />
+      </details>
+    </div>
+
+    <div v-if="!drillView && !embedded" class="monitor-tools">
       <ServiceTokenBar />
       <SystemTerminal />
     </div>
@@ -536,6 +744,36 @@ onBeforeUnmount(() => {
 .monitor-page {
   container: monitor / inline-size;
 }
+.monitor-ledger-wrap { min-width: 0; }
+.is-monitor-embedded .monitor-grid { grid-template-columns: minmax(0, 1fr); gap: 0; margin: 0; }
+.is-monitor-embedded .monitor-card.data-workspace-panel {
+  border: 0; border-radius: 0; background: transparent; box-shadow: none;
+}
+.is-monitor-embedded .monitor-card.data-workspace-panel::before { display: none; }
+.is-monitor-embedded .monitor-card :deep(.ant-card-head) { min-height: 42px; border-bottom: 0; padding-inline: 14px; }
+.is-monitor-embedded .monitor-card :deep(.ant-card-body) { padding: 6px 14px 12px; }
+.is-monitor-embedded .monitor-card__title { gap: 7px; font-size: 16px; }
+.is-monitor-embedded .monitor-filter.data-workspace-panel { border-bottom: 1px solid var(--duty-border, var(--aeg-color-border)); }
+.is-monitor-embedded .monitor-filter .ops-filters {
+  width: 100%; min-width: 0; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px;
+}
+.is-monitor-embedded .chart-latest { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: flex-end; gap: 3px 5px; }
+.chart-latest__label { font-size: 10px; color: var(--aeg-color-text-secondary); }
+.is-monitor-embedded .chart-latest__time { flex-basis: 100%; font-size: 10px; text-align: right; }
+.is-monitor-embedded .chart-source { margin-block: 4px 6px; }
+.monitor-origin {
+  justify-self: start;
+  border-radius: 6px;
+  padding: 2px 6px;
+  color: var(--aeg-color-text-secondary);
+  background: var(--duty-inset, var(--aeg-color-sunken));
+  font-size: 11px;
+}
+.monitor-origin.is-simulated { color: var(--aeg-color-status-warning); }
+.is-monitor-embedded .monitor-trend .empty-hero { min-height: 145px; }
+.is-monitor-embedded .monitor-ledger-wrap { border-top: 1px solid var(--duty-border, var(--aeg-color-border)); }
+.monitor-ledger-wrap summary { padding: 11px 14px; color: var(--aeg-color-text); font-weight: 600; cursor: pointer; }
+.monitor-ledger-wrap summary > span { color: var(--aeg-color-text-secondary); font-size: 12px; font-weight: 400; margin-inline-start: 7px; }
 .monitor-heading { margin-bottom: var(--data-gap); }
 .monitor-heading .monitor-report { min-width: 113px; font-weight: var(--aeg-weight-bold); }
 .monitor-grid {
@@ -579,62 +817,254 @@ onBeforeUnmount(() => {
   color: var(--aeg-color-brand);
   font-size: 1.04em;
 }
-.monitor-drills__notice {
-  margin: 0 0 var(--aeg-space-s4);
-  color: var(--aeg-color-text-secondary);
+.drill-hero,
+.drill-workspace {
+  --drill-edge: var(--aeg-color-border);
+  --drill-copy: var(--aeg-color-text-secondary);
+  --drill-card: var(--aeg-color-overview-panel);
+  --drill-inset: var(--aeg-color-sunken);
+  --drill-panel: var(--aeg-color-card);
 }
-.monitor-drills__scenarios {
+html[data-theme='dark'] .drill-hero,
+html[data-theme='dark'] .drill-workspace {
+  --drill-edge: color-mix(in srgb, var(--aeg-color-command-line) 86%, var(--aeg-color-text));
+  --drill-copy: color-mix(in srgb, var(--aeg-color-text-secondary) 62%, var(--aeg-color-text));
+  --drill-card: color-mix(in srgb, var(--aeg-color-command-raised) 90%, var(--aeg-color-text));
+  --drill-inset: color-mix(in srgb, var(--aeg-color-overview-panel) 92%, var(--aeg-color-text));
+  --drill-panel: color-mix(in srgb, var(--aeg-color-card) 60%, var(--aeg-color-command-panel));
+}
+.drill-hero {
+  padding: clamp(14px, 2cqi, 24px);
+  margin-bottom: var(--aeg-space-s3);
+  border-color: var(--drill-edge);
+  background: radial-gradient(ellipse at 0 0, var(--aeg-color-brand-soft), transparent 58%), var(--drill-panel);
+}
+.drill-hero__icon, .drill-scenario__icon {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 245px), 1fr));
-  gap: var(--aeg-space-s3);
+  flex: none;
+  width: 40px;
+  height: 40px;
+  place-items: center;
+  border: 1px solid var(--drill-edge);
+  border-radius: 13px;
+  background: var(--drill-inset);
+  color: var(--aeg-color-overview-accent);
+  font-size: 20px;
 }
-.monitor-drills__scenario {
-  display: grid;
-  grid-template-rows: auto 1fr auto;
-  justify-items: start;
-  gap: var(--aeg-space-s2);
-  padding: var(--aeg-space-s4);
-  border: 1px solid var(--aeg-color-border);
-  border-radius: var(--aeg-radius-lg);
-  background: var(--aeg-color-overview-tile);
-}
-.monitor-drills__scenario h2 {
-  margin: 0;
-  font-size: var(--aeg-font-md);
-}
-.monitor-drills__scenario p {
-  margin: 0 0 var(--aeg-space-s2);
-  color: var(--aeg-color-text-secondary);
-}
-.monitor-drills__scenario button {
-  min-height: 40px;
-}
-.monitor-drills__receipt {
-  margin: 0 0 var(--aeg-space-s4);
-  padding: var(--aeg-space-s3);
-  border: 1px solid var(--aeg-color-brand-line);
-  border-radius: var(--aeg-radius-md);
-  background: var(--aeg-color-brand-soft);
-}
-.monitor-drills__stats {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: var(--aeg-space-s2);
-  margin: var(--aeg-space-s2) 0 0;
-}
-.monitor-drills__stats dt {
-  color: var(--aeg-color-text-secondary);
+.drill-hero :deep(.page-head__caption) { color: var(--drill-copy); }
+.drill-hero :deep(.page-head__actions) { flex: 0 1 auto; margin-inline-start: auto; }
+.drill-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border: 1px solid var(--drill-edge);
+  border-radius: var(--aeg-radius-pill);
+  background: var(--drill-inset);
+  color: var(--drill-copy);
   font-size: var(--aeg-font-sm);
 }
-.monitor-drills__stats dd {
-  margin: 2px 0 0;
-  font-size: var(--aeg-font-md);
+.drill-status::before {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--aeg-color-status-info);
+  content: '';
+}
+.drill-status[data-status='ready']::before { background: var(--aeg-color-status-success); }
+.drill-status:is([data-status='disabled'], [data-status='auth'])::before { background: var(--aeg-color-status-warning); }
+.drill-icon-button {
+  display: grid;
+  width: 36px;
+  height: 36px;
+  place-items: center;
+  border: 1px solid var(--drill-edge);
+  border-radius: var(--aeg-radius-md);
+  background: var(--drill-inset);
+  color: var(--aeg-color-text);
+  cursor: pointer;
+}
+.drill-icon-button:disabled { opacity: .6; cursor: default; }
+.drill-workspace {
+  display: grid;
+  grid-template-columns: minmax(0, 1.85fr) minmax(290px, 1fr);
+  align-items: start;
+  gap: var(--aeg-space-s3);
+}
+.drill-panel {
+  min-width: 0;
+  padding: clamp(14px, 2cqi, 24px);
+  border: 1px solid var(--drill-edge);
+  border-radius: var(--aeg-radius-xl);
+  background: var(--drill-panel);
+  box-shadow: inset 0 1px 0 var(--aeg-color-glass-border), var(--aeg-shadow-sm);
+}
+.drill-panel h2 {
+  margin: 0;
+  color: var(--aeg-color-text);
+  font-size: clamp(18px, 1.55cqi, 22px);
+  line-height: 1.4;
+}
+.drill-scenarios {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--aeg-space-s3);
+  min-inline-size: 0;
+  margin: var(--aeg-space-s3) 0 0;
+  padding: 0;
+  border: 0;
+}
+.drill-scenario {
+  --profile-accent: var(--aeg-color-overview-accent);
+  position: relative;
+  display: grid;
+  grid-template-rows: auto auto 1fr auto auto;
+  gap: var(--aeg-space-s2);
+  padding: clamp(12px, 1.35cqi, 18px);
+  border: 1px solid var(--drill-edge);
+  border-radius: var(--aeg-radius-lg);
+  background: linear-gradient(145deg, var(--drill-card), var(--drill-inset));
+  color: var(--aeg-color-text);
+  cursor: pointer;
+  transition: border-color var(--aeg-motion-base), box-shadow var(--aeg-motion-base);
+}
+.drill-scenario.is-surge { --profile-accent: var(--aeg-color-status-warning); }
+.drill-scenario:is(:hover, .is-selected) { border-color: var(--aeg-color-overview-accent); }
+.drill-scenario.is-selected { box-shadow: inset 0 0 0 1px var(--aeg-color-overview-accent); }
+.drill-scenario:has(:focus-visible) { outline: 2px solid var(--aeg-color-overview-accent); outline-offset: 3px; }
+.drill-scenarios:disabled .drill-scenario { cursor: wait; }
+.drill-scenario__radio {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  opacity: 0;
+}
+.drill-scenario__top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.drill-scenario__icon {
+  border-color: color-mix(in srgb, var(--profile-accent) 45%, var(--drill-edge));
+  background: color-mix(in srgb, var(--profile-accent) 12%, var(--drill-inset));
+  color: var(--profile-accent);
+}
+.drill-scenario__indicator {
+  display: grid;
+  width: 20px;
+  height: 20px;
+  place-items: center;
+  border: 1px solid var(--drill-edge);
+  border-radius: 50%;
+  color: var(--aeg-color-overview-accent);
+  font-size: 19px;
+}
+.drill-scenario.is-selected .drill-scenario__indicator { border-color: transparent; }
+.drill-scenario__title { font-size: clamp(17px, 1.4cqi, 21px); font-weight: var(--aeg-weight-bold); }
+.drill-scenario__description, .drill-start__note { color: var(--drill-copy); font-size: var(--aeg-font-base); line-height: 1.5; }
+.drill-profile {
+  display: grid;
+  grid-template-columns: repeat(8, minmax(0, 1fr));
+  align-items: end;
+  gap: 5px;
+  height: 64px;
+  padding: 7px 8px 0;
+  border-bottom: 1px solid var(--drill-edge);
+  background: repeating-linear-gradient(0deg, transparent 0 14px, var(--drill-edge) 15px, transparent 16px);
+}
+.drill-profile i {
+  height: var(--bar-height);
+  border-radius: 4px 4px 0 0;
+  background: linear-gradient(180deg, var(--profile-accent), color-mix(in srgb, var(--profile-accent) 30%, var(--drill-card)));
+}
+.drill-scenario__hint, .drill-receipt__time { color: var(--drill-copy); font-size: var(--aeg-font-sm); }
+.drill-start {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--aeg-space-s3);
+  margin-top: var(--aeg-space-s4);
+  padding-top: var(--aeg-space-s3);
+  border-top: 1px solid var(--drill-edge);
+}
+.drill-start__note { display: flex; align-items: baseline; gap: 7px; margin: 0; }
+.drill-start__note :deep(.anticon) { flex: none; color: var(--aeg-color-overview-accent); }
+.drill-start__button {
+  flex: none;
+  min-height: 42px;
+  padding-inline: 18px;
+  border-radius: var(--aeg-radius-md);
   font-weight: var(--aeg-weight-semibold);
-  font-variant-numeric: tabular-nums;
 }
-.monitor-drills__receipt.is-error {
-  color: var(--aeg-color-status-danger);
+.drill-start__button:not(:disabled) {
+  border-color: var(--aeg-color-masthead-tab);
+  background: var(--aeg-color-masthead-tab);
+  color: var(--aeg-color-masthead-tab-ink);
 }
+.drill-start__button:not(:disabled):hover { filter: brightness(1.1); }
+.drill-notice {
+  margin: var(--aeg-space-s2) 0 0;
+  color: var(--aeg-tag-orange-text);
+  font-size: var(--aeg-font-sm);
+}
+.drill-inline-button {
+  padding: 4px;
+  border: 0;
+  background: transparent;
+  color: var(--aeg-color-overview-accent);
+  text-decoration: underline;
+  cursor: pointer;
+}
+.drill-receipt__heading, .drill-details li > div {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--aeg-space-s2);
+}
+.drill-receipt__time { font-variant-numeric: tabular-nums; }
+.drill-receipt__state {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  margin-top: var(--aeg-space-s3);
+  padding: 12px;
+  border: 1px solid var(--drill-edge);
+  border-radius: var(--aeg-radius-md);
+  background: var(--drill-inset);
+  color: var(--aeg-color-text);
+}
+.drill-receipt__state :deep(.anticon) { margin-top: 2px; color: var(--aeg-color-overview-accent); font-size: 16px; }
+.drill-receipt__state.is-error :deep(.anticon) { color: var(--aeg-color-status-danger); }
+.drill-receipt__state.has-issue :deep(.anticon) { color: var(--aeg-color-status-warning); }
+.drill-receipt__state p { margin: 3px 0 0; color: var(--drill-copy); overflow-wrap: anywhere; }
+.drill-stats {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--aeg-space-s2);
+  margin: var(--aeg-space-s3) 0 0;
+}
+.drill-stats > div {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 12px;
+  border: 1px solid var(--drill-edge);
+  border-radius: var(--aeg-radius-md);
+  background: var(--drill-card);
+}
+.drill-stats dt { color: var(--drill-copy); font-size: var(--aeg-font-sm); }
+.drill-stats dd { margin: 0; color: var(--aeg-color-text); font-size: 24px; font-variant-numeric: tabular-nums; line-height: 1.2; }
+.drill-stats dd span { color: var(--drill-copy); font-size: var(--aeg-font-sm); }
+.drill-details, .drill-receipt__links { margin-top: var(--aeg-space-s3); }
+.drill-details summary, .drill-access summary { color: var(--drill-copy); cursor: pointer; }
+.drill-details ul { display: grid; gap: 6px; margin: 8px 0 0; padding: 0; list-style: none; }
+.drill-details li { padding: 8px; border-radius: var(--aeg-radius-sm); background: var(--drill-inset); }
+.drill-details li p { margin: 3px 0 0; color: var(--drill-copy); overflow-wrap: anywhere; }
+.drill-details__id { font-family: var(--aeg-font-mono); font-size: var(--aeg-font-xs); }
+.drill-receipt__links { display: flex; flex-wrap: wrap; gap: 8px 16px; }
+.drill-receipt__links a { color: var(--aeg-color-overview-accent); font-weight: var(--aeg-weight-semibold); }
+.drill-access { grid-column: 1 / -1; width: fit-content; max-width: 100%; padding: 4px 2px; }
+.drill-access :deep(.tok) { flex-wrap: wrap; gap: 6px 10px; margin: 8px 0 0; }
 .chart-source {
   display: grid;
   justify-items: start;
@@ -658,6 +1088,9 @@ onBeforeUnmount(() => {
     grid-template-columns: minmax(0, 1fr);
   }
 }
+@container monitor (max-width: 760px) {
+  .drill-workspace { grid-template-columns: minmax(0, 1fr); }
+}
 @container monitor (max-width: 580px) {
   .monitor-page .ops-filters {
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -668,15 +1101,20 @@ onBeforeUnmount(() => {
   .monitor-card :deep(.ant-card-body) {
     padding-inline: var(--aeg-space-s3);
   }
-  .monitor-drills__stats {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
+  .drill-profile { height: 48px; }
+  .drill-start { align-items: stretch; flex-direction: column; }
+  .drill-start__button { width: 100%; }
 }
-.monitor-drills {
-  border: 1px solid var(--aeg-color-border);
-  border-radius: var(--aeg-radius-xl);
-  background: var(--aeg-color-card);
-  box-shadow: var(--aeg-shadow-md);
+@container monitor (max-width: 350px) {
+  .drill-hero { padding: 12px; }
+  .drill-hero__icon { width: 32px; height: 32px; }
+  .drill-hero :deep(.page-head__actions) { flex-basis: 100%; margin-inline-start: 0; }
+  .drill-scenario { gap: 6px; padding: 10px; }
+  .drill-scenario__description { font-size: var(--aeg-font-sm); }
+  .drill-profile { height: 40px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .drill-scenario { transition: none; }
 }
 .monitor-card :deep(.ant-card-head) {
   min-height: 0;

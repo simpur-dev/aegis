@@ -32,7 +32,6 @@ const navShine = ref<HTMLElement | null>(null)
 const assistantDock = ref<InstanceType<typeof AssistantDock> | null>(null)
 const assistantView = ref<InstanceType<typeof AssistantView> | null>(null)
 const immersive = computed(() => route.meta?.immersive === true)
-const monitoring = computed(() => route.name === 'monitor' && route.hash !== '#drill')
 const workspace = computed(() => workspaceFor(route))
 const dataWorkspace = computed(() => workspace.value.key === 'data')
 const mobileItems = WORKSPACES.filter((item) => item.key !== 'assistant')
@@ -204,7 +203,7 @@ const statusTitle = computed<string>(() =>
        antd 默认英文空态 "No data"（此前是一张张截图发现再逐页补 emptyText）。
        逐页补只能盖住写过的表，语言包一次盖住整类。 -->
   <a-config-provider :theme="theme" :locale="zhCN">
-    <div class="app-shell" :class="{ 'is-immersive': immersive, 'has-map': route.name === 'map', 'is-processing': route.name === 'data-processing', 'is-command': route.name === 'dashboard' || route.name === 'warnings', 'is-dashboard': route.name === 'dashboard', 'is-data-workspace': dataWorkspace, 'is-assistant': route.name === 'assistant' }">
+    <div class="app-shell" :class="{ 'is-immersive': immersive, 'has-map': route.name === 'map', 'is-processing': route.name === 'data-processing', 'is-command': route.name === 'dashboard' || route.name === 'warnings', 'is-dashboard': route.name === 'dashboard', 'is-data-workspace': dataWorkspace, 'is-assistant': route.name === 'assistant', 'is-drill': route.name === 'monitor' && route.hash === '#drill' }">
       <!-- 全局雾底：所有页面共用（含一张图与流程编排）——浅色/深色各一档，地图画布自己仍是深空底 -->
       <div class="app-backdrop" aria-hidden="true">
         <div class="workspace-footer-mesh" />
@@ -214,12 +213,11 @@ const statusTitle = computed<string>(() =>
         <header class="topbar">
           <div class="topbar-main">
             <div class="topbrand" data-testid="brand">
-              <span class="brand-logo" aria-hidden="true"></span>
-              <span class="topbrand__text">
-                <span class="brand-name">AEGIS 山地灾害协同调控平台</span>
-                <span class="brand-sub">西藏山地灾害多智能体协同调控</span>
-                <span class="brand-compact" aria-hidden="true"><strong>AEGIS</strong><span>山地灾害调控</span></span>
+              <span class="topbrand__mark">
+                <img src="/aegis-wordmark.png" alt="AEGIS" width="2172" height="724" decoding="async" />
               </span>
+              <span class="topbrand__name">山地灾害协同调控平台</span>
+              <span class="topbrand__short" aria-hidden="true">山地灾害调控</span>
             </div>
             <nav ref="navTrack" class="topnav" aria-label="主导航">
               <span ref="navHighlight" class="topnav__highlight" aria-hidden="true">
@@ -306,7 +304,7 @@ const statusTitle = computed<string>(() =>
               {{ page.label }}
             </RouterLink>
           </nav>
-          <div v-else-if="route.name !== 'map'" class="workspace-nav workspace-nav--spacer" aria-hidden="true"></div>
+          <div v-else-if="route.name !== 'map' && !dataWorkspace" class="workspace-nav workspace-nav--spacer" aria-hidden="true"></div>
         </header>
 
         <main
@@ -321,7 +319,7 @@ const statusTitle = computed<string>(() =>
             <component :is="Component" v-else />
           </RouterView>
           <!-- 服务令牌条常驻页脚：一台机器填一次，但"这台开了鉴权"必须每页都说得出口（§4.8.1） -->
-          <ServiceTokenBar v-if="!immersive && route.name !== 'metrics' && !monitoring" />
+          <ServiceTokenBar v-if="!immersive && route.name !== 'metrics' && route.name !== 'monitor'" />
           <!-- 页脚跟着内容走，不钉在视口底：钉着的话每一页都永久吃掉一条，
                而编排页那种"占满一屏"的布局还要去猜它的高度 -->
           <footer v-if="!immersive" class="footer">
@@ -371,6 +369,9 @@ const statusTitle = computed<string>(() =>
   background: var(--aeg-color-page);
   color: var(--aeg-color-text);
 }
+@media (max-width: 640px) {
+  .app-shell.is-drill .assistant-dock { display: none; }
+}
 
 .topnav {
   grid-area: nav;
@@ -390,24 +391,14 @@ const statusTitle = computed<string>(() =>
   box-shadow: inset 0 1px 0 var(--aeg-color-glass-border), var(--aeg-shadow-sm);
 }
 html[data-theme='dark'] .topnav {
-  border-color: color-mix(in srgb, var(--aeg-color-overview-accent) 26%, var(--aeg-color-border));
-  background: linear-gradient(
-    180deg,
-    color-mix(in srgb, var(--aeg-color-overview-accent) 13%, var(--aeg-color-masthead-bg)),
-    color-mix(in srgb, var(--aeg-color-brand) 8%, var(--aeg-color-sunken))
-  );
+  border-color: var(--aeg-color-border);
+  background: var(--aeg-color-sunken);
+  box-shadow: none;
 }
 @media (prefers-reduced-transparency: no-preference) {
   .topnav {
     -webkit-backdrop-filter: blur(12px);
     backdrop-filter: blur(12px);
-  }
-  html[data-theme='dark'] .topnav {
-    background: linear-gradient(
-      180deg,
-      color-mix(in srgb, var(--aeg-color-overview-accent) 13%, var(--aeg-color-masthead-bg)) 0%,
-      color-mix(in srgb, var(--aeg-color-sunken) 86%, transparent) 100%
-    );
   }
 }
 .topnav__highlight {
@@ -485,9 +476,9 @@ html[data-theme='dark'] .topnav {
   color: var(--aeg-color-masthead-tab-ink);
 }
 html[data-theme='dark'] .topnav__item[aria-current] .topnav__number {
-  border-color: var(--aeg-color-terrain-accent);
-  background: linear-gradient(145deg, var(--aeg-color-terrain-accent), var(--aeg-color-overview-accent) 56%, var(--aeg-color-brand-alt));
-  box-shadow: 0 1px 8px var(--aeg-color-command-glow);
+  border-color: var(--nav-selected-edge);
+  background: var(--aeg-color-brand-soft);
+  color: var(--aeg-color-brand-hover);
 }
 .topnav__item:focus-visible,
 .workspace-nav__item:focus-visible,
@@ -518,53 +509,47 @@ html[data-theme='dark'] .topnav__item[aria-current] .topnav__number {
 
 .topbrand {
   grid-area: brand;
-  display: flex;
-  align-items: center;
-  gap: var(--aeg-space-s3);
-  min-width: 0;
-}
-.brand-logo {
-  position: relative;
-  flex: 0 0 40px;
-  height: 40px;
-  border: 1px solid var(--aeg-color-border);
-  border-radius: var(--aeg-radius-md);
-  background: var(--aeg-color-brand-soft);
-}
-.brand-logo::before,
-.brand-logo::after {
-  content: '';
-  position: absolute;
-  inset: 8px 5px;
-  background: var(--aeg-color-overview-accent);
-  clip-path: polygon(0 93%, 32% 19%, 49% 49%, 64% 25%, 100% 93%);
-}
-.brand-logo::after {
-  background: var(--aeg-color-text);
-  clip-path: polygon(23% 39%, 32% 19%, 41% 36%, 33% 32%, 29% 41%, 26% 36%, 56% 39%, 64% 25%, 73% 42%, 65% 35%, 61% 43%, 59% 38%);
-}
-.topbrand__text {
-  display: flex;
-  flex-direction: column;
+  display: grid;
+  justify-items: start;
+  gap: 4px;
   min-width: 0;
   line-height: var(--aeg-lh-tight);
 }
-.brand-name {
-  font-family: var(--aeg-font-display);
-  font-size: clamp(var(--aeg-font-md), 1.2vw, var(--aeg-font-lg));
-  font-weight: var(--aeg-weight-bold);
-  letter-spacing: 0.02em;
+.topbrand__mark {
+  position: relative;
+  display: block;
+  width: 86px;
+  height: 17px;
+  overflow: hidden;
+  mix-blend-mode: multiply;
+}
+/* 按原稿的字形范围取景。混合模式让背景融入顶栏底色。 */
+.topbrand__mark img {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 131%;
+  height: auto;
+  display: block;
+  transform: translate(-50%, -50%);
+  filter: grayscale(1) contrast(6) invert(1);
+}
+html[data-theme='dark'] .topbrand__mark {
+  mix-blend-mode: screen;
+}
+html[data-theme='dark'] .topbrand__mark img {
+  filter: grayscale(1) contrast(6) brightness(.94);
+}
+.topbrand__name {
   color: var(--aeg-color-text);
+  font-size: 17px;
+  font-weight: var(--aeg-weight-semibold);
+  max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.brand-sub {
-  font-size: var(--aeg-font-sm);
-  color: var(--aeg-color-text-secondary);
-  white-space: nowrap;
-}
-.brand-compact {
+.topbrand__short {
   display: none;
 }
 
@@ -628,30 +613,9 @@ html[data-theme='dark'] .topnav__item[aria-current] .topnav__number {
   box-shadow: var(--nav-selected-shadow);
 }
 html[data-theme='dark'] .topbar {
-  --nav-selected-edge: color-mix(in srgb, var(--aeg-color-terrain-accent) 80%, var(--aeg-color-command-line));
-  --nav-selected-face:
-    radial-gradient(ellipse at 25% 0, color-mix(in srgb, var(--aeg-color-overview-accent) 29%, transparent), transparent 65%),
-    linear-gradient(180deg, var(--aeg-color-command-nav), var(--aeg-color-command-panel) 58%, var(--aeg-color-command-selected));
-  --nav-selected-shadow:
-    inset 0 1px 5px color-mix(in srgb, var(--aeg-color-terrain-accent) 57%, transparent),
-    inset 0 -2px 9px color-mix(in srgb, var(--aeg-color-overview-accent) 37%, transparent),
-    0 2px 11px var(--aeg-color-command-glow);
-  border-color: var(--aeg-color-command-line);
-  background: var(--aeg-color-command-deep);
-}
-html[data-theme='dark'] .topbar::before {
-  content: '';
-  position: absolute;
-  z-index: -1;
-  inset: 0;
-  background: var(--aeg-header-ridge) center 41% / 100% auto no-repeat;
-  mask-image: linear-gradient(90deg, transparent 12%, black 27%, black 88%, transparent);
-  opacity: .87;
-  pointer-events: none;
-}
-html[data-theme='dark'] .workspace-nav {
-  background: color-mix(in srgb, var(--aeg-color-command-deep) 52%, transparent);
-  border-color: var(--aeg-color-command-line);
+  --nav-selected-edge: color-mix(in srgb, var(--aeg-color-brand) 43%, var(--aeg-color-border));
+  --nav-selected-face: color-mix(in srgb, var(--aeg-color-brand) 17%, var(--aeg-color-masthead-bg));
+  --nav-selected-shadow: inset 0 1px 0 var(--aeg-color-glass-border);
 }
 /* 页头与沉浸式工具栏共用下层山脊，各自控制取景位置。 */
 html[data-theme='dark'] .aegis-heading-ridge {
@@ -891,10 +855,11 @@ html.assistant-resizing .main-content {
   overflow: hidden;
   padding: 0;
 }
-/* 地图与编排画布有自己的实色底，给底纹留出独立区域。 */
-.main-content:is(.is-map, .is-immersive) {
+/* 编排画布给底纹留出独立区域。地图铺到视口或手机导航的边缘。 */
+.main-content.is-immersive:not(.is-map) {
   margin-block-end: calc(var(--workspace-wave-height) * .74);
 }
+.has-map .workspace-footer-mesh { display: none; }
 .app-shell.is-immersive {
   /* 编辑器外壳也让雾底透上来：画布与面板自己带底色，这里不再铺一整块深色板 */
   background: transparent;
@@ -1072,10 +1037,11 @@ html.assistant-resizing .main-content {
     border-radius: var(--aeg-radius-pill);
     background: var(--aeg-color-status-danger);
   }
-  .brand-sub {
-    display: none;
+  .topbrand__mark {
+    width: 72px;
+    height: 14px;
   }
-  .brand-name {
+  .topbrand__name {
     position: absolute;
     width: 1px;
     height: 1px;
@@ -1083,18 +1049,15 @@ html.assistant-resizing .main-content {
     clip-path: inset(50%);
     white-space: nowrap;
   }
-  .brand-compact {
-    display: grid;
-    gap: 2px;
-    font-size: 11px;
+  .topbrand__short {
+    display: block;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
     white-space: nowrap;
-    color: var(--aeg-color-text-secondary);
-  }
-  .brand-compact strong {
     color: var(--aeg-color-text);
-    font-family: var(--aeg-font-display);
-    font-size: var(--aeg-font-base);
-    letter-spacing: .035em;
+    font-size: 13px;
+    font-weight: var(--aeg-weight-semibold);
   }
   .topbar-main,
   .workspace-nav,
@@ -1107,17 +1070,8 @@ html.assistant-resizing .main-content {
     margin-bottom: var(--aeg-space-s5);
   }
   .topbar-main,
-  .topbar-right,
-  .topbrand {
+  .topbar-right {
     gap: var(--aeg-space-s2);
-  }
-  .brand-logo {
-    flex-basis: 32px;
-    height: 32px;
-  }
-  .brand-logo::before,
-  .brand-logo::after {
-    inset: 5px 4px;
   }
   @media (prefers-reduced-motion: no-preference) {
     .mobile-nav__item:active .mobile-nav__icon {
@@ -1126,10 +1080,8 @@ html.assistant-resizing .main-content {
   }
 }
 @media (max-width: 360px) {
-  .topbar-main:has(.nav-alert) .topbrand { gap: var(--aeg-space-s1); }
   .topbar-main:has(.nav-alert) .topbar-right { gap: var(--aeg-space-s1); }
   .topbar-main:has(.nav-alert) .nav-status { gap: 4px; padding-inline: 6px; }
-  .topbar-main:has(.nav-alert) .brand-compact > span { display: none; }
 }
 
 /* ——— 全局雾底（2026-11-19 用户裁决恢复） ———
@@ -1232,47 +1184,8 @@ html[data-theme='dark'] .is-command > .app-backdrop::after {
   background: linear-gradient(180deg, var(--aeg-color-command-deep), transparent 75%);
   opacity: 0.42;
 }
-html[data-theme='dark'] .is-dashboard {
-  --dash-masthead-height: 115px;
-  --dash-sky-light: color-mix(in srgb, var(--aeg-color-terrain-accent) 72%, var(--aeg-color-text));
-}
 html[data-theme='dark'] .is-dashboard > .app-backdrop {
   background: linear-gradient(165deg, var(--aeg-color-command-panel), var(--aeg-color-command-deep) 67%);
-}
-/* 总览的主导航、二级导航与面板共用同一张山景。延长取景区的下沿，让山脚融入页面。 */
-html[data-theme='dark'] .is-dashboard > .app-backdrop::before {
-  inset: 0 0 auto;
-  height: calc(var(--dash-masthead-height) + 100px);
-  background: var(--aeg-header-ridge) center calc(41% - 41px) / max(100%, 725px) auto no-repeat;
-  mask-image: linear-gradient(90deg, transparent 9%, black 23%, black 90%, transparent),
-    linear-gradient(180deg, black 0 45%, transparent 100%);
-  mask-composite: intersect;
-  filter: brightness(1.13);
-  opacity: 1;
-}
-html[data-theme='dark'] .is-dashboard > .app-backdrop::after {
-  background:
-    radial-gradient(ellipse 26% 28px at 44% calc(var(--dash-masthead-height) - 3px), color-mix(in srgb, var(--dash-sky-light) 30%, transparent), transparent 94%),
-    radial-gradient(ellipse 31% 68px at 33% calc(var(--dash-masthead-height) - 14px), color-mix(in srgb, var(--dash-sky-light) 20%, transparent), transparent 85%),
-    radial-gradient(ellipse 48% 150px at 70% var(--dash-masthead-height), color-mix(in srgb, var(--aeg-color-command-selected) 37%, transparent), transparent 80%),
-    radial-gradient(ellipse 60% 44% at 34% 55%, color-mix(in srgb, var(--aeg-color-command-raised) 48%, transparent), transparent 82%);
-  opacity: 1;
-}
-html[data-theme='dark'] .is-dashboard .topbar {
-  border-color: color-mix(in srgb, var(--aeg-color-command-line) 32%, transparent);
-  background: linear-gradient(180deg, color-mix(in srgb, var(--aeg-color-command-deep) 31%, transparent), transparent);
-}
-html[data-theme='dark'] .is-dashboard .topbar::before { display: none; }
-html[data-theme='dark'] .is-dashboard .workspace-nav {
-  background: color-mix(in srgb, var(--aeg-color-command-deep) 24%, transparent);
-  border-top-color: color-mix(in srgb, var(--aeg-color-command-line) 22%, transparent);
-}
-@media (max-width: 1219px) {
-  html[data-theme='dark'] .is-dashboard { --dash-masthead-height: 151px; }
-}
-@media (max-width: 640px) {
-  html[data-theme='dark'] .is-dashboard { --dash-masthead-height: 101px; }
-  html[data-theme='dark'] .is-dashboard > .app-backdrop::after { opacity: .7; }
 }
 .main-content.is-overview {
   padding-top: var(--aeg-space-s4);
@@ -1287,10 +1200,6 @@ html[data-theme='dark'] .is-data-workspace .assistant-dock {
   box-shadow: 0 4px 15px var(--aeg-color-command-glow);
 }
 .is-data-workspace .footer { padding-block-start: 9px; }
-@media (max-width: 720px) {
-  html[data-theme='dark'] .topbar::before { background-size: auto 230%; }
-}
-
 .main-col {
   position: relative;
   z-index: 1;

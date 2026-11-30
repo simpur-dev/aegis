@@ -41,6 +41,7 @@ from aegis.domain.messages import (
     WarningRecord,
     make_event,
     now_iso,
+    parse_iso,
 )
 from aegis.domain.verdict import RiskVerdict
 from aegis.errors import AegisError
@@ -60,6 +61,7 @@ from aegis.services.rules.trigger_rules import RuleEngine
 
 if TYPE_CHECKING:
     # 只在类型面出现：段实现运行时不 import 检索层（装配层守住"内核不依赖持久/检索实现"这条边界）。
+    from aegis.integrations.dataset_workbench import DatasetWorkbench
     from aegis.retrieval.service import HybridRetrievalService
 
 log = logging.getLogger("aegis.pipeline")
@@ -169,6 +171,7 @@ class HazardStages:
         suggestions: SuggestionSink | None = None,
         assess_evidence: AssessEvidenceBuilder | None = None,
         evidence_exporter: EvidenceExporter | None = None,
+        datasets: DatasetWorkbench | None = None,
     ) -> None:
         self._gateway = gateway
         self._registry = registry
@@ -197,6 +200,7 @@ class HazardStages:
         self._assess_evidence = assess_evidence
         # 校准观测采集（默认关）：证据构建时把 assess.v1 证据包旁路落盘，供权重校准直读。
         self._evidence_exporter = evidence_exporter
+        self._datasets = datasets
 
     @property
     def settings(self) -> Settings:
@@ -310,7 +314,48 @@ class HazardStages:
         else:
             raise ValueError(f"未知段名：{name}（可用：{', '.join(STAGE_ORDER)}）")
         result.stages.append(stage)
+        if self._datasets is not None and name in {"execute", "feedback"}:
+            notes = result.stage_notes
+            await self._datasets.consume(
+                trace=board.trace,
+                stage=name,
+                refs=[*notes.get("data.inputs", []), *notes.get("data.references", [])],
+                agent=notes.get(f"data.{name}.agent"),
+                outcome="linked" if stage.ok else "failed",
+                detail={
+                    "event_id": result.event_id,
+                    "warning_id": result.warning.warning_id if result.warning else None,
+                    "task_unit_ids": [unit.task_unit_id for unit in result.task_units],
+                    "stage_result": stage.as_dict(),
+                    "replay": bool(notes.get("data.replay")),
+                },
+            )
         return stage
+
+    async def _record_data(
+        self,
+        result: ChainResult,
+        stage: str,
+        refs: list[dict[str, Any]],
+        response: AgentMessage | None,
+        detail: dict[str, Any],
+        *,
+        cited: list[str] | None = None,
+    ) -> None:
+        if self._datasets is None or not refs:
+            return
+        selected = set(cited or [])
+        sent = [ref for ref in refs if ref.get("doc_id") not in selected]
+        used = [ref for ref in refs if ref.get("doc_id") in selected]
+        for evidence, outcome in ((sent, "answered" if response is not None else "platform"), (used, "cited")):
+            await self._datasets.consume(
+                trace=result.trace_id,
+                stage=stage,
+                refs=evidence,
+                agent=response.source if response is not None else None,
+                outcome=outcome,
+                detail={**detail, "replay": bool(result.stage_notes.get("data.replay"))},
+            )
 
     # ---------- ① 感知 ----------
 
@@ -344,6 +389,15 @@ class HazardStages:
                 },
             )
         result.hits = hits
+        refs = result.stage_notes.get("data.inputs", [])
+        if self._datasets is not None and not result.stage_notes.get("data.perceive.recorded"):
+            await self._record_data(
+                result,
+                "perceive",
+                refs,
+                None,
+                {"input": [r.model_dump() for r in readings[:4]], "output": [hit.model_dump(mode="json") for hit in hits[:6]]},
+            )
         return StageResult(
             "perceive",
             "hybrid" if agent_hit_count else "local",
@@ -441,6 +495,18 @@ class HazardStages:
         except AegisError as exc:
             result.degradations.append(f"感知降级: {exc.message}")
             return []
+        if self._datasets is not None and result.stage_notes.get("data.inputs"):
+            await self._record_data(
+                result,
+                "perceive",
+                result.stage_notes["data.inputs"],
+                response,
+                {
+                    "input": [r.model_dump() for r in readings[:4]],
+                    "output": {"trigger_hits": (response.payload.get("trigger_hits") or [])[:6]},
+                },
+            )
+            result.stage_notes["data.perceive.recorded"] = True
         return self._parse_agent_hits(response.payload, region, result)
 
     @staticmethod
@@ -540,18 +606,28 @@ class HazardStages:
 
         # 证据只在智能体腿真的要派单时才构建：纯本地部署不该为一次不会发生的请求多查一遍库。
         evidence = None
+        historical: list[dict[str, Any]] = []
         if self._assess_evidence is not None:
             try:
-                evidence = await self._assess_evidence.build(region=region, hits=hits, readings=list(readings or []), intake=intake)
+                historical_time = max(parse_iso(r.observed_at) for r in readings) if intake == "replay" and readings else None
+                evidence = await self._assess_evidence.build(
+                    region=region,
+                    hits=hits,
+                    readings=list(readings or []),
+                    intake=intake,
+                    now=historical_time,
+                )
             except Exception as exc:  # 证据构建失败不许炸段：外部会诚实拒绝，本地结论仍能兜底
                 result.degradations.append(f"研判证据构建降级: {type(exc).__name__}: {exc}")
+        if evidence is not None:
+            historical = [row.model_dump(mode="json") for row in evidence.historical_references]
         if evidence is not None and preset_verdict is None:
             # 本地兜底与智能体看到同一份证据的出处：台账里"规则定级"也知道它建立在什么数据上。
             local = self._risk_engine.assess(hits, region_code=region, provenance=evidence.provenance) or local
 
         window = self._assess_evidence.window if self._assess_evidence is not None else f"{self._settings.assess_window_minutes}m"
         candidates = self._candidate_hazards(hits)
-        if evidence is not None and self._evidence_exporter is not None:
+        if evidence is not None and self._evidence_exporter is not None and intake != "replay":
             # 校准观测采集是旁路：写盘失败只计数不炸段（导出器自己告警日志）。
             # 挂在 window/candidates 都算完之后——导出行要的就是这次研判真正用的口径。
             await self._evidence_exporter.export(
@@ -573,6 +649,7 @@ class HazardStages:
             # 干脆不送这一格——读不到就不预触发，比填一个数冒充"规则也说高危"诚实。
             rule_level=local.risk_level if local is not None else None,
             intake="report" if reported else "telemetry",
+            historical_replay=intake == "replay",
             evidence=evidence,
             data_refs=[f"evidence:{region}:{window}"],
         )
@@ -581,7 +658,7 @@ class HazardStages:
         #    定级仍然只有主研判一个出处（§3.2）。
         #    门只服务**遥测**路径：上报型请求（intake="report"）的证据本来就是文本，
         #    遥测观测为零是常态，拿遥测完备度去判它等于类别错误——上报腿会被自己的门误杀。
-        gate = await self._check_data_quality(payload, result, trace) if request.intake == "telemetry" else None
+        gate = await self._check_data_quality(payload, result, trace) if intake != "replay" and request.intake == "telemetry" else None
         if gate is not None and not gate.get("sufficient", True):
             result.degradations.append(f"研判证据质量不足（{gate.get('reason') or gate.get('validation_reason')}），回落本地规则轨")
             result.stage_notes["assess.data_quality"] = gate
@@ -649,6 +726,36 @@ class HazardStages:
         if request.candidate_hazards and assessed.hazard_type not in request.candidate_hazards:
             result.degradations.append(f"研判结论灾种 {assessed.hazard_type.value} 不在候选内，{fallback_note}")
             return _AssessOutcome(local, False)
+
+        refs = [*result.stage_notes.get("data.inputs", []), *historical]
+        memory_refs = assessed.assessment.get("memory_refs") or []
+        if isinstance(memory_refs, list):
+            refs.extend(
+                {"dataset_id": "agent-memory", "version": "runtime", "record_id": key}
+                for key in memory_refs[:3]
+                if isinstance(key, str) and 0 < len(key) <= 128
+            )
+        if evidence is not None and evidence.site_profile is not None:
+            from aegis.integrations.dataset_catalog import digest
+
+            profile = evidence.site_profile.model_dump(mode="json")
+            refs.append({"dataset_id": "site-profiles", "version": digest(profile)[:24], "record_id": region, "profile": profile})
+        await self._record_data(
+            result,
+            "assess",
+            refs,
+            response,
+            {
+                "input": {"region": region, "quality": evidence.provenance.model_dump(mode="json") if evidence else None},
+                "output": {
+                    "risk_level": int(assessed.risk_level),
+                    "hazard_type": assessed.hazard_type.value,
+                    "evidence_refs": assessed.evidence_refs,
+                },
+            },
+        )
+        if refs:
+            result.stage_notes["data.references"] = [ref for ref in refs if ref not in result.stage_notes.get("data.inputs", [])]
 
         verdict = assessed.to_verdict(hits=hits)
         if (receipt := model_receipt(response)) is not None:
@@ -858,6 +965,7 @@ class HazardStages:
                     "constraints": {"sla_warning_gen_seconds": self._settings.sla_warning_gen_seconds},
                     "reference_cases": references,
                     "retrieved_context": context,
+                    "historical_replay": bool(result.stage_notes.get("data.replay")),
                 },
                 trace_id=trace,
                 capability="task_decompose",
@@ -886,6 +994,23 @@ class HazardStages:
             # 只有真采纳了智能体产的任务单元才记凭证：回落本地剧本那一程没有模型参与，
             # 记了就等于把本地结果算到某个模型头上。
             result.stage_models["plan"] = receipt
+        citations = [item["dataset_ref"] for item in context if "dataset_ref" in item]
+        allowed = {item["doc_id"] for item in citations}
+        used = [ref.id for unit in units for ref in unit.input_data_refs if ref.id in allowed][:20]
+        case_refs = [{"dataset_id": "knowledge-cases", "version": "runtime", "record_id": case} for case in result.reference_cases]
+        await self._record_data(
+            result,
+            "plan",
+            [*citations, *case_refs],
+            response,
+            {
+                "input": {"retrieved_context": context, "reference_cases": references},
+                "output": {"task_units": [unit.task_unit_id for unit in units], "citations": used},
+            },
+            cited=used,
+        )
+        if citations or case_refs:
+            result.stage_notes.setdefault("data.references", []).extend([*citations, *case_refs])
         return units or local
 
     async def _recall_cases(self, verdict: RiskVerdict, result: ChainResult) -> list[dict[str, Any]]:
@@ -949,7 +1074,15 @@ class HazardStages:
             if not item.is_skipped:
                 result.degradations.append(f"检索腿降级: {item.leg}/{item.reason}"[:160])
         result.context_docs = [doc.doc_id for doc in outcome.docs]
-        return [doc.as_reference() for doc in outcome.docs]
+        references = [doc.as_reference() for doc in outcome.docs]
+        if self._datasets is not None:
+            for item in references:
+                try:
+                    if reference := await self._datasets.cite(item["doc_id"]):
+                        item["dataset_ref"] = reference
+                except Exception:
+                    result.degradations.append("部分检索出处暂不可用")
+        return references
 
     # ---------- ④ 执行 ----------
 
@@ -987,7 +1120,7 @@ class HazardStages:
             "agent" if used_agent else "local",
             warning is not None,
             sp.finished_ms or 0.0,
-            warning.warning_id if warning else "预警发布失败",
+            ("历史预警草稿，未发布" if result.stage_notes.get("data.replay") else warning.warning_id) if warning else "预警发布失败",
             model_info=result.stage_models.get("execute"),
         )
 
@@ -1010,6 +1143,7 @@ class HazardStages:
         """
         draft = await self._warning_service.generate(verdict, event_id=result.event_id, trace_id=trace, started_at=started_at)
         record = draft.record
+        replay = bool(result.stage_notes.get("data.replay"))
         used_agent = False
         if self._agent_ready(AgentType.EXECUTE, "warn_publish", result, stage="执行"):
             content_ready = self._agent_ready(AgentType.EXECUTE, "warn_content", result, stage="执行")
@@ -1024,7 +1158,8 @@ class HazardStages:
                     "regions": record.region_codes,
                     "audiences": record.audiences,
                     "content": {"zh": record.body_zh, "bo": record.body_bo},
-                    "channels": record.channels,
+                    "channels": [] if replay else record.channels,
+                    "historical_replay": replay,
                     # 文案里的数字必须有出处可查：把预警事实的引用交给智能体，
                     # 回收时再拿同一批事实做防幻觉闸（§3.4 护栏）。
                     "content_refs": content_refs,
@@ -1070,6 +1205,8 @@ class HazardStages:
                     # 不压平成泛化 AegisError——那会把 no_agent/timeout 在台账里抹成 INTERNAL。
                     raise response
                 used_agent = True
+                if self._datasets is not None:
+                    result.stage_notes["data.execute.agent"] = response.source
                 pre_adopt = record
                 record = self._adopt_agent_copy(record, response.payload, result, verdict=verdict)
                 if record != pre_adopt and (receipt := model_receipt(response)) is not None:
@@ -1089,6 +1226,9 @@ class HazardStages:
                         result.stage_notes["execute.warn_content"] = material
             except AegisError as exc:
                 result.degradations.append(f"执行智能体失败，文案回落平台模板: {exc.message}")
+        if replay:
+            result.stage_notes["data.preview"] = {"warning_id": record.warning_id, "title": record.title_zh}
+            return record, used_agent
         try:
             dispatched = await self._publisher.release(record, trace=trace, drill=self._is_drill(readings))
         except AllChannelsFailedError as exc:
@@ -1286,6 +1426,7 @@ class HazardStages:
                         "region_code": record.region_codes[0] if record.region_codes else "",
                         "reach_stats": reach_stats,
                         "response_state": response_state,
+                        "historical_replay": bool(result.stage_notes.get("data.replay")),
                     },
                     trace_id=trace,
                     capability="reach_track",
@@ -1296,6 +1437,8 @@ class HazardStages:
                 # 反馈段排在预警已发布之后：它失败只能塌自己这一腿，不许把已经发出去的预警拖回降级
                 result.degradations.append(f"反馈归因降级: {exc.message}")
             else:
+                if self._datasets is not None:
+                    result.stage_notes["data.feedback.agent"] = response.source
                 parsed = self._parse_agent_feedback(response.payload)
                 if parsed is None:
                     result.degradations.append("反馈结论不合契约，按平台回执归档")
@@ -1313,6 +1456,8 @@ class HazardStages:
         }
         if attribution is not None:
             payload.update(attribution)
+        if result.stage_notes.get("data.replay"):
+            return attribution, "none"
         event = make_event(
             source="platform.feedback",
             action=Action.FEEDBACK_STATUS.value,

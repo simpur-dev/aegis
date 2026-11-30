@@ -13,6 +13,8 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from aegis.domain.enums import HazardType
 from aegis.domain.provenance import DataProvenance
 
+_RESEARCH_SOURCES = {"sciencedb-road-census", "sciencedb-tibet-road-geohazard-2022", "tpdc-himalaya-geohazard-2006-2009"}
+
 
 class SiteAttribute(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
@@ -57,6 +59,24 @@ class SiteProfile(BaseModel):
             if attr.key == key:
                 return attr.value
         return None
+
+    @property
+    def contains_research_data(self) -> bool:
+        return bool(_RESEARCH_SOURCES.intersection([*self.provenance.sources, *(item.source for item in self.attributes)]))
+
+    def operational_view(self) -> SiteProfile | None:
+        if not self.contains_research_data:
+            return self
+        attributes = [item for item in self.attributes if item.source not in _RESEARCH_SOURCES]
+        if not attributes:
+            return None
+        sources = [source for source in self.provenance.sources if source not in _RESEARCH_SOURCES]
+        return self.model_copy(
+            update={
+                "attributes": attributes,
+                "provenance": self.provenance.model_copy(update={"sources": sources, "disclaimer": "科研许可限制的派生属性已隔离。"}),
+            }
+        )
 
 
 __all__ = ["SiteAttribute", "SiteProfile"]

@@ -155,6 +155,9 @@ async def main(argv: list[str] | None = None) -> int:
     from aegis.integrations import build_store, start_store, stop_store
 
     settings = get_settings()
+    if any(profile.contains_research_data for profile in records) and (settings.env == "prod" or not settings.dataset_research_enabled):
+        print("该画像包含受许可限制的派生属性。请在科研环境启用 AEGIS_DATASET_RESEARCH_ENABLED 后导入。", file=sys.stderr)
+        return 2
     bundle = build_store(settings)
     if bundle.durability is None and not args.allow_memory:
         print(

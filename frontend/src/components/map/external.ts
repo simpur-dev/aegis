@@ -8,30 +8,18 @@
  * 主机名由 `guard.spec.ts` 全库禁入，不许回来。
  *
  * 现在两档的分工：
- * - 'offline'（默认）：Cesium 自托管降级链（basemap.ts/offline.ts/terrain.ts），只连同源资产；
+ * - 'offline'：Cesium 自托管地形（basemap.ts/offline.ts/terrain.ts），只连同源资产；
  * - 'amap'：整块换成高德 JS API 渲染面（`AmapMap.vue`），要素坐标按 WGS84→GCJ-02 纠偏。
  *   场景层（viewer.ts）不感知这个档——它永远是离线链，换档是页面级"换组件"，不是换影像层。
  *
- * 通用默认档为 'offline'。吉隆案例在配置了高德 Key 的部署中可以选用高德作为默认档。
+ * 两个场景优先使用高德，支持离线回退和显式离线链接。
  */
 
 export type BasemapMode = 'amap' | 'offline'
+export type AmapStyle = 'satellite' | 'road'
+export type MapPreset = 'gyirong' | 'tibet'
 
-export const BASEMAP_MODE_KEY = 'aegis.basemap'
-
-export function readBasemapMode(storage: Pick<Storage, 'getItem'> | null, fallback: BasemapMode = 'offline'): BasemapMode {
-  try {
-    const raw = storage?.getItem(BASEMAP_MODE_KEY)
-    return raw === 'amap' || raw === 'offline' ? raw : fallback
-  } catch {
-    return fallback
-  }
-}
-
-export function writeBasemapMode(storage: Pick<Storage, 'setItem'> | null, mode: BasemapMode): void {
-  try {
-    storage?.setItem(BASEMAP_MODE_KEY, mode)
-  } catch {
-    // 隐私模式下 localStorage 会抛：底图切换当场生效即可，记不住不白屏
-  }
+export function preferredBasemapMode(onlineAvailable: boolean, override: unknown): BasemapMode {
+  if (!onlineAvailable || override === 'offline') return 'offline'
+  return 'amap'
 }

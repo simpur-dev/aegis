@@ -47,9 +47,9 @@ export function useConversationModel(frames: Ref<AssistantFrame[]>, sentTexts: R
     return turn.frames.filter((frame) => QUIET_TYPES.has(frame.type))
   }
 
-  /** 有 answer 才值得把过程收起来；只回了 error 的轮次，过程本身就是全部内容，原样摆出。 */
+  /** 回答和提案优先展示，处理过程按需展开。 */
   function collapseQuiet(turn: Turn): boolean {
-    return turn.frames.some((frame) => frame.type === 'answer')
+    return turn.frames.some((frame) => frame.type === 'answer' || frame.type === 'proposal')
   }
 
   return { turns, lastFrame, mainFrames, quietFrames, collapseQuiet }

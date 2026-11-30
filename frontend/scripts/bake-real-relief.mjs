@@ -9,8 +9,8 @@
  * terrain-parse.spec.ts 与 backend/tests/unit/test_offline_tile_format.py 逐字节钉住，
  * 它的职责是"离线链路可验"，不是作战底图；真实高程走新路径，两条腿互不污染。
  *
- * 用法：node scripts/bake-real-relief.mjs [--offline] [--gyirong | --basemap-only]
- * --gyirong 生成口岸和周边影像，--basemap-only 只生成全域影像，--offline 只读缓存。
+ * 用法：node scripts/bake-real-relief.mjs [--offline] [--gyirong | --gyirong-mesh | --basemap-only]
+ * --gyirong 生成口岸和周边影像，--gyirong-mesh 只更新案例高程网格，--basemap-only 只生成全域影像。
  */
 import { mkdirSync, readFileSync, writeFileSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
@@ -55,6 +55,27 @@ const GEO_RANGES = [
   [6, 90, 100, 16, 24],
   [7, 186, 196, 38, 45],
 ]
+const CASE_MESH_SOURCE_ZOOM = 12
+const CASE_MESH_WINDOW = { west: 85.23, south: 28.16, east: 85.65, north: 28.39 }
+const CASE_GEO_RANGES = Array.from({ length: 4 }, (_, index) => {
+  const level = 8 + index
+  const degrees = 180 / (1 << level)
+  return [
+    level,
+    Math.floor((CASE_MESH_WINDOW.west + 180) / degrees),
+    Math.floor((CASE_MESH_WINDOW.east + 180) / degrees),
+    Math.floor((90 - CASE_MESH_WINDOW.north) / degrees),
+    Math.floor((90 - CASE_MESH_WINDOW.south) / degrees),
+  ]
+})
+const [caseParentLevel, caseX0, caseX1, caseY0, caseY1] = CASE_GEO_RANGES[0]
+const caseParentDegrees = 180 / (1 << caseParentLevel)
+const CASE_PARENT_BOUNDS = {
+  west: caseX0 * caseParentDegrees - 180,
+  east: (caseX1 + 1) * caseParentDegrees - 180,
+  north: 90 - caseY0 * caseParentDegrees,
+  south: 90 - (caseY1 + 1) * caseParentDegrees,
+}
 
 // ---------- PNG 解码（terrarium 是 RGB8，五种 scanline filter 都要认） ----------
 function crc32(buf) {
@@ -260,6 +281,17 @@ function sample(lon, lat) {
   }
   return 0
 }
+
+function sampleCaseMesh(lon, lat) {
+  const base = sample(lon, lat)
+  const detail = sampleAt(lon, lat, CASE_MESH_SOURCE_ZOOM)
+  if (detail === null) return base
+  // 在局部地形的覆盖边缘过渡到全域网格。
+  const { west, east, south, north } = CASE_PARENT_BOUNDS
+  const edge = Math.min(lon - west, east - lon, lat - south, north - lat)
+  const weight = Math.min(1, Math.max(0, edge / 0.04))
+  return base + (detail - base) * weight
+}
 /** 影像设色/求导一律优先取加密层：粗层瓦片也画出加密层的坡面细节，层与层之间才不会出现亮暗缝。 */
 function sampleDeep(lon, lat) {
   for (let z = BASEMAP_MAX_ZOOM; z >= 0; z -= 1) {
@@ -325,12 +357,13 @@ function bakeGeoTile(z, x, y) {
   const stepLon = (east - west) / (grid - 1)
   const stepLat = (north - south) / (grid - 1)
   const skirt = 8000 / n
+  const elevation = z >= caseParentLevel ? sampleCaseMesh : sample
   const pos = []
   for (let row = 0; row < grid; row += 1) {
     for (let col = 0; col < grid; col += 1) {
       const lon = west + col * stepLon
       const lat = north - row * stepLat
-      pos.push([col / (grid - 1), 1 - row / (grid - 1), sample(lon, lat)])
+      pos.push([col / (grid - 1), 1 - row / (grid - 1), elevation(lon, lat)])
     }
   }
   const gi = (r, c) => r * grid + c
@@ -399,8 +432,8 @@ function bakeGeoTile(z, x, y) {
   for (const [u, v] of ordered) {
     const lon = west + u * (east - west)
     const lat = south + v * (north - south)
-    const dhdx = (sample(lon + dStep, lat) - sample(lon - dStep, lat)) / (2 * dStep * mPerDegLon)
-    const dhdy = (sample(lon, lat + dStep) - sample(lon, lat - dStep)) / (2 * dStep * 110574)
+    const dhdx = (elevation(lon + dStep, lat) - elevation(lon - dStep, lat)) / (2 * dStep * mPerDegLon)
+    const dhdy = (elevation(lon, lat + dStep) - elevation(lon, lat - dStep)) / (2 * dStep * 110574)
     const len = Math.sqrt(dhdx * dhdx + dhdy * dhdy + 1)
     const enu = [-dhdx / len, -dhdy / len, 1 / len]
     normals.push(octEncode(
@@ -645,21 +678,27 @@ if (process.argv.includes('--gyirong')) {
   process.exit(0)
 }
 
-MERC_TILES.push(...mercTilesForBounds({ west: 76, south: 24, east: 101, north: 39 }, BASEMAP_MAX_ZOOM))
+const caseMeshOnly = process.argv.includes('--gyirong-mesh')
+const basemapOnly = process.argv.includes('--basemap-only')
+if (!caseMeshOnly) MERC_TILES.push(...mercTilesForBounds({ west: 76, south: 24, east: 101, north: 39 }, BASEMAP_MAX_ZOOM))
 console.log(`源瓦片 ${MERC_TILES.length} 张（缓存 ${cache}）`)
 await loadMercTiles(MERC_TILES)
 console.log('源瓦片就绪')
 
-if (!process.argv.includes('--basemap-only')) bakeTerrain()
-bakeBasemap()
+if (!basemapOnly) {
+  await loadMercTiles(mercTilesForBounds(CASE_PARENT_BOUNDS, CASE_MESH_SOURCE_ZOOM, 1))
+  bakeTerrain(caseMeshOnly)
+}
+if (!caseMeshOnly) bakeBasemap()
 
-function bakeTerrain() {
+function bakeTerrain(caseOnly) {
   const terrainDir = join(pub, 'terrain-real')
   let terrainBytes = 0
   let terrainCount = 0
   let lo = Infinity
   let hi = -Infinity
-  for (const [z, x0, x1, y0, y1] of GEO_RANGES) {
+  const allRanges = [...GEO_RANGES, ...CASE_GEO_RANGES]
+  for (const [z, x0, x1, y0, y1] of caseOnly ? CASE_GEO_RANGES : allRanges) {
     for (let x = x0; x <= x1; x += 1) {
       for (let y = y0; y <= y1; y += 1) {
         const { bytes, minH, maxH } = bakeGeoTile(z, x, y)
@@ -674,7 +713,7 @@ function bakeTerrain() {
       }
     }
   }
-  const available = GEO_RANGES.map(([z, x0, x1, y0, y1]) => {
+  const available = allRanges.map(([z, x0, x1, y0, y1]) => {
     const per = 1 << z
     return [{ startX: x0, endX: x1, startY: per - 1 - y1, endY: per - 1 - y0 }]
   })
@@ -689,7 +728,7 @@ function bakeTerrain() {
         tiles: ['{z}/{x}/{y}.terrain'],
         extensions: ['octvertexnormals'],
         minzoom: 0,
-        maxzoom: 7,
+        maxzoom: allRanges.at(-1)[0],
         bounds: [-180, -90, 180, 90],
         attribution: '高程 © Mapzen / AWS Terrain Tiles（SRTM、GEBCO、GMTED 等）· 离线烘焙 quantized-mesh',
         available,

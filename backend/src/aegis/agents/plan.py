@@ -19,8 +19,8 @@ from pydantic import BaseModel, Field, field_validator
 
 from aegis.agents.agentkit import AgentKit, Reply
 from aegis.contracts import ContractRegistry
-from aegis.domain.enums import Action, HazardType, RiskLevel, TaskType
-from aegis.domain.messages import AgentMessage, ModelInfo, TriggerHit
+from aegis.domain.enums import Action, HazardType, RefType, RiskLevel, TaskType
+from aegis.domain.messages import AgentMessage, DataRef, ModelInfo, TriggerHit
 from aegis.domain.provenance import DataProvenance
 from aegis.domain.verdict import RiskVerdict
 from aegis.services.llm.prompt_guard import fence_untrusted
@@ -39,6 +39,7 @@ class PlanAdjustment(BaseModel):
     objective: str = Field(min_length=2, max_length=512)
     priority: int = Field(ge=1, le=5)
     sla_seconds: int = Field(ge=1, le=86_400)
+    citation_ids: list[str] = Field(default_factory=list, max_length=5)
 
     @field_validator("task_type")
     @classmethod
@@ -75,7 +76,15 @@ class PlanAgent(AgentKit):
             return Reply(payload={"task_units": self._to_payloads(units), "source": "local_playbook", "llm_decided": False})
 
         adjustment_reply = await self._refine(request, payload, verdict, baseline)
-        applied, deviations = self._apply(baseline, adjustment_reply)
+        allowed_citations = {
+            item["doc_id"]
+            for item in payload.get("retrieved_context") or []
+            if isinstance(item, dict)
+            and isinstance(item.get("doc_id"), str)
+            and item["doc_id"].startswith("dataset:")
+            and 0 < len(item["doc_id"]) <= 256
+        }
+        applied, deviations = self._apply(baseline, adjustment_reply, allowed_citations=allowed_citations)
         units = [self._stamp(u) for u in applied]
 
         if self.contracts is not None:
@@ -113,7 +122,9 @@ class PlanAgent(AgentKit):
             trace_id=request.trace_id,
         )
 
-    def _apply(self, baseline: list[Any], refinement: PlanRefinement) -> tuple[list[Any], list[str]]:
+    def _apply(
+        self, baseline: list[Any], refinement: PlanRefinement, *, allowed_citations: set[str] | None = None
+    ) -> tuple[list[Any], list[str]]:
         by_task = {a.task_type: a for a in refinement.adjustments}
         baseline_types = {u.task_type.value for u in baseline}
         units = []
@@ -122,7 +133,19 @@ class PlanAgent(AgentKit):
             if adj is None:
                 units.append(unit)
                 continue
-            units.append(unit.model_copy(update={"objective": adj.objective, "priority": adj.priority, "sla_seconds": adj.sla_seconds}))
+            citations = [
+                DataRef(type=RefType.OBJECT, id=key) for key in dict.fromkeys(adj.citation_ids) if key in (allowed_citations or ())
+            ]
+            units.append(
+                unit.model_copy(
+                    update={
+                        "objective": adj.objective,
+                        "priority": adj.priority,
+                        "sla_seconds": adj.sla_seconds,
+                        "input_data_refs": [*unit.input_data_refs, *citations],
+                    }
+                )
+            )
         deviations = [f"LLM 建议了基线外 task_type：{t}（未采纳，保持本地剧本覆盖）" for t in sorted(set(by_task) - baseline_types)]
         return units, deviations
 
@@ -143,7 +166,11 @@ class PlanAgent(AgentKit):
             "objective": fence_untrusted("目标", str(payload.get("objective", ""))),
             "constraints": str(payload.get("constraints", {})),
             "cases": fence_untrusted("参考案例", str(list(cases)[:5])) + "\n" if cases else "",
-            "context": fence_untrusted("检索佐证", str(list(ctx)[:5])) + "\n" if ctx else "",
+            "context": (
+                fence_untrusted("检索佐证", str(list(ctx)[:5])) + "\n只在调整确实参考了资料时，在 citation_ids 填入该资料的 doc_id。\n"
+            )
+            if ctx
+            else "",
         }
 
     @staticmethod

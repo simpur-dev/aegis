@@ -2,7 +2,7 @@ import type { BBox, LngLat } from './entities'
 import { weatherColors } from '@/theme/tokens'
 
 export type LiveWeatherMode = 'current' | 'rain'
-export type RainArchiveMode = 'daily' | 'hourly'
+export type RainArchiveMode = 'daily' | 'hourly' | 'case'
 export type WeatherMode = LiveWeatherMode | RainArchiveMode
 
 export function isLiveWeather(mode: WeatherMode | null): mode is LiveWeatherMode {
@@ -45,7 +45,9 @@ export interface RainGrid {
 }
 
 export interface RainFrame {
+  start?: string
   end: string
+  source_record?: string
   values: (number | null)[]
   peak: number | null
 }
@@ -56,6 +58,27 @@ export interface RainArchive {
   grid: RainGrid | null
   points: { id: string; name: string; lon: number; lat: number }[]
   frames: RainFrame[]
+}
+
+export interface CaseRainProduct {
+  dataset_id: 'gyirong-imerg' | 'gyirong-era5'
+  source: string
+  source_url: string
+  resolution_deg: number
+  interval_minutes: 30 | 60
+  unit: 'mm'
+  grid: RainGrid | null
+  points: (RainArchive['points'][number] & { grid_lon: number; grid_lat: number })[]
+  frames: RainFrame[]
+  receipt: { version: string }
+}
+
+export interface CaseRainArchive {
+  event_at: string
+  start: string
+  end: string
+  imerg: { status: 'available' | 'unavailable'; product: CaseRainProduct | null; reason: string | null }
+  era5: CaseRainArchive['imerg']
 }
 
 export interface WeatherMapPoint {
@@ -85,6 +108,7 @@ export interface WeatherMapLayer {
   points: WeatherMapPoint[]
   cells: WeatherMapCell[]
   rain?: RainTexture | null
+  comparison?: { reference: RainTexture | null; split: number }
   selected?: WeatherMapCell
   subdued?: boolean
 }
@@ -130,7 +154,7 @@ export function rainColor(value: number, mode: RainArchiveMode): string {
   return [...bands].reverse().find((band) => value >= band.from)?.color ?? bands[0].color
 }
 
-export function plotRainCells(grid: RainGrid, frame: RainFrame): WeatherMapCell[] {
+export function plotRainCells(grid: RainGrid, frame: RainFrame, mode: RainArchiveMode = 'daily'): WeatherMapCell[] {
   const cells: WeatherMapCell[] = []
   const dx = grid.step_lon / 2
   const dy = grid.step_lat / 2
@@ -141,7 +165,7 @@ export function plotRainCells(grid: RainGrid, frame: RainFrame): WeatherMapCell[
       id: `weather-cell-${row}-${col}`,
       bounds: { west: lon - dx, east: lon + dx, south: lat - dy, north: lat + dy },
       value,
-      color: value === null ? weatherColors['weather-missing'] : rainColor(value, 'daily'),
+      color: value === null ? weatherColors['weather-missing'] : rainColor(value, mode),
     })
   }))
   return cells

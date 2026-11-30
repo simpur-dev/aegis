@@ -32,13 +32,58 @@ const ARTIFACT_PATH = join('test-results', 'e2e', 'map-canvas.png')
 const PLATEAU = { lon: 85.0, lat: 31.0 }
 const LOW_INTERIOR = { lon: 60.0, lat: -20.0 }
 
-const MAP_ROUTE = '/map?view=tibet&mapDebug=1'
+const MAP_ROUTE = '/map?view=tibet&basemap=offline&mapDebug=1'
 const CESIUM_ERROR_PANEL = '.cesium-widget-errorPanel'
 const MAP_CANVAS = '.cesium-widget canvas'
 /** 真正被当作数据消费的资产：地形瓦与 PMTiles 归档。它们被兜底页顶掉就是故障。 */
 const DATA_PATH = /\/terrain(?:-real)?\/|\.pmtiles(\?|$)/i
 /** 只是候选地址的探针（XYZ 模板、可选静态矢量文件）：回兜底页是预期，决策逻辑正靠此判死。 */
 const PROBE_PATH = /\/basemaps\//i
+
+test('吉隆同期 ERA5：剖面独立操作，读数可追到 Python 回执', async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: 'reduce' })
+  await page.route('**/api/v1/map/rain/case/gyirong', async (route) => {
+    const response = await route.fetch()
+    const archive = await response.json()
+    archive.imerg = { status: 'unavailable', product: null, reason: '同期格网暂不可用。' }
+    await route.fulfill({ response, json: archive })
+  })
+  await page.goto('/map?view=gyirong&basemap=offline&mode=case')
+  const weather = page.locator('#map-weather')
+  const timeline = page.getByTestId('rain-replay')
+  await expect(weather).toContainText('Open-Meteo ERA5')
+  await expect(weather.getByRole('button', { name: '双时刻对照' })).toBeDisabled()
+  await timeline.getByRole('button', { name: '事件 08-26 10:30' }).click()
+  await expect(weather).toContainText('10:00 – 11:00')
+  await weather.getByRole('button', { name: '高程剖面', exact: true }).click()
+  await page.getByTestId('map-profile').getByRole('slider').fill('30', { timeout: 20_000 })
+  await timeline.getByRole('slider').fill('85')
+  await expect(page.getByTestId('map-profile-reading')).toBeVisible()
+  await weather.getByTestId('rain-processing-link').click()
+  await expect(page.getByTestId('file-receipt')).toContainText('120/120')
+  await expect(page.getByTestId('file-receipt')).toContainText('datetime.fromisoformat')
+})
+
+test('吉隆对照深链：两侧雨量共用一个 Cesium 画布', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.emulateMedia({ reducedMotion: 'reduce' })
+  await page.goto('/map?view=gyirong&basemap=offline&mode=daily&at=2024-09-30&compare=2024-09-28&mapDebug')
+  await expect(page.locator(MAP_CANVAS)).toHaveCount(1)
+  await page.getByRole('slider', { name: '左右对照分界' }).fill('36')
+  const sides = () => page.evaluate(() => {
+    const viewer = (window as any).__aegisMap?.viewer
+    if (!viewer) return []
+    return Array.from({ length: viewer.imageryLayers.length }, (_, i) => viewer.imageryLayers.get(i).splitDirection)
+      .filter((direction) => direction !== 0).sort()
+  })
+  await expect.poll(sides, { timeout: 20_000 }).toEqual([-1, 1])
+  await expect.poll(() => page.evaluate(() => (window as any).__aegisMap?.viewer.scene.splitPosition)).toBe(0.36)
+  await expect(page.locator('.map-floatbar__hero')).toContainText('精细地形', { timeout: 20_000 })
+  await page.mouse.click(670, 380)
+  await expect(page.getByTestId('rain-cell-detail')).toContainText('左侧')
+  await page.getByRole('button', { name: '退出对照' }).click()
+  await expect.poll(sides).toEqual([])
+})
 
 interface AssetResponse {
   readonly url: string
@@ -256,7 +301,7 @@ test('定位口岸后立即切到高德，加载失败仍保留口岸近景', as
   await expect(legend).toBeVisible({ timeout: 25_000 })
   await page.getByRole('button', { name: '定位口岸', exact: true }).click()
   await page.getByRole('button', { name: '看高德卫星', exact: true }).click({ timeout: 15_000 })
-  await expect(page.locator('.map-floatnotes')).toContainText('已切换到离线地形')
+  await expect(page.locator('.map-floatnotes')).toContainText(/已切换到离线地形|正在使用本地地形/)
   await expect(page.locator('.map-floatbar__hero')).toContainText(/精细地形|口岸近景|口岸高清/, { timeout: 25_000 })
   await expect.poll(async () => (await readSceneFacts(page)).cameraHeightMeters ?? Infinity).toBeLessThan(16_000)
   await expect(page.getByRole('button', { name: '吉隆案例', exact: true })).toHaveAttribute('aria-pressed', 'true')
@@ -280,6 +325,106 @@ test('吉隆口岸放大后加载真实近景，保留道路与建筑轮廓', as
       && details.entities.values.some((item) => item.id.startsWith('local-road-'))
   })).toBe(true)
   await expect(page.locator('.map-reference__scale')).toContainText(/^(5|10|20|50) m$/)
+})
+
+test('吉隆剖面读取加密高程，移动采样点会更新地图测线', async ({ page }) => {
+  await page.getByRole('button', { name: '吉隆案例', exact: true }).click()
+  await page.getByRole('button', { name: '高程剖面', exact: true }).click()
+  const reading = page.getByTestId('map-profile-reading')
+  await expect(reading).toContainText('距上游 0.0 km', { timeout: 30_000 })
+  const first = await reading.textContent()
+  await page.getByRole('slider', { name: '高程剖面采样点' }).press('End')
+  await expect(reading).toContainText('距上游 13.5 km')
+  expect(await reading.textContent()).not.toBe(first)
+  expect(requestUrls.some((url) => /\/terrain-real\/11\/.+\.terrain/.test(url))).toBe(true)
+  expect(await page.evaluate(() => {
+    const handle = (window as unknown as { __aegisMap: { viewer: import('cesium').Viewer } }).__aegisMap
+    return handle.viewer.dataSources.getByName('terrain-profile')[0].entities.values.length
+  })).toBe(2)
+})
+
+test('手机地图深链能直达地图，巡览与俯视控制都能点击', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.goto('/dashboard?mapDebug=1#risk-map')
+  const map = page.locator('#risk-map')
+  await expect(map.locator(MAP_CANVAS)).toBeVisible({ timeout: 60_000 })
+  await expect.poll(() => map.evaluate((el) => {
+    const main = document.querySelector('.main-content')
+    return el.getBoundingClientRect().top - (main?.getBoundingClientRect().top ?? 0)
+  })).toBeLessThan(32)
+  await map.getByRole('button', { name: '切换俯视视角' }).click()
+  await expect(map.getByRole('button', { name: '切换倾斜视角' })).toBeVisible()
+  await map.getByRole('button', { name: '飞行巡览', exact: true }).click()
+  await map.getByRole('button', { name: '停止巡览', exact: true }).click()
+  await expect(map.getByRole('button', { name: '飞行巡览', exact: true })).toBeVisible()
+})
+
+test('全屏和内嵌地图支持滚轮缩放，地图外仍可滚动总览', async ({ page }) => {
+  const cameraHeight = async () => (await readSceneFacts(page)).cameraHeightMeters ?? 0
+  const scrollPosition = () => page.locator('.main-content').evaluate((element) => element.scrollTop)
+
+  for (const embedded of [false, true]) {
+    if (embedded) {
+      await page.goto('/dashboard?view=tibet&basemap=offline&mapDebug=1#risk-map')
+      await expect(page.locator(MAP_CANVAS)).toBeVisible({ timeout: 60_000 })
+    }
+    await settle(page)
+    const canvas = page.locator(MAP_CANVAS)
+    const size = await canvas.boundingBox()
+    expect(size).not.toBeNull()
+    await canvas.hover({ position: { x: size!.width * 0.62, y: size!.height * 0.54 } })
+    const before = await cameraHeight()
+    const scrollBefore = await scrollPosition()
+    expect(before).toBeGreaterThan(0)
+
+    await page.mouse.wheel(0, -320)
+    await expect.poll(cameraHeight).toBeLessThan(before * 0.99)
+    await expect.poll(scrollPosition).toBe(scrollBefore)
+
+    const closer = await cameraHeight()
+    await page.mouse.wheel(0, 320)
+    await expect.poll(cameraHeight).toBeGreaterThan(closer * 1.01)
+    await expect.poll(scrollPosition).toBe(scrollBefore)
+  }
+
+  await page.locator('#risk-map-title').hover()
+  const scrollBefore = await scrollPosition()
+  await page.mouse.wheel(0, -300)
+  await expect.poll(scrollPosition).toBeLessThan(scrollBefore)
+})
+
+test('总览地图可见时建场，离开视口暂停，返回后复用原场景', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.goto('/dashboard?mapDebug=1')
+  await expect(page.getByRole('heading', { name: '现场监测' })).toBeVisible()
+  await expect(page.locator(MAP_CANVAS)).toHaveCount(0)
+  await page.getByTestId('dashboard-terrain').getByRole('link', { name: '区域风险地图' }).click()
+  await expect(page.locator(MAP_CANVAS)).toBeVisible({ timeout: 60_000 })
+  const renders = () => page.evaluate(() => {
+    const debug = (window as unknown as { __aegisMap?: { viewer: import('cesium').Viewer } }).__aegisMap
+    return debug?.viewer.useDefaultRenderLoop
+  })
+  await expect.poll(renders).toBe(true)
+  const initialCanvas = await page.locator(MAP_CANVAS).elementHandle()
+
+  await page.locator('.main-content').evaluate((element) => { element.scrollTop = 0 })
+  await expect.poll(renders).toBe(false)
+  await page.locator('#risk-map').scrollIntoViewIfNeeded()
+  await expect.poll(renders).toBe(true)
+  expect(await page.locator(MAP_CANVAS).evaluate((element, initial) => element === initial, initialCanvas)).toBe(true)
+})
+
+test('飞行途中降低渲染分辨率，停稳后恢复地形精度', async ({ page }) => {
+  const quality = () => page.evaluate(() => {
+    const debug = (window as unknown as { __aegisMap?: { viewer: import('cesium').Viewer } }).__aegisMap
+    if (!debug) return { scale: 0, error: 0 }
+    return { scale: debug.viewer.resolutionScale, error: debug.viewer.scene.globe.maximumScreenSpaceError }
+  })
+  await expect.poll(async () => (await quality()).error).toBe(2)
+  const resting = await quality()
+  await page.getByRole('button', { name: '吉隆案例', exact: true }).click()
+  await expect.poll(async () => (await quality()).scale).toBeLessThan(resting.scale)
+  await expect.poll(quality, { timeout: 12_000 }).toEqual(resting)
 })
 
 /**

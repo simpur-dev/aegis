@@ -1,4 +1,4 @@
-import { DAILY_RAIN_BANDS, gridBounds, type RainFrame, type RainGrid, type RainTexture } from './weather'
+import { DAILY_RAIN_BANDS, gridBounds, rainColor, type RainFrame, type RainGrid, type RainTexture } from './weather'
 
 const palette = DAILY_RAIN_BANDS.map(({ from, color }) => {
   const rgb = Number.parseInt(color.slice(1), 16)
@@ -88,5 +88,24 @@ export function createRainTexture(grid: RainGrid, frame: RainFrame): RainTexture
   const image = context.createImageData(width, height)
   image.data.set(pixels)
   context.putImageData(image, 0, 0)
+  return { width, height, bounds: gridBounds(grid), url: canvas.toDataURL() }
+}
+
+export function createNativeRainTexture(grid: RainGrid, frame: RainFrame): RainTexture | null {
+  const width = grid.lons.length * 12
+  const height = grid.lats.length * 12
+  if (!width || !height || !frame.values.some((value) => value !== null && value > 0)) return null
+  const canvas = document.createElement('canvas')
+  canvas.width = width
+  canvas.height = height
+  const context = canvas.getContext('2d')
+  if (!context) return null
+  context.globalAlpha = 0.60
+  const columns = grid.lons.length
+  frame.values.forEach((value, index) => {
+    if (value === null || value <= 0) return
+    context.fillStyle = rainColor(value, 'case')
+    context.fillRect(12 * (index % columns), height - 12 * (1 + Math.floor(index / columns)), 12, 12)
+  })
   return { width, height, bounds: gridBounds(grid), url: canvas.toDataURL() }
 }

@@ -22,9 +22,10 @@ COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
 # builtin 并记 warning，部署方想选 ext 就得自己改镜像构建，那不叫可选。
 COPY backend/pyproject.toml backend/uv.lock ./backend/
 RUN cd backend && uv sync --frozen --no-dev \
-    --extra postgres --extra iot --extra analytics --extra graph --extra retrieval --extra seekdb --extra mcp --extra agents
+    --extra postgres --extra iot --extra analytics --extra graph --extra retrieval --extra seekdb --extra mcp --extra agents --extra data
 
 COPY backend ./backend
+COPY data/external ./data/external
 COPY contracts /contracts
 ENV AEGIS_CONTRACTS_DIR=/contracts
 # 权重不烧进镜像（两个 int8 模型合计 ~1.1GB）：由 compose 以只读卷挂载 /models，
@@ -58,7 +59,7 @@ USER root
 # WORKDIR 已继承为 /app/backend（pyproject 所在目录），直接 uv sync。
 RUN uv sync --frozen \
     --extra dev --extra postgres --extra iot --extra analytics --extra graph \
-    --extra retrieval --extra seekdb --extra mcp --extra agents
+    --extra retrieval --extra seekdb --extra mcp --extra agents --extra data
 USER aegis
 # 测试镜像不跑服务：继承生产层的 HEALTHCHECK 会因为 /healthz 无人应答而一直判不健康。
 HEALTHCHECK NONE

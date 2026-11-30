@@ -60,7 +60,7 @@ describe('分层边界：谁可以碰 Cesium', () => {
     }
   })
 
-  it('viewer.ts 只有一处运行时导入：createMapScene 内部的 await import，因此 cesium 独立分块', () => {
+  it('viewer.ts 只通过一个异步入口加载 Cesium，地图和高程采样共享这一分块', () => {
     const code = withoutComments(source('./viewer.ts'))
     const runtime = code.match(/await\s+import\(\s*['"]cesium['"]\s*\)/g) ?? []
     const typeOnly = code.match(/typeof\s+import\(\s*['"]cesium['"]\s*\)/g) ?? []
@@ -130,7 +130,7 @@ describe('零外部服务：无托管瓦片、无令牌、无 CDN', () => {
    * ① 离线链 + 场景层（basemap/offline/terrain/entities/gcj02/external/viewer）必须零外部主机；
    * ② 唯一的外部主机住 `amap.ts`，且必须是带 key 的官方通道（`VITE_AMAP_KEY`）；
    * ③ 退役的 autonavi 端点全库禁入（剥掉注释后查——文档里可以提它，代码里不许有）。
-   * "默认档 offline"这件事由 `readBasemapMode` 承担（external.spec.ts 钉住）。
+   * 高德可用时的默认档和离线回退由 `preferredBasemapMode` 决定。
    */
   const OFFLINE_CHAIN = ['./basemap.ts', './offline.ts', './terrain.ts', './entities.ts', './gcj02.ts', './external.ts', './viewer.ts']
   it.each(OFFLINE_CHAIN)('%s 不含任何外部主机 URL（离线链不借道第三方）', (path) => {

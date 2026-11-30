@@ -32,6 +32,7 @@ from aegis.api.routers import (
     alerts,
     audit,
     data,
+    datasets,
     drill,
     hazards,
     knowledge,
@@ -145,6 +146,7 @@ def create_app(settings: Settings | None = None, *, container: PlatformContainer
     # 闸不挂在任何一条路由上：上面那道中间件对 `/api/` 整面生效，"新端点漏挂"结构上不可能发生。
     app.include_router(ops.build_router())
     app.include_router(data.build_router())
+    app.include_router(datasets.build_router())
     app.include_router(knowledge.build_router())
     app.include_router(rules.build_router())
     app.include_router(drill.build_router())

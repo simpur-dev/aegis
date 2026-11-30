@@ -255,9 +255,9 @@ const shown = computed(() => pendingOnly.value ? urgentCards.value : openCards.v
   flex-direction: column;
   gap: var(--aeg-space-s2);
   padding: var(--aeg-space-s3);
-  border: 1px solid var(--aeg-color-border);
+  border: 1px solid var(--assistant-edge, var(--aeg-color-border));
   border-radius: var(--aeg-radius-md);
-  background: var(--aeg-color-sunken);
+  background: var(--assistant-card-base, var(--aeg-color-sunken));
 }
 
 .alerts__bar {
@@ -267,7 +267,7 @@ const shown = computed(() => pendingOnly.value ? urgentCards.value : openCards.v
   gap: var(--aeg-space-s2);
 }
 .alerts__title {
-  font-size: var(--aeg-font-sm);
+  font-size: var(--aeg-font-md);
   font-weight: var(--aeg-weight-semibold);
   color: var(--aeg-color-text);
 }
@@ -302,6 +302,10 @@ const shown = computed(() => pendingOnly.value ? urgentCards.value : openCards.v
 .alerts__seat {
   display: grid;
   gap: var(--aeg-space-s1);
+  padding: var(--aeg-space-s2);
+  border: 1px solid var(--assistant-edge, var(--aeg-color-border));
+  border-radius: var(--aeg-radius-md);
+  background: var(--assistant-card-base, var(--aeg-color-card));
 }
 .alerts__seat-form,
 .alerts__seat-status {
@@ -339,14 +343,15 @@ const shown = computed(() => pendingOnly.value ? urgentCards.value : openCards.v
 .alerts__seat-input {
   flex: 1;
   min-width: 0;
-  border: 1px solid var(--aeg-color-border);
+  border: 1px solid var(--assistant-field-edge, var(--aeg-color-border-strong));
   border-radius: var(--aeg-radius-sm);
-  background: var(--aeg-color-card);
+  background: var(--assistant-field, var(--aeg-color-card));
   color: var(--aeg-color-text);
   font-size: var(--aeg-font-xs);
   min-height: 28px;
   padding: var(--aeg-space-s1) var(--aeg-space-s2);
 }
+.alerts__seat-input::placeholder { color: var(--assistant-copy, var(--aeg-color-text-secondary)); }
 
 .alerts__notices {
   list-style: none;
@@ -410,9 +415,10 @@ const shown = computed(() => pendingOnly.value ? urgentCards.value : openCards.v
   display: flex;
   gap: var(--aeg-space-s2);
   padding: var(--aeg-space-s2);
-  border: 1px solid var(--aeg-color-border);
+  border: 1px solid var(--assistant-edge, var(--aeg-color-border));
   border-radius: var(--aeg-radius-md);
-  background: var(--aeg-color-sunken);
+  background: var(--assistant-card-fill, var(--aeg-color-sunken));
+  box-shadow: inset 0 1px 0 var(--aeg-color-glass-border);
 }
 .alert--drill {
   border-left-color: var(--aeg-tag-orange-line);
@@ -437,7 +443,7 @@ const shown = computed(() => pendingOnly.value ? urgentCards.value : openCards.v
   align-items: baseline;
   flex-wrap: wrap;
   gap: var(--aeg-space-s2);
-  font-size: var(--aeg-font-sm);
+  font-size: var(--aeg-font-base);
   color: var(--aeg-color-text);
   overflow-wrap: anywhere;
 }
@@ -455,8 +461,8 @@ const shown = computed(() => pendingOnly.value ? urgentCards.value : openCards.v
 }
 .alert__meta {
   margin: 2px 0 0;
-  font-size: var(--aeg-font-xs);
-  color: var(--aeg-color-text-secondary);
+  font-size: var(--aeg-font-sm);
+  color: var(--assistant-copy, var(--aeg-color-text-secondary));
 }
 .alert__busy {
   margin: 2px 0 0;
@@ -471,12 +477,12 @@ const shown = computed(() => pendingOnly.value ? urgentCards.value : openCards.v
   margin-top: var(--aeg-space-s2);
 }
 .alert__btn {
-  min-height: 26px;
-  border: 1px solid var(--aeg-color-border-strong);
+  min-height: 30px;
+  border: 1px solid var(--assistant-edge, var(--aeg-color-border-strong));
   border-radius: var(--aeg-radius-sm);
-  background: transparent;
-  color: var(--aeg-color-text-secondary);
-  font-size: var(--aeg-font-xs);
+  background: var(--assistant-card-base, transparent);
+  color: var(--assistant-copy, var(--aeg-color-text-secondary));
+  font-size: var(--aeg-font-sm);
   padding: 2px 10px;
   cursor: pointer;
 }
@@ -504,9 +510,9 @@ const shown = computed(() => pendingOnly.value ? urgentCards.value : openCards.v
 .alert__transfer-input {
   flex: 1;
   min-width: 0;
-  border: 1px solid var(--aeg-color-border);
+  border: 1px solid var(--assistant-field-edge, var(--aeg-color-border-strong));
   border-radius: var(--aeg-radius-sm);
-  background: var(--aeg-color-card);
+  background: var(--assistant-field, var(--aeg-color-card));
   color: var(--aeg-color-text);
   font-size: var(--aeg-font-xs);
   padding: 3px 8px;
@@ -515,6 +521,6 @@ const shown = computed(() => pendingOnly.value ? urgentCards.value : openCards.v
 .alerts__empty {
   margin: 0;
   font-size: var(--aeg-font-sm);
-  color: var(--aeg-color-text-muted);
+  color: var(--aeg-color-text-secondary);
 }
 </style>

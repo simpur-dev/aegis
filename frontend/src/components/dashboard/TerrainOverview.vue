@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { ArrowRightOutlined, EnvironmentOutlined, GlobalOutlined } from '@ant-design/icons-vue'
+import { ArrowDownOutlined, EnvironmentOutlined } from '@ant-design/icons-vue'
 import { computed } from 'vue'
+import type { RouteLocationRaw } from 'vue-router'
 
 import { RISK_COLORS, RISK_LABELS } from '@/api/types'
 import type { RiskCell } from './RiskWall.vue'
 
-const props = defineProps<{ cells: RiskCell[]; hasSnapshot: boolean; selectedId: string | null }>()
+const props = defineProps<{ cells: RiskCell[]; hasSnapshot: boolean; selectedId: string | null; mapTo: RouteLocationRaw }>()
 const emit = defineEmits<{ select: [region: string] }>()
 
 const riskRegions = computed(() => props.cells.filter((cell) => cell.level < 5 && cell.region !== '未标注区域'))
@@ -45,7 +46,6 @@ const legend = computed(() => levels.map((level) => ({
       </li>
     </ul>
     <aside class="terrain-preview__key" aria-label="风险等级图例">
-      <h2><GlobalOutlined aria-hidden="true" /> 山地灾害风险态势</h2>
       <ul class="terrain-preview__legend">
         <li v-for="entry in legend" :key="entry.level" :style="{ '--risk-color': RISK_COLORS[entry.level] }">
           <span class="terrain-preview__dot" aria-hidden="true"></span>
@@ -53,8 +53,8 @@ const legend = computed(() => levels.map((level) => ({
           <span v-if="entry.level < 5" class="terrain-preview__count">{{ hasSnapshot ? entry.count : '—' }}</span>
         </li>
       </ul>
-      <router-link class="terrain-preview__pill terrain-preview__link" to="/map">
-        查看一张图 <ArrowRightOutlined aria-hidden="true" />
+      <router-link class="terrain-preview__pill terrain-preview__link" :to="mapTo">
+        区域风险地图 <ArrowDownOutlined aria-hidden="true" />
       </router-link>
     </aside>
   </section>
@@ -132,22 +132,9 @@ html[data-theme='dark'] .terrain-preview__image {
   background: linear-gradient(150deg, color-mix(in srgb, var(--aeg-color-terrain-line) 36%, var(--aeg-color-terrain-bg)), var(--aeg-color-terrain-bg));
 }
 html[data-theme='dark'] .terrain-preview__key {
-  border-color: transparent;
-  background: var(--dash-detail-face) padding-box, var(--dash-detail-rim) border-box;
-  box-shadow: 0 4px 16px var(--aeg-color-overlay-scrim);
+  border-color: var(--dash-detail-rim);
+  background: var(--dash-detail-face);
 }
-.terrain-preview__key h2 {
-  display: flex;
-  align-items: center;
-  gap: var(--aeg-space-s1);
-  margin: 0;
-  padding-bottom: var(--aeg-space-s1);
-  border-bottom: 1px solid var(--aeg-color-terrain-line);
-  color: var(--aeg-color-terrain-ink);
-  font-size: var(--aeg-font-sm);
-  font-weight: var(--aeg-weight-bold);
-}
-.terrain-preview__key h2 > :first-child,
 .terrain-preview__head .terrain-preview__pill > :first-child {
   color: var(--aeg-color-terrain-accent);
 }
@@ -169,6 +156,7 @@ html[data-theme='dark'] .terrain-preview__key {
   padding-inline: var(--aeg-space-s2);
   min-height: 32px;
   font-weight: var(--aeg-weight-semibold);
+  text-decoration: none;
 }
 .terrain-preview__link:hover,
 .terrain-preview__link:focus-visible {
@@ -219,7 +207,6 @@ html[data-theme='dark'] .terrain-preview__key {
   height: 8px;
   border-radius: 50%;
   background: var(--risk-color);
-  box-shadow: 0 0 8px color-mix(in srgb, var(--risk-color) 55%, transparent);
 }
 .terrain-preview__mock {
   color: var(--aeg-color-terrain-accent);
@@ -247,9 +234,6 @@ html[data-theme='dark'] .terrain-preview__key {
     grid-template-columns: minmax(0, 1fr) auto;
     align-items: center;
     width: auto;
-  }
-  .terrain-preview__key h2 {
-    grid-column: 1 / -1;
   }
   .terrain-preview__legend {
     display: flex;

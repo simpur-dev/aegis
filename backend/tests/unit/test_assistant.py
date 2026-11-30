@@ -1028,7 +1028,9 @@ def test_能力面按角色过滤且列出全部注册动作() -> None:
     anonymous = service.capabilities(None)
     assert anonymous["llm_configured"] is False
     assert {row["action"] for row in anonymous["actions"]} == set(registry.names)
-    assert all(not row["allowed"] for row in anonymous["actions"]), "匿名竟能看到可执行动作"
+    assert {row["action"] for row in anonymous["actions"] if row["allowed"]} == {
+        action.spec.name for action in registry.actions if not action.spec.writes
+    }
 
     duty = service.capabilities(OperatorRole.DUTY)
     allowed = {row["action"] for row in duty["actions"] if row["allowed"]}

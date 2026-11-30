@@ -192,7 +192,9 @@ async def test_能力面按角色返回动作清单(container: PlatformContainer
     async with _client(container) as client:
         anonymous = (await client.get("/api/v1/assistant/capabilities")).json()
         assert {row["action"] for row in anonymous["actions"]}
-        assert all(not row["allowed"] for row in anonymous["actions"]), "匿名竟能看到可执行动作"
+        by_action = {row["action"]: row for row in anonymous["actions"]}
+        assert by_action["warning.list"]["allowed"] is True
+        assert by_action["drill.start"]["allowed"] is False
         assert anonymous["llm_configured"] is False
 
         duty = (await client.get("/api/v1/assistant/capabilities", headers=DUTY_HEADERS)).json()

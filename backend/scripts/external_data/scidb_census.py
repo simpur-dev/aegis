@@ -170,6 +170,76 @@ def _source_files(source_dir: Path | None) -> list[tuple[str, bytes]]:
     return out
 
 
+def normalize_rows(name: str, rows: list[dict[str, str]]) -> list[dict[str, Any]]:
+    normalized_rows: list[dict[str, Any]] = []
+    category = name.removesuffix(".csv")
+    hazard_type = CATEGORY_MAP.get(category)
+    if hazard_type is None:
+        raise SystemExit(f"未知灾害类型文件: {name}")
+    for row in rows:
+        code = _clean(row.get("灾害编号"))
+        if not code:
+            raise SystemExit(f"{name} 有记录缺灾害编号")
+        lon, lat, points = _parse_coord(_clean(row.get("经纬度CGCS2K")))
+        raw_date = _clean(row.get("最近发生时间"))
+        window = "10" if "近十年发生次数" in row else "5"
+        treatment = _clean(row.get("灾害处治情况")) or _clean(row.get("灾害修复情况"))
+        normalized_rows.append(
+            {
+                "schema_version": "1.0.0",
+                "record_id": f"{DATASET_ID}:{code}",
+                "source": {
+                    "dataset": DATASET_ID,
+                    "event_id": code,
+                    "source_name": category,
+                    "source_url": LANDING_URL,
+                    "license": LICENSE_ID,
+                },
+                "event": {
+                    "date": _parse_date(raw_date),
+                    "date_raw": raw_date or None,
+                    "title": _clean(row.get("灾害名称")) or None,
+                    "description": None,
+                    "location": _clean(row.get("所在地区")) if row.get("所在地区") else None,
+                    "location_accuracy": None,
+                    "storm_name": None,
+                    "notes": None,
+                },
+                "geo": {
+                    "latitude": lat,
+                    "longitude": lon,
+                    "country": "China",
+                    "admin_division": _clean(row.get("区划代码")) or None,
+                },
+                "hazard": {
+                    "type": hazard_type,
+                    "source_category": category,
+                    "attributes": {
+                        "occurred": {"是": True, "否": False}.get(_clean(row.get("是否发生灾害"))),
+                        "road_class": _clean(row.get("道路类别")) or None,
+                        "road_name": _clean(row.get("线路名称")) or None,
+                        "road_code": _clean(row.get("线路编号")) or None,
+                        "maintainer": _clean(row.get("管养单位")) or None,
+                        "blocked_status": _clean(row.get("断通状况")) or None,
+                        "severity": _clean(row.get("危害程度")) or None,
+                        "damage_level": _clean(row.get("灾害等级")) or None,
+                        "development_degree": _clean(row.get("灾害发育程度")) or None,
+                        "tech_level": _clean(row.get("技术等级")) or None,
+                        "occurrence_window_years": window,
+                        "occurrence_count": _clean(row.get(f"近{'十' if window == '10' else '五'}年发生次数")) or None,
+                        "treatment": treatment or None,
+                        "check_status": _clean(row.get("核查状态")) or None,
+                        "start_stake": _clean(row.get("起点桩号")) or None,
+                        "end_stake": _clean(row.get("止点桩号")) or None,
+                        "geometry_points": points,
+                    },
+                },
+                "impact": {"fatalities": None, "injuries": None},
+            }
+        )
+    return normalized_rows
+
+
 def refresh(source: Path | None = None) -> Path:
     """重抓并重写 raw / normalized / manifest。
 
@@ -181,71 +251,7 @@ def refresh(source: Path | None = None) -> Path:
     for name, raw in _source_files(source):
         rows = read_csv_rows(raw, encoding="gb18030")
         files[f"raw/{name}"] = FileMeta(write_bytes(raw, root / "raw" / name).sha256, len(raw), rows=len(rows))
-        category = name.removesuffix(".csv")
-        hazard_type = CATEGORY_MAP.get(category)
-        if hazard_type is None:
-            raise SystemExit(f"未知灾害类型文件: {name}")
-        for row in rows:
-            code = _clean(row.get("灾害编号"))
-            if not code:
-                raise SystemExit(f"{name} 有记录缺灾害编号")
-            lon, lat, points = _parse_coord(_clean(row.get("经纬度CGCS2K")))
-            raw_date = _clean(row.get("最近发生时间"))
-            window = "10" if "近十年发生次数" in row else "5"
-            treatment = _clean(row.get("灾害处治情况")) or _clean(row.get("灾害修复情况"))
-            normalized_rows.append(
-                {
-                    "schema_version": "1.0.0",
-                    "record_id": f"{DATASET_ID}:{code}",
-                    "source": {
-                        "dataset": DATASET_ID,
-                        "event_id": code,
-                        "source_name": category,
-                        "source_url": LANDING_URL,
-                        "license": LICENSE_ID,
-                    },
-                    "event": {
-                        "date": _parse_date(raw_date),
-                        "date_raw": raw_date or None,
-                        "title": _clean(row.get("灾害名称")) or None,
-                        "description": None,
-                        "location": _clean(row.get("所在地区")) if row.get("所在地区") else None,
-                        "location_accuracy": None,
-                        "storm_name": None,
-                        "notes": None,
-                    },
-                    "geo": {
-                        "latitude": lat,
-                        "longitude": lon,
-                        "country": "China",
-                        "admin_division": _clean(row.get("区划代码")) or None,
-                    },
-                    "hazard": {
-                        "type": hazard_type,
-                        "source_category": category,
-                        "attributes": {
-                            "occurred": {"是": True, "否": False}.get(_clean(row.get("是否发生灾害"))),
-                            "road_class": _clean(row.get("道路类别")) or None,
-                            "road_name": _clean(row.get("线路名称")) or None,
-                            "road_code": _clean(row.get("线路编号")) or None,
-                            "maintainer": _clean(row.get("管养单位")) or None,
-                            "blocked_status": _clean(row.get("断通状况")) or None,
-                            "severity": _clean(row.get("危害程度")) or None,
-                            "damage_level": _clean(row.get("灾害等级")) or None,
-                            "development_degree": _clean(row.get("灾害发育程度")) or None,
-                            "tech_level": _clean(row.get("技术等级")) or None,
-                            "occurrence_window_years": window,
-                            "occurrence_count": _clean(row.get(f"近{'十' if window == '10' else '五'}年发生次数")) or None,
-                            "treatment": treatment or None,
-                            "check_status": _clean(row.get("核查状态")) or None,
-                            "start_stake": _clean(row.get("起点桩号")) or None,
-                            "end_stake": _clean(row.get("止点桩号")) or None,
-                            "geometry_points": points,
-                        },
-                    },
-                    "impact": {"fatalities": None, "injuries": None},
-                }
-            )
+        normalized_rows.extend(normalize_rows(name, rows))
     files["normalized/tibet_road_geohazard_2022.v1.jsonl"] = write_envelope(
         normalized_rows, root / "normalized" / "tibet_road_geohazard_2022.v1.jsonl"
     )

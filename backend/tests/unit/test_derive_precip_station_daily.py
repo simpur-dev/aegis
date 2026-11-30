@@ -92,6 +92,35 @@ def test_按最近格点取站值(tmp_path: Path) -> None:
     assert float(second[5]) == pytest.approx(3.0)
 
 
+def test_workbench_runs_only_the_requested_year_and_region(tmp_path: Path) -> None:
+    from aegis.integrations.dataset_catalog import PRECIP, Asset, CleanSelection, _file, prepare
+
+    folder = tmp_path / PRECIP
+    folder.mkdir(parents=True)
+    reference = _stations_csv(folder / "stations.csv")
+    present = f"{PRECIP}/CHM_PRE_V2_daily_2020.nc"
+    _make_netcdf(tmp_path / present)
+    missing = f"{PRECIP}/CHM_PRE_V2_daily_2021.nc"
+    asset = Asset(
+        "precip-daily",
+        "日雨量",
+        "降水",
+        "",
+        "daily",
+        {},
+        {},
+        files=(_file(tmp_path, reference.relative_to(tmp_path).as_posix(), "reference"),),
+        raw_paths=(present, missing),
+    )
+    steps = []
+    records, metadata = prepare(tmp_path, asset, "clean", steps.append, clean=CleanSelection(years=[2020], region_code="540121"))
+    assert len(records) == 6
+    assert [original["path"] for original in metadata["originals"]] == [present]
+    source = next(step for step in steps if step["id"] == "source")
+    assert source["input"] == {"files": [present], "region_code": "540121"}
+    assert "grid-2021" not in {step["id"] for step in steps}
+
+
 def test_缺测写成空值而不是零(tmp_path: Path) -> None:
     """NaN 是"没测到"，不是"测到是 0"——补出来的 0 会一路走到预警里。"""
     nc = tmp_path / "CHM_PRE_V2_daily_2020.nc"

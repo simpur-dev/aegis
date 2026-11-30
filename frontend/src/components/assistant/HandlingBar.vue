@@ -8,10 +8,14 @@
  * - 席位输入与告警卡同源，不在本组件另存一份"我是谁"。
  */
 
-import { computed, onMounted, ref } from 'vue'
+import { onMounted, ref, useId } from 'vue'
 
+import { operatorSeat } from '@/api/operatorSeat'
 import type { HandlingTaskDto } from '@/api/spaces'
 import { useHandlingSpace } from '@/composables/useHandlingSpace'
+
+const emit = defineEmits<{ 'request-seat': [] }>()
+const pickerId = useId()
 
 const {
   spaces,
@@ -42,8 +46,6 @@ const STATUS_LABELS: Record<string, string> = {
   acked: '已回执',
   closed: '已关闭',
 }
-
-const shownTasks = computed(() => tasks.value.slice(0, 8))
 
 function statusLabel(status: string): string {
   return STATUS_LABELS[status] ?? status
@@ -95,9 +97,9 @@ onMounted(() => {
     </header>
 
     <div v-if="spaces.length" class="handling__picker">
-      <label for="handling-space-select">当前预警</label>
+      <label :for="pickerId">当前预警</label>
       <select
-        id="handling-space-select"
+        :id="pickerId"
         class="handling__select"
         :value="currentSpaceId"
         data-testid="space-select"
@@ -120,6 +122,9 @@ onMounted(() => {
     </p>
 
     <template v-else-if="detail">
+      <button v-if="!operatorSeat && tasks.length" type="button" class="handling__seat" data-testid="task-open-seat" @click="emit('request-seat')">
+        设置值班席位以处理任务
+      </button>
       <div class="handling__facts" data-testid="space-facts">
         <span>空间状态 {{ detail.space.status === 'open' ? '在案' : '已关闭' }}</span>
         <span>任务 {{ detail.tasks_total }}</span>
@@ -128,7 +133,7 @@ onMounted(() => {
       </div>
 
       <ul class="handling__tasks" data-testid="space-tasks">
-        <li v-for="task in shownTasks" :key="task.task_id" class="handling__task" data-testid="space-task">
+        <li v-for="task in tasks" :key="task.task_id" class="handling__task" data-testid="space-task">
           <span class="handling__status">{{ statusLabel(task.status) }}</span>
           <span class="handling__id">{{ task.stu_id }}</span>
           <span class="handling__meta">v{{ task.version }} ｜ {{ task.assignee || '未指派' }}</span>
@@ -178,9 +183,6 @@ onMounted(() => {
           <span v-if="busyId === task.task_id" class="handling__busy">执行中…</span>
         </li>
       </ul>
-      <p v-if="tasks.length > shownTasks.length" class="handling__more">
-        还有 {{ tasks.length - shownTasks.length }} 条任务未展开
-      </p>
     </template>
   </section>
 </template>
@@ -201,8 +203,20 @@ onMounted(() => {
   align-items: center;
   gap: var(--aeg-space-s3);
 }
+.handling__bar > button { margin-inline-start: auto; }
+.handling__seat {
+  align-self: flex-start;
+  padding: 4px 0;
+  border: 0;
+  color: var(--aeg-color-brand-hover);
+  background: transparent;
+  font: inherit;
+  text-align: start;
+  text-decoration: underline;
+  cursor: pointer;
+}
 .handling__title {
-  font-size: var(--aeg-font-sm);
+  font-size: var(--aeg-font-md);
   color: var(--aeg-color-text);
   font-weight: 600;
 }
@@ -216,12 +230,12 @@ onMounted(() => {
 }
 .handling__select,
 .handling__input {
-  border: 1px solid var(--aeg-color-border);
+  border: 1px solid var(--assistant-field-edge, var(--aeg-color-border-strong));
   border-radius: var(--aeg-radius-md);
-  background: var(--aeg-color-alter);
+  background: var(--assistant-field, var(--aeg-color-alter));
   color: var(--aeg-color-text);
   padding: var(--aeg-space-s1) var(--aeg-space-s2);
-  font-size: var(--aeg-font-xs);
+  font-size: var(--aeg-font-sm);
 }
 .handling__select {
   flex: 1;
@@ -235,7 +249,7 @@ onMounted(() => {
   color: var(--aeg-color-status-warning);
 }
 .handling__empty {
-  color: var(--aeg-color-text-muted);
+  color: var(--aeg-color-text-secondary);
 }
 .handling__facts {
   display: flex;
@@ -261,8 +275,9 @@ onMounted(() => {
   align-items: center;
   gap: var(--aeg-space-s2);
   padding: var(--aeg-space-s2);
-  border: 1px solid var(--aeg-color-border);
-  background: var(--aeg-color-sunken);
+  border: 1px solid var(--assistant-edge, var(--aeg-color-border));
+  background: var(--assistant-card-fill, var(--aeg-color-sunken));
+  box-shadow: inset 0 1px 0 var(--aeg-color-glass-border);
   border-radius: var(--aeg-radius-md);
 }
 .handling__status {
@@ -276,22 +291,24 @@ onMounted(() => {
   flex: 1;
   min-width: 90px;
   color: var(--aeg-color-text);
+  font-size: var(--aeg-font-base);
+  overflow-wrap: anywhere;
 }
 .handling__meta {
-  color: var(--aeg-color-text-muted);
+  color: var(--assistant-copy, var(--aeg-color-text-secondary));
 }
 .handling__actions {
   display: flex;
   gap: var(--aeg-space-s2);
 }
 .handling__btn {
-  border: 1px solid var(--aeg-color-border);
+  border: 1px solid var(--assistant-edge, var(--aeg-color-border));
   border-radius: var(--aeg-radius-md);
-  background: var(--aeg-color-card);
+  background: var(--assistant-card-base, var(--aeg-color-card));
   color: var(--aeg-color-text);
   padding: var(--aeg-space-s1) var(--aeg-space-s2);
   font-size: var(--aeg-font-sm);
-  min-height: 24px;
+  min-height: 30px;
   cursor: pointer;
 }
 .handling__btn:disabled {
@@ -303,8 +320,7 @@ onMounted(() => {
   gap: var(--aeg-space-s2);
   width: 100%;
 }
-.handling__busy,
-.handling__more {
+.handling__busy {
   color: var(--aeg-color-text-muted);
 }
 </style>

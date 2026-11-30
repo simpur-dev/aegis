@@ -12,18 +12,23 @@ import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 import type { BBox, LayerVisibility, LngLat, RenderPlan } from './entities'
 import type { HistoricalSite } from './gyirongCase'
-import { loadAmap, type AMapImageLayer, type AMapMapInstance, type AMapNamespace, type AMapOverlay } from './amap'
+import { loadAmap, type AMapCircleMarker, type AMapImageLayer, type AMapMapInstance, type AMapNamespace, type AMapOverlay } from './amap'
+import type { AmapStyle } from './external'
 import { gcj02ToWgs84, wgs84ToGcj02 } from './gcj02'
 import { mapPalette } from '@/theme/map'
 import { useTheme } from '@/theme/useTheme'
 import { rainCellAt, rainSelectionPoint, weatherMarkerText, type WeatherMapLayer } from './weather'
+import type { TerrainProfilePoint } from './viewer'
 
 const props = defineProps<{
   plan: RenderPlan
   visibility: LayerVisibility
-  camera: { center: LngLat; zoom: number; pitch: number; mainlandChina: boolean }
+  camera: { center: LngLat; zoom: number; pitch: number; heading: number; mainlandChina: boolean; immediately: boolean; bounds: BBox }
   historicalSites?: readonly HistoricalSite[]
   weather?: WeatherMapLayer
+  basemapStyle: AmapStyle
+  profile: readonly TerrainProfilePoint[]
+  profileIndex: number
 }>()
 const emit = defineEmits<{
   (event: 'select', featureId: string | null): void
@@ -40,12 +45,33 @@ let map: AMapMapInstance | null = null
 let overlays: AMapOverlay[] = []
 let weatherOverlays: AMapOverlay[] = []
 let rainLayer: AMapImageLayer | null = null
+let profileLine: AMapOverlay | null = null
+let profileMarker: AMapCircleMarker | null = null
 let renderedRain: WeatherMapLayer['rain']
 let unmounted = false
+let wheelFrame = 0
+let wheelDelta = 0
 
 function zoomBy(direction: 1 | -1): void {
   if (direction === 1) map?.zoomIn()
   else map?.zoomOut()
+}
+
+function zoomWithWheel(event: WheelEvent): void {
+  if (!map || !event.deltaY) return
+  event.preventDefault()
+  const units = event.deltaMode === WheelEvent.DOM_DELTA_LINE ? 16
+    : event.deltaMode === WheelEvent.DOM_DELTA_PAGE ? 180 : 1
+  wheelDelta += event.deltaY * units
+  if (wheelFrame) return
+  wheelFrame = window.requestAnimationFrame(() => {
+    const distance = Math.max(-1, Math.min(1, wheelDelta / 100))
+    wheelFrame = 0
+    wheelDelta = 0
+    if (!map || !distance) return
+    const [min, max] = map.getZooms()
+    map.setZoom(Math.max(min, Math.min(max, map.getZoom() - distance)), true)
+  })
 }
 
 function focusAt(point: LngLat): void {
@@ -75,7 +101,14 @@ function cameraCenter(): [number, number] {
   return [lon, lat]
 }
 
-async function ensureMap(): Promise<boolean> {
+interface CameraPose {
+  center: [number, number]
+  zoom: number
+  pitch: number
+  rotation: number
+}
+
+async function ensureMap(pose?: CameraPose): Promise<boolean> {
   if (map) return true
   const target = host.value
   if (!target || loading.value) return false
@@ -83,19 +116,17 @@ async function ensureMap(): Promise<boolean> {
   try {
     amap = await loadAmap()
     if (unmounted) return false
+    const satellite = props.basemapStyle === 'satellite'
     const { Satellite, RoadNet } = amap.TileLayer ?? {}
-    if (!Satellite) throw new Error('高德卫星图层不可用')
-    const basemapLayers = [new Satellite()]
-    if (RoadNet) basemapLayers.push(new RoadNet())
+    if (satellite && !Satellite) throw new Error('高德卫星图层不可用')
     map = new amap.Map(target, {
-      zoom: props.camera.zoom,
-      center: cameraCenter(),
-      pitch: props.camera.pitch,
+      ...(pose ?? { zoom: props.camera.zoom, center: cameraCenter(), pitch: props.camera.pitch, rotation: props.camera.heading }),
       viewMode: '3D',
-      terrain: true,
+      terrain: satellite,
       rotateEnable: true,
       pitchEnable: true,
-      layers: basemapLayers,
+      scrollWheel: false,
+      ...(satellite && Satellite ? { layers: RoadNet ? [new Satellite(), new RoadNet()] : [new Satellite()] } : {}),
       resizeEnable: true,
     })
     map.on('complete', reportView)
@@ -223,14 +254,57 @@ function drawWeather(): void {
     label.style.setProperty('--weather-color', point.color)
     label.textContent = weatherMarkerText(point)
     label.addEventListener('click', (event) => { event.stopPropagation(); emit('select', point.id) })
-    const anchor = point.labelPlacement === 'below' ? 'top-center' : point.labelPlacement || point.mainlandChina ? 'bottom-center' : 'bottom-right'
+    const anchor = point.labelPlacement === 'below' ? 'top-center' : 'bottom-center'
     weatherOverlays.push(new amap.Marker({ position: [lon, lat], content: label, anchor, zIndex: 25, bubble: false }))
   }
   if (weatherOverlays.length) map.add(weatherOverlays)
 }
 
-async function render(): Promise<void> {
-  if (await ensureMap()) { draw(); drawWeather() }
+// Project the endpoints with the same coordinate rules as their markers. The
+// cursor follows the displayed straight line across the border.
+function profilePosition(distanceM: number): [number, number] | null {
+  const [from] = props.profile
+  const to = props.profile.at(-1)
+  if (!from || !to?.distanceM) return null
+  const portPosition = wgs84ToGcj02(to.lonlat)
+  const fraction = distanceM / to.distanceM
+  return [
+    from.lonlat.lon + fraction * (portPosition.lon - from.lonlat.lon),
+    from.lonlat.lat + fraction * (portPosition.lat - from.lonlat.lat),
+  ]
+}
+
+function drawProfile(): void {
+  if (!amap || !map) return
+  if (profileLine && profileMarker) map.remove([profileLine, profileMarker])
+  profileLine = null
+  profileMarker = null
+  const end = props.profile.at(-1)
+  const startPosition = profilePosition(0)
+  const endPosition = end && profilePosition(end.distanceM)
+  if (!endPosition || !startPosition) return
+  const palette = mapPalette(resolved.value)
+  const accent = palette.historicalMarker
+  profileLine = new amap.Polyline({
+    path: [startPosition, endPosition], strokeColor: accent, strokeWeight: 3,
+    strokeStyle: 'dashed', zIndex: 26, bubble: true,
+  })
+  profileMarker = new amap.CircleMarker({
+    center: startPosition, radius: 6, fillColor: accent, fillOpacity: 1,
+    strokeColor: palette.labelText, strokeWeight: 2, zIndex: 27, bubble: true,
+  })
+  map.add([profileLine, profileMarker])
+  moveProfileMarker()
+}
+
+function moveProfileMarker(): void {
+  const sample = props.profile[props.profileIndex]
+  const position = sample && profilePosition(sample.distanceM)
+  if (position) profileMarker?.setCenter(position)
+}
+
+async function render(pose?: CameraPose): Promise<void> {
+  if (await ensureMap(pose)) { draw(); drawWeather(); drawProfile() }
 }
 
 watch([() => props.plan, () => props.historicalSites, () => props.visibility], () => {
@@ -238,21 +312,42 @@ watch([() => props.plan, () => props.historicalSites, () => props.visibility], (
 })
 watch(() => props.weather?.points.map(({ id }) => id).join(), draw)
 watch(() => props.weather, drawWeather)
-watch(() => props.camera, ({ zoom, pitch }) => {
-  map?.setZoomAndCenter(zoom, cameraCenter())
-  map?.setPitch(pitch)
-  map?.setRotation(0)
+watch(() => props.camera, ({ bounds, zoom, pitch, heading, immediately }, previous) => {
+  const moving = bounds !== previous.bounds || zoom !== previous.zoom
+  if (moving) map?.setZoomAndCenter(zoom, cameraCenter(), immediately)
+  if (moving || pitch !== previous.pitch) map?.setPitch(pitch, immediately)
+  if (moving || heading !== previous.heading) map?.setRotation(heading, immediately)
 })
 
+watch([() => props.profile, resolved], drawProfile)
+watch(() => props.profileIndex, moveProfileMarker)
 watch(resolved, draw)
 
-onBeforeUnmount(() => {
-  unmounted = true
+function destroyMap(): void {
+  if (wheelFrame) window.cancelAnimationFrame(wheelFrame)
+  wheelFrame = 0
+  wheelDelta = 0
   map?.destroy()
   map = null
   overlays = []
   weatherOverlays = []
   rainLayer = null
+  renderedRain = undefined
+  profileLine = null
+  profileMarker = null
+}
+
+watch(() => props.basemapStyle, () => {
+  if (!map) return
+  const center = map.getCenter()
+  const pose: CameraPose = { center: [center.getLng(), center.getLat()], zoom: map.getZoom(), pitch: map.getPitch(), rotation: map.getRotation() }
+  destroyMap()
+  void render(pose)
+})
+
+onBeforeUnmount(() => {
+  unmounted = true
+  destroyMap()
 })
 
 onMounted(() => { void render() })
@@ -260,8 +355,8 @@ onMounted(() => { void render() })
 
 <template>
   <div class="amap-frame">
-    <div ref="host" class="amap-host" data-testid="amap-host" />
-    <div v-if="loading" class="amap-note" role="status">正在加载高德地形…</div>
+    <div ref="host" class="amap-host" data-testid="amap-host" @wheel.capture="zoomWithWheel" />
+    <div v-if="loading" class="amap-note" role="status">正在加载高德地图…</div>
   </div>
 </template>
 

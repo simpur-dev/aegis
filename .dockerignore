@@ -31,7 +31,15 @@ backend/data/
 !backend/data/precip/stations.provenance.jsonl
 !backend/data/precip/station_daily.csv
 !backend/data/precip/map_rain/20[0-9][0-9].json
+!backend/data/precip/map_rain/case/gyirong-era5.json
+!backend/data/precip/map_rain/case/gyirong-imerg.json
+!backend/data/precip/map_rain/case/originals/era5-*.json
 !backend/data/precip/openmeteo/openmeteo_hourly.csv
+# 镜像保留科研数据的目录信息，受限原件和规范化记录由科研环境单独挂载。
+data/external/sciencedb-tibet-road-geohazard-2022/raw/
+data/external/sciencedb-tibet-road-geohazard-2022/normalized/
+data/external/tpdc-himalaya-geohazard-2006-2009/raw/
+data/external/tpdc-himalaya-geohazard-2006-2009/normalized/
 backend/reports/
 **/test-results/
 **/dist/

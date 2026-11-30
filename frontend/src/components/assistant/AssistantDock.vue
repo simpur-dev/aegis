@@ -343,10 +343,7 @@ onBeforeUnmount(() => {
     <header class="assistant-drawer__head">
       <div class="assistant-drawer__identity">
         <span class="assistant-drawer__mark" aria-hidden="true">✦</span>
-        <div>
-          <span class="assistant-drawer__title">智能助手</span>
-          <span class="assistant-drawer__caption">AEGIS · 值班协作</span>
-        </div>
+        <span class="assistant-drawer__title">智能助手</span>
       </div>
       <button type="button" class="assistant-drawer__close" aria-label="收起助手" @click="close">×</button>
     </header>
@@ -428,8 +425,8 @@ onBeforeUnmount(() => {
 @supports (backdrop-filter: blur(18px)) {
   @media (prefers-reduced-transparency: no-preference) {
     .assistant-drawer {
-      background: color-mix(in srgb, var(--aeg-color-masthead-bg) 85%, transparent);
-      backdrop-filter: blur(18px) saturate(140%);
+      background: color-mix(in srgb, var(--aeg-color-card) 90%, transparent);
+      backdrop-filter: blur(20px) saturate(115%);
     }
   }
 }
@@ -467,6 +464,7 @@ onBeforeUnmount(() => {
   justify-content: space-between;
   gap: var(--aeg-space-s3);
   padding: var(--aeg-space-s3) var(--aeg-space-s4);
+  border-bottom: 1px solid var(--aeg-color-border-subtle);
 }
 .assistant-drawer__identity {
   display: flex;
@@ -491,10 +489,6 @@ onBeforeUnmount(() => {
   line-height: var(--aeg-lh-tight);
   font-weight: var(--aeg-weight-bold);
   color: var(--aeg-color-text);
-}
-.assistant-drawer__caption {
-  color: var(--aeg-color-text-secondary);
-  font-size: var(--aeg-font-sm);
 }
 .assistant-drawer__close {
   flex: 0 0 36px;

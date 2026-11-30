@@ -746,12 +746,8 @@ test.describe('空数据态不变量 @1440', () => {
         expect(empty.inCard, `${name} 同一屏并排着两种空态习语（芯片块 + ${empty.inCard} 处 antd 居中空态）`).toBe(0)
       }
       if (name === 'dashboard') {
-        /* 这两块是第三十批从 a-empty 换过来的：换法要能被机器钉住，否则下次有人图省事又换回去。 */
-        for (const id of ['region-empty', 'events-empty']) {
-          const hero = page.locator(`[data-testid="${id}"]`)
-          await expect(hero, `态势页缺了 ${id} 那块带出口的空态`).toHaveCount(1)
-          await expect(hero.locator('.empty-hero__action'), `${id} 没有"下一步去哪"那个出口`).toHaveCount(1)
-        }
+        await expect(page.getByTestId('dashboard-terrain').getByRole('link', { name: '区域风险地图' })).toHaveAttribute('href', '/dashboard#risk-map')
+        await expect(page.locator('#monitor').getByRole('link', { name: '查看数据摄取批次' })).toBeVisible()
       }
       expect(r.overlapCount, `${name} 空态重叠：\n${r.overlap.join('\n')}`).toBe(0)
       expect(r.clippedCount, `${name} 空态文字被裁：\n${r.clipped.join('\n')}`).toBe(0)
@@ -2261,7 +2257,7 @@ test.describe('定义行网格与入场动效 @1440', () => {
     await page.goto('/dashboard')
     await page.waitForSelector(READY, { timeout: 45_000 })
     const animated = await page.evaluate(() => {
-      const card = document.querySelector('.ant-card')
+      const card = document.querySelector('.duty-grid .duty-panel')
       const cs = card ? getComputedStyle(card) : null
       return { name: cs?.animationName ?? '', duration: cs?.animationDuration ?? '' }
     })
@@ -2270,7 +2266,7 @@ test.describe('定义行网格与入场动效 @1440', () => {
     await page.emulateMedia({ reducedMotion: 'reduce' })
     await page.waitForTimeout(200)
     const calm = await page.evaluate(() => {
-      const card = document.querySelector('.ant-card')
+      const card = document.querySelector('.duty-grid .duty-panel')
       const cs = card ? getComputedStyle(card) : null
       return { name: cs?.animationName ?? '', fill: cs?.animationFillMode ?? '', transform: cs?.transform ?? '' }
     })
@@ -2420,7 +2416,7 @@ test.describe('悬停态体检 @1440', () => {
     await page.goto('/monitor')
     await page.waitForSelector(READY, { timeout: 45_000 })
     await page.waitForTimeout(2_500)
-    await page.locator('.page-head .ant-btn-primary').last().hover()
+    await page.getByTestId('open-report').hover()
     await page.waitForTimeout(250)
     await page.screenshot({ path: 'test-results/ui-audit/hover-primary.png' })
   })
@@ -2934,15 +2930,15 @@ test.describe('定义列表自查 @1440', () => {
  */
 const shellLum = (opts: { limit: number; wantBright: boolean }) => {
   const { limit, wantBright } = opts
+  const canvas = document.createElement('canvas')
+  canvas.width = canvas.height = 1
+  const pixel = canvas.getContext('2d', { willReadFrequently: true })!
   const parse = (value: string): number[] | null => {
-    const m = /rgba?\(([^)]+)\)/.exec(value)
-    if (!m) return null
-    const parts = m[1]
-      .split(/[,\s/]+/)
-      .filter(Boolean)
-      .map(Number)
-    if (parts.length >= 4 && parts[3] < 0.9) return null
-    return parts.slice(0, 3)
+    pixel.clearRect(0, 0, 1, 1)
+    pixel.fillStyle = value
+    pixel.fillRect(0, 0, 1, 1)
+    const [r, g, b, alpha] = pixel.getImageData(0, 0, 1, 1).data
+    return alpha >= 230 ? [r, g, b] : null
   }
   const lum = (c: number[]) => 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
   const SELS = [
@@ -2951,6 +2947,9 @@ const shellLum = (opts: { limit: number; wantBright: boolean }) => {
     '.sidebar',
     '.topbar',
     '.main-content',
+    '.duty-heading',
+    '.duty-panel',
+    '.duty-counter',
     '.ant-card',
     '.ant-card-head',
     '.ant-table-thead > tr > th',
@@ -2977,17 +2976,12 @@ test.describe('深色主题换肤', () => {
     await page.addInitScript(() => localStorage.setItem('aegis.theme', 'dark'))
     await page.setViewportSize({ width: 1440, height: 900 })
     await page.goto('/dashboard')
-    await page.waitForSelector('.ant-card', { timeout: 45_000 })
+    await page.waitForSelector('.duty-monitor .ant-card', { timeout: 45_000 })
     await settle(page)
     await page.waitForTimeout(2_000)
     const dark = await page.evaluate(shellLum, { limit: 128, wantBright: false })
     console.log(`SHELL-dark seen=${dark.seen} wrong=${dark.wrong.join(' | ')}`)
-    /* 地板 8→7（2026-10-17 dashboard 标杆页 spike）：这张页原先的两张 antd 表换成了自绘行，
-       SELS 里 `.ant-table-thead > tr > th` 这一路在 /dashboard 归零，实量剩
-       body + .app-shell + .navbar + 4×.ant-card = 7。地板的职责是"别空跑"，不是"必须 8"，
-       所以随实量下调、判据与两向对照都保留。
-       （2026-10-17 晚信息架构收并：`.navbar` 换成 `.sidebar` + `.topbar` 两族表面，
-       读数只增不减；地板不动。） */
+    /* 下限覆盖总览页标题、三个面板、两个待办条及应用外壳。 */
     expect(dark.seen, '一块表面都没读到——判据在空跑').toBeGreaterThanOrEqual(7)
     expect(dark.wrong, `深色下还有亮底（白底补丁）：\n${dark.wrong.join('\n')}`).toHaveLength(0)
 

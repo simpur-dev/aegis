@@ -168,13 +168,12 @@ test('手机底部有三个工作区，助手独立放在顶栏', async ({ page 
 
   await nav.getByRole('link', { name: '数据处理' }).click()
   await expect(page).toHaveURL(/\/data-processing$/)
-  const data = page.getByRole('navigation', { name: '数据处理' })
-  await expect(data.getByRole('link')).toHaveText(['处理流水线', '监测数据', '指标量测'])
-  await data.getByRole('link', { name: '监测数据' }).click()
-  await expect(page).toHaveURL(/\/monitor$/)
+  await expect(page.getByRole('navigation', { name: '数据处理视图' }).getByRole('link')).toHaveText(['离线处理', '实时摄取批次'])
+  await expect(page.getByRole('navigation', { name: '数据处理', exact: true })).toHaveCount(0)
   await nav.getByRole('link', { name: '值班处置' }).click()
   const duty = page.getByRole('navigation', { name: '值班处置' })
   await expect(duty.getByRole('link')).toHaveText(['态势总览', '告警与任务'])
+  await expect(page.getByRole('region', { name: '现场监测' })).toBeVisible()
   await duty.getByRole('link', { name: '告警与任务' }).click()
   await expect(nav.getByRole('link', { name: '值班处置' })).toHaveAttribute('aria-current', 'location')
 
@@ -190,6 +189,7 @@ test('手机底部有三个工作区，助手独立放在顶栏', async ({ page 
   await nav.getByRole('link', { name: '多智能体研究' }).click()
   await expect(page.getByTestId('editor-header')).toBeVisible()
   await expect(nav.getByRole('link', { name: '多智能体研究' })).toHaveAttribute('aria-current', 'page')
+  await expect(page.getByRole('navigation', { name: '多智能体研究' }).getByRole('link')).toHaveText(['流程编排', '指标量测'])
   await page.setViewportSize({ width: 390, height: 844 })
   await assistant.click()
   await expect(assistant).toHaveAttribute('aria-current', 'page')
@@ -281,7 +281,7 @@ test('数据处理显示同一批次的原始输入、拒绝样本与数据库�
   await page.route('**/api/v1/telemetry/processing/*', (route) =>
     route.fulfill({ json: route.request().url().endsWith('/batch-a') ? abnormal : normal }),
   )
-  await page.goto('/data-processing')
+  await page.goto('/data-processing?view=live')
   const stages = page.getByRole('list', { name: '处理步骤' })
   await stages.getByRole('button', { name: /标准化/ }).click()
   await page.getByText('查看输入样本').click()

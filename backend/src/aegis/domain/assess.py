@@ -76,6 +76,18 @@ class UnmappedMetric(BaseModel):
     reason: str = Field(max_length=200)
 
 
+class HistoricalReference(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    dataset_id: str
+    version: str
+    batch_id: str
+    record_id: str
+    text: str = Field(max_length=320)
+    source_url: str | None = None
+    purpose: Literal["历史地理参考，非当前观测"]
+
+
 class AssessEvidence(BaseModel):
     """研判证据包：窗口内观测 + 区域画像 + 出处。由平台数据面构造，实现只读。"""
 
@@ -86,6 +98,7 @@ class AssessEvidence(BaseModel):
     generated_at: str = Field(max_length=40)
     observations: list[FactorObservation] = Field(default_factory=list, max_length=48)
     site_profile: SiteProfile | None = None
+    historical_references: list[HistoricalReference] = Field(default_factory=list, max_length=3)
     provenance: DataProvenance = Field(default_factory=DataProvenance)
     unmapped_metrics: list[UnmappedMetric] = Field(default_factory=list, max_length=24)
     notes: list[str] = Field(default_factory=list, max_length=16)
@@ -103,6 +116,7 @@ class AssessRequest(BaseModel):
     hits: list[TriggerHit] = Field(default_factory=list, max_length=64)
     rule_level: RiskLevel | None = None
     intake: Literal["telemetry", "report"] = "telemetry"
+    historical_replay: bool = False
     evidence: AssessEvidence | None = None
     data_refs: list[str] = Field(default_factory=list, max_length=32)
     requested_at: str = Field(default_factory=now_iso, max_length=40)

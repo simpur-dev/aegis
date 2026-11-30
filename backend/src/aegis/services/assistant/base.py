@@ -18,7 +18,7 @@ from typing import Any, ClassVar
 
 from pydantic import BaseModel
 
-from aegis.domain.operator import Operator, OperatorRole
+from aegis.domain.operator import Operator, OperatorRole, role_at_least
 
 
 class ActionDomain(StrEnum):
@@ -54,6 +54,9 @@ class ActionSpec:
     #: 不会给日常处置平白加一道审批——升级方案 §3.1 规则 3 与 D5 都要求这一点。
     dual_review: bool = False
     example: str = ""
+
+    def allows(self, role: OperatorRole | None) -> bool:
+        return not self.writes if role is None else role_at_least(role, self.required_role)
 
 
 @dataclass(frozen=True, slots=True)

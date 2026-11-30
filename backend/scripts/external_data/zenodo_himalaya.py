@@ -131,14 +131,7 @@ def spec(eastern: dict[str, Any], megas: dict[str, Any]) -> DatasetSpec:
     )
 
 
-def refresh() -> Path:
-    eastern_meta = _record_meta(EASTERN_HIMALAYA_RECORD)
-    megas_meta = _record_meta(MEGAS_RECORD)
-    root = dataset_dir(DATASET_ID)
-
-    eastern_raw = download(f"https://zenodo.org/api/records/{EASTERN_HIMALAYA_RECORD}/files/{EASTERN_HIMALAYA_FILE}/content")
-    megas_raw = download(f"https://zenodo.org/api/records/{MEGAS_RECORD}/files/{MEGAS_FILE}/content")
-
+def normalize_collections(eastern_raw: bytes, megas_raw: bytes) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     eastern_records: list[dict[str, Any]] = []
     for index, point in enumerate(_parse_kml(eastern_raw), start=1):
         label = point["name"] or f"point-{index:04d}"
@@ -229,6 +222,18 @@ def refresh() -> Path:
                 "impact": {"fatalities": None, "injuries": None},
             }
         )
+    return eastern_records, megas_records
+
+
+def refresh() -> Path:
+    eastern_meta = _record_meta(EASTERN_HIMALAYA_RECORD)
+    megas_meta = _record_meta(MEGAS_RECORD)
+    root = dataset_dir(DATASET_ID)
+
+    eastern_raw = download(f"https://zenodo.org/api/records/{EASTERN_HIMALAYA_RECORD}/files/{EASTERN_HIMALAYA_FILE}/content")
+    megas_raw = download(f"https://zenodo.org/api/records/{MEGAS_RECORD}/files/{MEGAS_FILE}/content")
+
+    eastern_records, megas_records = normalize_collections(eastern_raw, megas_raw)
 
     files: dict[str, FileMeta] = {
         "raw/eastern_himalaya_large_landslides.kml": write_bytes(eastern_raw, root / "raw" / "eastern_himalaya_large_landslides.kml"),

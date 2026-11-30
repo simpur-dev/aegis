@@ -233,15 +233,15 @@ class AssessAgent(AgentKit):
         hazard_hint = req.hazard_type.value if req.hazard_type is not None else self._first_hazard(hits)
 
         ctx: dict[str, Any] = {}
-        if self.context is not None:
+        if self.context is not None and not req.historical_replay:
             ctx = await self.context.corroborate(region_code=region, hazard_hint=hazard_hint, hits=list(hits))
 
         # §3.2：同区域历史研判经共享记忆命名空间回注上下文（跨事件的经验闭环）。缺位/失败只降级不阻断。
-        if self.memory is not None:
+        if self.memory is not None and not req.historical_replay:
             try:
                 prior = await self.memory.read_shared(kind="assessment", region_code=region or None, limit=3)
                 if prior:
-                    ctx = {**ctx, "memory": [record.content for record in prior]}
+                    ctx = {**ctx, "memory": [record.content for record in prior], "memory_refs": [record.record_id for record in prior]}
             except Exception as exc:
                 log.warning("assess 历史研判召回降级", extra={"err": type(exc).__name__})
 
@@ -265,6 +265,9 @@ class AssessAgent(AgentKit):
                 season = self._seasonal_deviation(peak_raw, req.evidence.generated_at)
                 if season:
                     history_block += f"；季节提示：{season}"
+        if req.evidence is not None and req.evidence.historical_references:
+            references = [item.model_dump() for item in req.evidence.historical_references]
+            history_block += "\n历史地理参考（仅用于背景说明，禁止作为实时触发和定级依据）：" + str(references)
         base_vars = self._prompt_vars(region=region, hits=hits, ctx=ctx, history=history_block)
         # §3.2 要求"并行第二评估"，但"要不要第二腿"的触发条件（初始定级 ≤2）长在模型的第一份结论上——
         # 那是第二腿发车之前拿不到的东西。所以并行只在**规则轨已经报了红/橙**时预触发：`rule_level` 是
@@ -347,7 +350,7 @@ class AssessAgent(AgentKit):
         # 取数哪条腿没拿到（REST 503/超时/连不上）放进 assessment，否则"没有佐证"会读成"佐证就是这些"。
         result_payload = self._to_response(final, req=req, blind_status=blind_status, blind_mode=blind_mode, ctx=ctx)
 
-        if self.memory is not None:
+        if self.memory is not None and not req.historical_replay:
             try:
                 await self.memory.write_shared(
                     kind="assessment",
@@ -402,7 +405,10 @@ class AssessAgent(AgentKit):
                 is_mock=request_provenance.is_mock,
                 disclaimer=request_provenance.disclaimer,
             ),
-            assessment={"context_degraded": list(ctx.get("degraded") or [])},
+            assessment={
+                "context_degraded": list(ctx.get("degraded") or []),
+                **({"memory_refs": ctx["memory_refs"]} if ctx.get("memory_refs") else {}),
+            },
         )
         return response.model_dump(mode="json")
 

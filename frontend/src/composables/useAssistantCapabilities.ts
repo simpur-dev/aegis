@@ -18,32 +18,39 @@ const capabilities = ref<CapabilitiesDto | null>(null)
 const error = ref('')
 const kind = ref<CapabilitiesKind>('none')
 const loading = ref(false)
+let requestId = 0
 
 const llmConfigured = computed(() => capabilities.value?.llm_configured === true)
 
 async function load(): Promise<void> {
+  const id = ++requestId
   loading.value = true
   try {
-    capabilities.value = await assistantApi.capabilities()
+    const result = await assistantApi.capabilities()
+    if (id !== requestId) return
+    capabilities.value = result
     error.value = ''
     kind.value = 'none'
   } catch (cause) {
+    if (id !== requestId) return
     capabilities.value = null
     kind.value = isAssistantUnavailable(cause) ? 'unavailable' : isAssistantDisabled(cause) ? 'disabled' : 'other'
     error.value = cause instanceof Error ? cause.message : String(cause)
   } finally {
-    loading.value = false
+    if (id === requestId) loading.value = false
   }
 }
 
 // 能力面按席位判定：换席位不重载，页面就会拿旧角色的 allowed 去灰按钮，
 // 与后端实际权限对不上（席位头本身已随请求实时发送，这里只补"读回来的那份清单"）。
 watch(operatorSeat, () => {
+  capabilities.value = null
   void load()
 })
 
 /** 只给测试用：模块级状态在用例之间会串。 */
 export function resetAssistantCapabilities(): void {
+  requestId++
   capabilities.value = null
   error.value = ''
   kind.value = 'none'

@@ -87,6 +87,7 @@ class IngestService:
         per_source_timeout_ms: int = 5_000,
         sla_ingest_seconds: float | None = None,
         on_readings: Callable[[Sequence[TelemetryReading]], Awaitable[AnalyticsReceipt | None]] | None = None,
+        on_round: Callable[[Sequence[TelemetryReading], str], Awaitable[None]] | None = None,
     ) -> None:
         self._gateway = gateway
         self._store = store
@@ -97,6 +98,7 @@ class IngestService:
         self._sla = sla_ingest_seconds if sla_ingest_seconds is not None else self._settings.sla_ingest_seconds
         # 旁路观察点：分析层需要读数事实，但摄取语义不该因为多一个消费者而改变。
         self._on_readings = on_readings
+        self._on_round = on_round
         self._history: deque[RoundRecord] = deque(maxlen=HISTORY_LIMIT)
 
     def recent_rounds(self, limit: int) -> RoundList:
@@ -137,9 +139,16 @@ class IngestService:
             Stage(key=key) for key in ("collect", "normalize", "store", "durability", "publish", "analytics")
         )
         detail = RoundDetail(
-            id=new_trace_id(), trace_id=trace, started_at=now_iso(), duration_ms=0, status="empty",
-            sources=len(sources), readings=0, published=0,
-            stages=[collect, normalize, store, durability, publish, analytics], source_details=[],
+            id=new_trace_id(),
+            trace_id=trace,
+            started_at=now_iso(),
+            duration_ms=0,
+            status="empty",
+            sources=len(sources),
+            readings=0,
+            published=0,
+            stages=[collect, normalize, store, durability, publish, analytics],
+            source_details=[],
         )
         record = RoundRecord(detail)
         try:
@@ -166,10 +175,17 @@ class IngestService:
             detail.duration_ms = _elapsed(started)
             self._history.append(record)
 
+        if self._on_round is not None:
+            await self._on_round(readings, detail.id)
         return report
 
     async def _collect_round(
-        self, sources: list[DataSource], report: IngestReport, detail: RoundDetail, collect: Stage, normalize: Stage,
+        self,
+        sources: list[DataSource],
+        report: IngestReport,
+        detail: RoundDetail,
+        collect: Stage,
+        normalize: Stage,
     ) -> list[TelemetryReading]:
         started = perf_counter()
         collect.inputs = {"sources": len(sources), "timeout_ms": int(self._timeout_s * 1000)}
@@ -198,22 +214,31 @@ class IngestService:
             validated_ms += (perf_counter() - validation_start) * 1000
             all_readings.extend(accepted)
             status: Status = "failed" if failure else "partial" if probe.issues else "ok" if accepted else "empty"
-            detail.source_details.append(SourceTrace(
-                name=source.name, status=status, duration_ms=duration, received=probe.received, normalized=len(accepted),
-                inputs=probe.inputs, input_samples=probe.input_samples,
-                result_samples=[reading_sample(row) for row in accepted[:SAMPLE_LIMIT]],
-                issues=[*probe.issues.values(), *([issue] if issue else [])],
-            ))
+            detail.source_details.append(
+                SourceTrace(
+                    name=source.name,
+                    status=status,
+                    duration_ms=duration,
+                    received=probe.received,
+                    normalized=len(accepted),
+                    inputs=probe.inputs,
+                    input_samples=probe.input_samples,
+                    result_samples=[reading_sample(row) for row in accepted[:SAMPLE_LIMIT]],
+                    issues=[*probe.issues.values(), *([issue] if issue else [])],
+                )
+            )
             normalize.issues.extend(
                 item.model_copy(update={"message": f"{source.name} · {item.message}"}) for item in probe.issues.values()
             )
         raw_units = {row.inputs.get("raw_unit") for row in detail.source_details}
         raw_items = (
             sum(row.received or 0 for row in detail.source_details)
-            if len(raw_units) == 1 and None not in raw_units and all(row.received is not None for row in detail.source_details) else None
+            if len(raw_units) == 1 and None not in raw_units and all(row.received is not None for row in detail.source_details)
+            else None
         )
         collect.results = {
-            "completed_sources": len(report.sources_ok), "failed_sources": len(report.sources_failed),
+            "completed_sources": len(report.sources_ok),
+            "failed_sources": len(report.sources_failed),
         }
         if raw_items is not None:
             collect.results.update(raw_items=raw_items, raw_unit=next(iter(raw_units)))
@@ -224,14 +249,20 @@ class IngestService:
         normalize.result_samples = interleave_samples([source.result_samples for source in detail.source_details])
         normalize.duration_ms = round(validated_ms, 2) if candidates else None
         normalize.results = {
-            "normalized": len(all_readings), "rejected_values": sum(
-                issue.count for issue in normalize.issues if issue.code in ("invalid_value", "non_finite")
-            ), **quality_counts(all_readings),
+            "normalized": len(all_readings),
+            "rejected_values": sum(issue.count for issue in normalize.issues if issue.code in ("invalid_value", "non_finite")),
+            **quality_counts(all_readings),
         }
         normalize.status = (
-            "skipped" if collect.status == "failed" else
-            "failed" if candidates and not all_readings else
-            "partial" if normalize.issues else "ok" if all_readings else "empty"
+            "skipped"
+            if collect.status == "failed"
+            else "failed"
+            if candidates and not all_readings
+            else "partial"
+            if normalize.issues
+            else "ok"
+            if all_readings
+            else "empty"
         )
         return all_readings
 
@@ -267,7 +298,12 @@ class IngestService:
         return accepted
 
     async def _store_round(
-        self, readings: list[TelemetryReading], report: IngestReport, record: RoundRecord, stage: Stage, durability: Stage,
+        self,
+        readings: list[TelemetryReading],
+        report: IngestReport,
+        record: RoundRecord,
+        stage: Stage,
+        durability: Stage,
     ) -> None:
         started = perf_counter()
         stage.inputs = {"readings": len(readings)}
@@ -286,9 +322,13 @@ class IngestService:
             stage.result_samples = stage.input_samples if report.readings == len(readings) else []
             stage.status = "ok" if report.readings == len(readings) else "partial"
             if report.readings < len(readings):
-                stage.issues.append(Issue(
-                    code="short_store_write", message="查询视图未接收整批读数", count=len(readings) - report.readings,
-                ))
+                stage.issues.append(
+                    Issue(
+                        code="short_store_write",
+                        message="查询视图未接收整批读数",
+                        count=len(readings) - report.readings,
+                    )
+                )
         except Exception as exc:
             stage.status = "failed"
             stage.issues.append(exception_issue(exc, "写入遥测查询视图失败"))
@@ -305,7 +345,9 @@ class IngestService:
         stage.status = "ok" if report.published == len(readings) else "partial" if report.published else "failed"
         stage.duration_ms = _elapsed(started)
 
-    async def _publish(self, readings: list[TelemetryReading], trace_id: str, stage: Stage) -> int:
+    async def _publish(self, readings: list[TelemetryReading], trace_id: str, stage: Stage | None = None) -> int:
+        stage = stage if stage is not None else Stage(key="publish")
+
         async def _one(reading: TelemetryReading) -> tuple[str | None, Issue | None]:
             try:
                 message = make_event(

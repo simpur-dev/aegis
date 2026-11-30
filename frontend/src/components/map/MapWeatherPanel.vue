@@ -1,30 +1,39 @@
 <script setup lang="ts">
 import { AimOutlined, BarChartOutlined, CloseOutlined, CloudOutlined, LeftOutlined, PauseOutlined, PlayCircleOutlined, ReloadOutlined, RightOutlined } from '@ant-design/icons-vue'
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { useRoute } from 'vue-router'
 import mapApi from '@/api/map'
 import { weatherColors } from '@/theme/tokens'
 import type { BBox } from './entities'
 import { GYIRONG_CASE } from './gyirongCase'
-import { createRainTexture } from './rainTexture'
+import { createNativeRainTexture, createRainTexture } from './rainTexture'
 import {
   DAILY_RAIN_BANDS, EMPTY_WEATHER_LAYER, HOUR_RAIN_BANDS,
   currentRainReading, gridBounds, isLiveWeather, plotRainCells, rainCellCenter, rainColor, rainText,
-  type CurrentMapWeather, type RainArchive, type RainCatalog, type WeatherMapLayer, type WeatherMode,
+  type CaseRainArchive, type CurrentMapWeather, type RainArchive, type RainCatalog, type WeatherMapLayer, type WeatherMode,
 } from './weather'
 
-const props = defineProps<{ mode: WeatherMode | null; picked: string | null; compact: boolean; warningsVisible: boolean; subdued: boolean }>()
+const props = defineProps<{ mode: WeatherMode | null; picked: string | null; compact: boolean; warningsVisible: boolean; splitComparison: boolean; split: number }>()
 const emit = defineEmits<{
   close: []
   layer: [WeatherMapLayer]
   mode: [WeatherMode]
   fit: [BBox]
   'toggle-risk': []
+  profile: []
+  position: [position: { at?: string; compare?: string }]
 }>()
 
+const route = useRoute()
 const live = shallowRef<CurrentMapWeather | null>(null)
 const liveBusy = ref(false)
 const catalog = shallowRef<RainCatalog | null>(null)
 const archive = shallowRef<RainArchive | null>(null)
+const caseArchive = shallowRef<CaseRainArchive | null>(null)
+const caseProduct = computed(() => caseArchive.value?.imerg.product ?? caseArchive.value?.era5.product)
+const referenceIndex = ref<number>()
+const showReference = ref(false)
+const detailsOpen = ref(false)
 const year = ref(0)
 const frameIndex = ref(0)
 const archiveBusy = ref(false)
@@ -44,9 +53,20 @@ const peakIndex = computed(() => (archive.value?.frames ?? []).reduce((best, ite
   (item.peak ?? -1) > (frames[best]?.peak ?? -1) ? index : best, 0))
 const frame = computed(() => archive.value?.frames[frameIndex.value])
 const frameCount = computed(() => archive.value?.frames.length ?? 0)
+const referenceFrame = computed(() => referenceIndex.value === undefined ? undefined : archive.value?.frames[referenceIndex.value])
+const gridMode = computed(() => props.mode === 'daily' || props.mode === 'case' && !!caseProduct.value?.grid)
+const canCompareArchive = computed(() => gridMode.value && frameCount.value > 1)
+const eventIndex = computed(() => {
+  if (!caseArchive.value || !archive.value) return 0
+  const time = Date.parse(caseArchive.value.event_at)
+  return Math.max(0, archive.value.frames.findIndex((item) => item.start && Date.parse(item.start) <= time && time < Date.parse(item.end)))
+})
+const dataLink = computed(() => ({ path: '/data-processing', query: { panel: 'source',
+  dataset: props.mode === 'case' ? caseProduct.value?.dataset_id : props.mode === 'daily' ? 'precip-grid' : 'precip-hourly' } }))
 const bands = computed(() => props.mode === 'daily' ? DAILY_RAIN_BANDS : HOUR_RAIN_BANDS)
 const sourceUrl = computed(() => props.mode === 'daily'
   ? 'https://essd.copernicus.org/articles/17/3987/2025/essd-17-3987-2025.html'
+  : props.mode === 'case' ? caseProduct.value?.source_url
   : props.mode === 'hourly' ? 'https://open-meteo.com/en/docs/historical-weather-api' : 'https://open-meteo.com/en/docs')
 const liveMode = computed(() => isLiveWeather(props.mode))
 const liveSites = computed(() => GYIRONG_CASE.sites.map((site, index) => {
@@ -63,26 +83,67 @@ const hourlyRows = computed(() => (archive.value?.points ?? []).map((point, inde
 })))
 const highlightedCell = computed(() => layer.value.cells.find((cell) => cell.id === props.picked))
 const highlightedCenter = computed(() => highlightedCell.value ? rainCellCenter(highlightedCell.value) : null)
+const referenceValue = computed(() => {
+  const cell = highlightedCell.value
+  if (!cell || !referenceFrame.value || !archive.value?.grid) return undefined
+  const index = layer.value.cells.findIndex((item) => item.id === cell.id)
+  return referenceFrame.value.values[index] ?? null
+})
+const casePoint = computed(() => props.mode === 'case' && !gridMode.value
+  ? caseProduct.value?.points.find((item) => item.id === pointId.value) : undefined)
+const activeReading = computed(() => {
+  if (highlightedCell.value) return { label: '选中格点', value: highlightedCell.value.value }
+  if (casePoint.value) {
+    return { label: casePoint.value.name, value: hourlyRows.value.find((item) => item.id === pointId.value)?.value ?? null }
+  }
+  return { label: '当帧最大值', value: frame.value?.peak ?? null }
+})
+const caseCurve = computed(() => {
+  const point = casePoint.value
+  const data = archive.value
+  if (!point || !data) return null
+  const column = data.points.findIndex((item) => item.id === point.id)
+  const values = data.frames.map((item) => item.values[column] ?? null)
+  const maximum = Math.max(1, ...values.map((value) => value ?? 0))
+  const scale = 300 / Math.max(1, values.length - 1)
+  const path = values.map((value, index) => value === null ? '' :
+    `${index === 0 || values[index - 1] === null ? 'M' : 'L'}${index * scale} ${38 - 36 * value / maximum}`).join(' ')
+  return { path, x: frameIndex.value * scale, maximum }
+})
 const timestamp = computed(() => !frame.value ? '' : props.mode === 'daily' ? `${frame.value.end} 20:00` : archiveTimeText.format(new Date(frame.value.end)))
+const intervalText = computed(() => props.mode === 'daily' ? '24 小时累计' : props.mode === 'case' && frame.value?.start
+  ? `${timeText.format(new Date(frame.value.start))} – ${clockText.format(new Date(frame.value.end))} 累计`
+  : '此前 1 小时')
+const formatFrame = (item: RainArchive['frames'][number]) => props.mode === 'daily' ? item.end : timeText.format(new Date(item.start ?? item.end))
+const periodOptions = computed(() => archive.value?.frames.map((item, index) => ({ index, label: formatFrame(item) })) ?? [])
 const chart = computed(() => {
   const frames = archive.value?.frames ?? []
+  const pointIndex = casePoint.value && archive.value ? archive.value.points.findIndex((item) => item.id === casePoint.value?.id) : -1
   const count = props.compact ? 5 : 7
   const start = Math.max(0, Math.min(frames.length - count, frameIndex.value - Math.floor(count / 2)))
   const visibleFrames = frames.slice(start, start + count)
-  const highest = Math.max(1, ...visibleFrames.map((item) => item.peak ?? 0))
-  return visibleFrames.map((item, index) => ({
+  const chartValue = (item: RainArchive['frames'][number]) => pointIndex >= 0 ? item.values[pointIndex] ?? null : item.peak
+  const highest = Math.max(1, ...visibleFrames.map((item) => chartValue(item) ?? 0))
+  return visibleFrames.map((item, index) => {
+    const value = chartValue(item)
+    return {
     index: start + index,
     date: props.mode === 'daily' ? item.end.slice(5) : clockText.format(new Date(item.end)),
-    peak: item.peak,
-    height: item.peak === null ? '0%' : `${Math.max(4, 100 * item.peak / highest)}%`,
-    color: item.peak === null ? weatherColors['weather-missing'] : rainColor(item.peak, props.mode === 'daily' ? 'daily' : 'hourly'),
-  }))
+    peak: value,
+    height: value === null ? '0%' : `${Math.max(4, 100 * value / highest)}%`,
+    color: value === null ? weatherColors['weather-missing'] : rainColor(value, props.mode === 'daily' ? 'daily' : 'hourly'),
+  }})
 })
 
-const rain = computed(() => props.mode === 'daily' && archive.value?.grid && frame.value
-  ? createRainTexture(archive.value.grid, frame.value) : null)
+function paintRain(item?: RainArchive['frames'][number]) {
+  const grid = archive.value?.grid
+  if (!grid || !item || !gridMode.value) return null
+  return props.mode === 'case' ? createNativeRainTexture(grid, item) : createRainTexture(grid, item)
+}
+const rain = computed(() => paintRain(frame.value))
+const referenceRain = computed(() => paintRain(referenceFrame.value))
 
-const layer = computed<WeatherMapLayer>(() => {
+const baseLayer = computed<WeatherMapLayer>(() => {
   if (!props.mode) return EMPTY_WEATHER_LAYER
   if (liveMode.value) {
     if (!live.value) return EMPTY_WEATHER_LAYER
@@ -96,16 +157,30 @@ const layer = computed<WeatherMapLayer>(() => {
     })) }
   }
   if (!frame.value || !archive.value) return EMPTY_WEATHER_LAYER
-  if (props.mode === 'daily') {
+  if (gridMode.value) {
     const port = GYIRONG_CASE.sites[0]
     return { points: [{ id: 'weather-gyirong-grid-reference', title: port.label, label: '', lonlat: port.lonlat,
       mainlandChina: port.mainlandChina, color: weatherColors['weather-reference'] }],
-      cells: archive.value.grid ? plotRainCells(archive.value.grid, frame.value) : [], rain: rain.value }
+      cells: archive.value.grid ? plotRainCells(archive.value.grid, frame.value, props.mode === 'case' ? 'case' : 'daily') : [], rain: rain.value }
   }
   return { cells: [], points: hourlyRows.value.map(({ id, name, lon, lat, value }) => ({
-    id: `weather-${id}`, title: name, lonlat: { lon, lat }, mainlandChina: true,
+    id: `weather-${id}`, title: name, lonlat: { lon, lat },
+    mainlandChina: GYIRONG_CASE.sites.find((item) => item.id === id)?.mainlandChina ?? true,
     label: value === null ? '缺测' : `${rainText(value)} mm`, color: value === null ? weatherColors['weather-missing'] : rainColor(value, 'hourly'),
   })) }
+})
+const layer = computed<WeatherMapLayer>(() => {
+  const base = baseLayer.value
+  const reference = referenceFrame.value
+  const grid = archive.value?.grid
+  if (!canCompareArchive.value || !reference || !grid) return base
+  if (props.splitComparison) return { ...base, comparison: { reference: referenceRain.value, split: props.split } }
+  if (!showReference.value) return base
+  return {
+    ...base,
+    rain: referenceRain.value,
+    cells: plotRainCells(grid, reference, props.mode === 'case' ? 'case' : 'daily'),
+  }
 })
 
 async function refreshLive(): Promise<void> {
@@ -131,13 +206,28 @@ async function loadArchive(chosenYear?: number): Promise<void> {
   const sequence = ++archiveRequest
   stopPlayback()
   archive.value = null
+  referenceIndex.value = undefined
   archiveError.value = ''
   archiveBusy.value = true
   try {
+    if (mode === 'case') {
+      const data = await mapApi.caseRain()
+      if (sequence !== archiveRequest) return
+      caseArchive.value = data
+      const product = caseProduct.value
+      if (!product) {
+        archiveError.value = [data.imerg.reason, data.era5.reason].filter(Boolean).join(' ')
+        return
+      }
+      archive.value = { ...product, file: product.receipt.version }
+      restoreTimeline(eventIndex.value, chosenYear)
+      return
+    }
     catalog.value ??= await mapApi.rainCatalog()
     if (sequence !== archiveRequest) return
     if (mode === 'daily') {
-      year.value = chosenYear ?? catalog.value.daily_years[0] ?? 0
+      const linkedYear = Number(String(route.query.at ?? '').slice(0, 4))
+      year.value = chosenYear ?? (catalog.value.daily_years.includes(linkedYear) ? linkedYear : catalog.value.daily_years[0]) ?? 0
       if (!year.value) { archiveError.value = '当前没有可用的吉隆日雨量网格。'; return }
     } else if (!catalog.value.hourly_available) {
       archiveError.value = '当前没有可用的县域小时数据。'
@@ -147,13 +237,31 @@ async function loadArchive(chosenYear?: number): Promise<void> {
     if (sequence !== archiveRequest) return
     if (!data.frames.length) { archiveError.value = '这份数据没有可回放的时刻。'; return }
     archive.value = data
-    frameIndex.value = peakIndex.value
-    if (chosenYear === undefined && mode === 'daily') fitArchive()
+    const defaultDay = data.frames.findIndex((item) => item.end === '2024-09-30')
+    restoreTimeline(defaultDay < 0 ? peakIndex.value : defaultDay, chosenYear)
   } catch {
     if (sequence === archiveRequest) archiveError.value = '降水数据读取失败，请重试。'
   } finally {
     if (sequence === archiveRequest) archiveBusy.value = false
   }
+}
+
+function restoreTimeline(fallback: number, chosenYear?: number): void {
+  const frames = archive.value?.frames ?? []
+  const index = chosenYear === undefined ? frames.findIndex((item) => item.end === route.query.at) : -1
+  seek(index >= 0 ? index : fallback)
+  const reference = chosenYear === undefined ? frames.findIndex((item) => item.end === route.query.compare) : -1
+  referenceIndex.value = canCompareArchive.value && reference >= 0 ? reference : undefined
+}
+
+function compareFrames(): void {
+  if (referenceIndex.value !== undefined) {
+    referenceIndex.value = undefined
+    return
+  }
+  const sample = props.mode === 'daily' ? archive.value?.frames.findIndex((item) => item.end === '2024-09-28') ?? -1 : -1
+  referenceIndex.value = sample >= 0 && sample !== frameIndex.value ? sample
+    : frameIndex.value > 0 ? frameIndex.value - 1 : 1
 }
 
 function stopPlayback(): void {
@@ -177,24 +285,31 @@ function togglePlayback(): void {
 }
 
 watch(layer, (value) => emit('layer', value), { immediate: true })
+watch([frame, referenceFrame], ([main, reference]) => emit('position', { at: main?.end, compare: reference?.end }))
+watch(canCompareArchive, (available) => { if (!available) referenceIndex.value = undefined })
+watch(referenceIndex, (index) => { if (index === undefined) showReference.value = false })
+watch(frameIndex, () => { showReference.value = false })
 watch(() => props.mode, (mode, previous) => {
   archiveRequest++
+  detailsOpen.value = false
   archive.value = null
   stopPlayback()
   if (!mode || isLiveWeather(mode)) {
     archiveBusy.value = false
-    if (mode && !isLiveWeather(previous) && live.value?.status !== 'available') onRefresh()
+    if (mode && !isLiveWeather(previous ?? null) && live.value?.status !== 'available') onRefresh()
     return
   }
   void loadArchive()
-}, { flush: 'sync' })
+}, { flush: 'sync', immediate: true })
 watch(() => props.picked, (picked) => {
   const site = GYIRONG_CASE.sites.find((item) => `weather-${item.id}` === picked)
   if (site) pointId.value = site.id
+  if (picked && !liveMode.value && props.compact) detailsOpen.value = true
 })
 
 function onRefresh(): void {
-  if (disposed || document.visibilityState === 'hidden' || !navigator.onLine || (props.mode && !isLiveWeather(props.mode))) return
+  if (document.visibilityState === 'hidden') stopPlayback()
+  if (disposed || document.visibilityState === 'hidden' || !navigator.onLine || !isLiveWeather(props.mode)) return
   void refreshLive()
 }
 
@@ -203,7 +318,7 @@ function onOffline(): void {
 }
 
 onMounted(() => {
-  void refreshLive()
+  if (isLiveWeather(props.mode)) void refreshLive()
   refreshTimer = window.setInterval(onRefresh, 120_000)
   window.addEventListener('online', onRefresh)
   window.addEventListener('offline', onOffline)
@@ -221,12 +336,19 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <aside v-show="mode !== null" id="map-weather" class="weather-panel" aria-labelledby="map-weather-title">
+  <aside v-show="mode !== null" id="map-weather" class="weather-panel"
+    :class="{ 'is-summary': compact && !detailsOpen && !liveMode && frame }" aria-labelledby="map-weather-title">
     <header class="weather-panel__header">
       <span class="weather-panel__emblem"><CloudOutlined v-if="mode === 'current'" aria-hidden="true" /><BarChartOutlined v-else aria-hidden="true" /></span>
-      <div><h2 id="map-weather-title">{{ mode === 'daily' ? '吉隆日雨量回放' : mode === 'hourly' ? '县域小时雨量' : mode === 'rain' ? '当前雨量' : '当前天气' }}</h2><p>{{ mode === 'hourly' ? '西藏县域代表点' : mode === 'daily' ? '历史回放' : '吉隆口岸与上游' }}</p></div>
-      <button type="button" class="weather-icon-button" aria-label="关闭天气图层" @click="emit('close')"><CloseOutlined /></button>
+      <div><h2 id="map-weather-title">{{ mode === 'case' ? '案例同期降水' : mode === 'daily' ? '吉隆日雨量回放' : mode === 'hourly' ? '县域小时雨量' : '当前天气' }}</h2><p>{{ mode === 'case' ? '2026-08-24 至 28 · 气象背景' : mode === 'hourly' ? '西藏县域代表点' : mode === 'daily' ? '历史回放' : '吉隆口岸与上游' }}</p></div>
+      <div class="weather-header-actions">
+        <button v-if="compact && !liveMode && frame" type="button" class="weather-chip" :aria-expanded="detailsOpen" @click="detailsOpen = !detailsOpen">{{ detailsOpen ? '收起' : '详情' }}</button>
+        <button type="button" class="weather-icon-button" aria-label="关闭天气图层" @click="emit('close')"><CloseOutlined /></button>
+      </div>
     </header>
+    <p v-if="compact && !detailsOpen && !liveMode && frame" class="rain-summary">
+      {{ timestamp }} · {{ archive?.source }}<template v-if="mode === 'case' && !gridMode"> · 点位</template>
+    </p>
 
     <template v-if="liveMode">
       <ul class="weather-live" aria-label="参考点雨况" :aria-busy="liveBusy">
@@ -235,7 +357,7 @@ onBeforeUnmount(() => {
             <span class="weather-live__place">
               <strong>{{ name }}</strong>
               <small v-if="point">
-                <span v-if="mode === 'current' && point.temperature_c !== null">{{ reading.condition.label }} {{ Math.round(point.temperature_c) }} °C · </span>
+                <span v-if="point.temperature_c !== null">{{ reading.condition.label }} {{ Math.round(point.temperature_c) }} °C · </span>
                 <time :datetime="point.valid_at">{{ timeText.format(new Date(point.valid_at)) }}</time>
               </small>
             </span>
@@ -262,43 +384,63 @@ onBeforeUnmount(() => {
         <button type="button" class="weather-chip" @click="emit('mode', 'hourly')">县域小时</button>
       </div>
       <footer class="weather-footer">
-        <div><a :href="sourceUrl" target="_blank" rel="noopener noreferrer">Open-Meteo ↗</a><span> · {{ weatherStatus }}<template v-if="live?.status === 'available'"> · 北京时间</template></span></div>
+        <div><a :href="sourceUrl" target="_blank" rel="noopener noreferrer">Open-Meteo ↗</a><span> · {{ weatherStatus }}</span>
+          <div v-if="live?.fetched_at">更新 {{ timeText.format(new Date(live.fetched_at)) }}（北京时间）</div></div>
         <button type="button" class="weather-icon-button" aria-label="刷新天气" :disabled="liveBusy" @click="refreshLive"><ReloadOutlined /></button>
       </footer>
     </template>
 
     <template v-else-if="mode">
-      <div class="weather-replay-choices" role="group" aria-label="雨量模式">
-        <button type="button" class="weather-chip" @click="emit('mode', 'rain')">当前雨量</button>
-        <button type="button" class="weather-chip" :aria-pressed="mode === 'daily'" @click="emit('mode', 'daily')">吉隆日雨量</button>
-        <button type="button" class="weather-chip" :aria-pressed="mode === 'hourly'" @click="emit('mode', 'hourly')">县域小时</button>
-      </div>
       <div class="rain-toolbar">
         <label v-if="mode === 'daily' && catalog?.daily_years.length">年份<select :value="year" @change="loadArchive(Number(($event.target as HTMLSelectElement).value))"><option v-for="item in catalog.daily_years" :key="item" :value="item">{{ item }}</option></select></label>
         <button type="button" class="weather-chip" :aria-pressed="warningsVisible" @click="emit('toggle-risk')">风险点</button>
-        <button v-if="mode === 'daily' && archive" type="button" class="weather-chip" @click="fitArchive"><AimOutlined /> 定位雨区</button>
+        <button v-if="gridMode && archive" type="button" class="weather-chip" @click="fitArchive"><AimOutlined /> 定位雨区</button>
+        <button v-if="mode !== 'hourly'" type="button" class="weather-chip" @click="detailsOpen = false; emit('profile')">高程剖面</button>
       </div>
       <p v-if="archiveBusy" class="weather-empty" role="status">正在读取历史雨量…</p>
       <div v-else-if="archiveError" class="weather-empty" role="status">
         <p>{{ archiveError }}</p><button type="button" class="weather-chip" @click="catalog = null; loadArchive()">重新读取</button>
       </div>
       <template v-else-if="frame && archive">
-        <div class="rain-reading" aria-live="off">
-          <div><time :datetime="mode === 'daily' ? `${frame.end}T20:00:00+08:00` : frame.end">{{ timestamp }}</time><span>{{ mode === 'daily' ? '24 小时累计 · 北京时间' : '此前 1 小时 · 北京时间' }}</span></div>
-          <div><strong>{{ highlightedCell?.value === null ? '缺测' : rainText(highlightedCell ? highlightedCell.value : frame.peak) }}</strong><small v-if="highlightedCell?.value !== null">mm</small><span>{{ highlightedCell ? '选中格点' : '当帧最大值' }}</span></div>
+        <p v-if="mode === 'case' && !gridMode" class="rain-location" role="status">{{ caseArchive?.imerg.reason }} 当前为 ERA5 点位曲线。</p>
+        <div v-if="mode !== 'hourly'" class="rain-toolbar rain-compare">
+          <button type="button" class="weather-chip" :disabled="!canCompareArchive" :aria-pressed="referenceIndex !== undefined" @click="compareFrames">
+            {{ referenceIndex === undefined ? '双时刻对照' : '退出对照' }}
+          </button>
+          <small v-if="!canCompareArchive">{{ !gridMode ? '格网未就绪' : '需要至少两个时刻' }}</small>
+          <label v-if="referenceFrame">{{ splitComparison ? '左侧' : '对照' }}<select v-model.number="referenceIndex" :aria-label="splitComparison ? '左侧对照时刻' : '对照时刻'">
+            <option v-for="item in periodOptions" :key="item.index" :value="item.index">{{ item.label }}</option>
+          </select></label>
+          <small v-if="referenceFrame && splitComparison">右侧 {{ formatFrame(frame) }} · 共用色标</small>
         </div>
-        <p v-if="highlightedCenter" class="rain-location">{{ highlightedCenter.lat.toFixed(2) }}°N · {{ highlightedCenter.lon.toFixed(2) }}°E</p>
-        <Teleport to="#map-rain-replay" :disabled="compact">
-          <section class="rain-timeline" :class="{ 'is-docked': !compact }" aria-label="历史雨量回放" data-testid="rain-replay">
+        <div v-if="referenceFrame && !splitComparison" class="rain-toolbar rain-compare" role="group" aria-label="当前地图雨量">
+          <button type="button" class="weather-chip" :aria-pressed="!showReference" @click="showReference = false">主时刻 {{ formatFrame(frame) }}</button>
+          <button type="button" class="weather-chip" :aria-pressed="showReference" @click="showReference = true">对照 {{ formatFrame(referenceFrame) }}</button>
+        </div>
+        <div class="rain-reading" aria-live="off">
+          <div><time :datetime="mode === 'daily' ? `${frame.end}T20:00:00+08:00` : frame.end">{{ timestamp }}</time><span>{{ intervalText }} · 北京时间</span></div>
+          <div><strong>{{ activeReading.value === null ? '缺测' : rainText(activeReading.value) }}</strong><small v-if="activeReading.value !== null">mm</small><span>{{ activeReading.label }}</span></div>
+        </div>
+        <p v-if="highlightedCenter" class="rain-location" data-testid="rain-cell-detail">
+          {{ highlightedCenter.lat.toFixed(2) }}°N · {{ highlightedCenter.lon.toFixed(2) }}°E · {{ archive.grid?.step_lat }}° 格网
+          <span v-if="referenceValue !== undefined"> · {{ splitComparison ? '左侧' : '对照' }} {{ referenceValue === null ? '缺测' : `${rainText(referenceValue)} mm` }}</span>
+          <span v-if="highlightedCell?.value === null"> · 原格网缺测</span>
+        </p>
+        <p v-if="casePoint" class="rain-location">ERA5 格点 {{ casePoint.grid_lat.toFixed(2) }}°N · {{ casePoint.grid_lon.toFixed(2) }}°E</p>
+        <RouterLink class="rain-processing-link" :to="dataLink" data-testid="rain-processing-link">{{ mode === 'case' ? '查看 Python 处理回执' : '查看数据来源与处理步骤' }} →</RouterLink>
+        <details v-if="frame.source_record" class="rain-location"><summary>原始记录标识</summary><code>{{ frame.source_record }}</code></details>
+        <Teleport to="#map-rain-replay">
+          <section class="rain-timeline is-docked" :class="{ 'is-docked-compact': compact }" aria-label="雨量回放" data-testid="rain-replay">
             <div class="rain-timeline__actions">
               <button type="button" class="weather-icon-button" aria-label="前一帧" :disabled="frameIndex === 0" @click="stopPlayback(); seek(frameIndex - 1)"><LeftOutlined /></button>
               <button type="button" class="weather-chip weather-chip--play" :aria-label="playing ? '暂停回放' : '播放回放'" :disabled="frameCount < 2" @click="togglePlayback"><PauseOutlined v-if="playing" /><PlayCircleOutlined v-else />{{ playing ? '暂停' : '播放' }}</button>
               <button type="button" class="weather-icon-button" aria-label="后一帧" :disabled="frameIndex === frameCount - 1" @click="stopPlayback(); seek(frameIndex + 1)"><RightOutlined /></button>
-              <button type="button" class="weather-chip rain-timeline__peak" @click="stopPlayback(); seek(peakIndex)">跳到峰值</button>
+              <button v-if="mode === 'case'" type="button" class="weather-chip" @click="stopPlayback(); seek(eventIndex)">事件 08-26 10:30</button>
+              <button v-else type="button" class="weather-chip rain-timeline__peak" @click="stopPlayback(); seek(peakIndex)">跳到峰值</button>
             </div>
             <div class="rain-timeline__series">
-              <span class="rain-timeline__caption">{{ mode === 'daily' ? '全区格点峰值' : '代表点峰值' }} · mm</span>
-              <div class="rain-timeline__chart">
+              <span class="rain-timeline__caption">{{ casePoint?.name ?? (gridMode ? '全区格点峰值' : '代表点峰值') }} · mm · {{ archive.source }} · 北京时间</span>
+              <div v-if="!compact" class="rain-timeline__chart">
                 <button v-for="bar in chart" :key="bar.index" type="button" :aria-pressed="bar.index === frameIndex"
                   :aria-label="`${bar.date} · ${bar.peak === null ? '缺测' : `${rainText(bar.peak)} mm`}`" @click="stopPlayback(); seek(bar.index)">
                   <span v-if="!compact" class="rain-timeline__peak-value">{{ bar.peak === null ? '缺测' : rainText(bar.peak) }}</span>
@@ -313,13 +455,22 @@ onBeforeUnmount(() => {
         <div class="rain-legend" aria-label="降水色标，单位毫米">
           <span v-for="band in bands" :key="band.from"><i :style="{ background: band.color }" />{{ band.label }}</span><span>mm</span>
         </div>
-        <ul v-if="mode === 'hourly'" class="rain-points">
-          <li v-for="point in hourlyRows" :key="point.id" :class="{ 'is-picked': picked === `weather-${point.id}` }"><span>{{ point.name }}</span><strong>{{ point.value === null ? '缺测' : `${rainText(point.value)} mm` }}</strong></li>
+        <ul v-if="!gridMode" class="rain-points">
+          <li v-for="point in hourlyRows" :key="point.id" :class="{ 'is-picked': picked === `weather-${point.id}` || casePoint?.id === point.id }">
+            <button v-if="mode === 'case'" type="button" class="weather-chip" :aria-pressed="casePoint?.id === point.id" @click="pointId = point.id">{{ point.name }}</button>
+            <span v-else>{{ point.name }}</span><strong>{{ point.value === null ? '缺测' : `${rainText(point.value)} mm` }}</strong>
+          </li>
         </ul>
+        <figure v-if="caseCurve && casePoint" class="case-rain-curve">
+          <figcaption>{{ casePoint.name }} · 五日曲线 · 0–{{ rainText(caseCurve.maximum) }} mm</figcaption>
+          <svg viewBox="0 0 300 40" preserveAspectRatio="none" role="img" :aria-label="`${casePoint.name}同期降水，断线表示缺测`">
+            <path :d="caseCurve.path" fill="none" stroke="currentColor" vector-effect="non-scaling-stroke" stroke-width="1.5" />
+            <line :x1="caseCurve.x" :x2="caseCurve.x" y1="0" y2="39" stroke="currentColor" stroke-dasharray="2 2" />
+          </svg>
+        </figure>
         <footer class="weather-footer weather-footer--archive">
-          <div><a :href="sourceUrl" target="_blank" rel="noopener noreferrer">{{ archive.source }} ↗</a><span> · {{ mode === 'daily' ? '0.1° 原始格点' : '网格代表点 · 含固态降水水当量' }}</span></div>
-          <span v-if="mode === 'daily'">{{ availableValues }}/{{ frame.values.length }} 格有值 · {{ subdued ? '近景淡显' : '平滑显示，缺测留空' }}</span>
-          <span v-else>{{ availableValues }}/{{ frame.values.length }} 点有值 · 代表点采样</span>
+          <div><a :href="sourceUrl" target="_blank" rel="noopener noreferrer">{{ archive.source }} ↗</a><span> · {{ gridMode ? '0.1° 原生网格' : mode === 'case' ? '0.25° 再分析参考点' : '县域代表点' }}</span></div>
+          <span>{{ availableValues }}/{{ frame.values.length }} {{ gridMode ? '格' : '点' }}有值</span>
         </footer>
       </template>
     </template>
@@ -346,6 +497,9 @@ onBeforeUnmount(() => {
 @keyframes weather-enter { from { opacity: 0; transform: translateY(-5px); } }
 @media (prefers-reduced-motion: reduce) { .weather-panel { animation: none; } }
 .weather-panel__header { display: grid; grid-template-columns: 40px 1fr auto; gap: 10px; align-items: center; margin-bottom: 13px; }
+.weather-header-actions { display: flex; align-items: center; gap: 5px; }
+.weather-panel.is-summary > :not(.weather-panel__header):not(.rain-summary) { display: none; }
+.weather-panel .rain-summary { font-size: var(--aeg-font-sm); color: var(--aeg-color-map-panel-text-muted); }
 .weather-panel__emblem { display: grid; place-items: center; width: 40px; height: 40px; border-radius: 13px; background: color-mix(in srgb, var(--rain-accent) 17%, transparent); color: var(--rain-accent); font-size: 20px; }
 .weather-panel h2, .weather-panel h3, .weather-panel p, .weather-panel dl, .weather-panel dd { margin: 0; }
 .weather-panel h2 { font-size: 17px; letter-spacing: 0.02em; }
@@ -355,7 +509,7 @@ onBeforeUnmount(() => {
 :is(.weather-panel, .rain-timeline) :is(button, select, input, a):focus-visible { outline: 2px solid var(--rain-accent); outline-offset: 2px; }
 .weather-icon-button, .weather-chip { display: inline-flex; align-items: center; justify-content: center; gap: 5px; min-height: 32px; color: inherit; background: color-mix(in srgb, var(--rain-accent) 7%, transparent); border: 1px solid var(--aeg-color-map-panel-border); border-radius: 10px; }
 .weather-icon-button { width: 32px; padding: 0; flex: 0 0 32px; }
-.weather-chip { padding: 0 9px; }
+.weather-chip { padding: 0 9px; white-space: nowrap; }
 .weather-panel button:hover:not(:disabled) { border-color: var(--rain-accent); }
 .weather-live { display: grid; gap: var(--aeg-space-s2); margin: 0; padding: 0; list-style: none; }
 .weather-live__point {
@@ -396,8 +550,10 @@ onBeforeUnmount(() => {
 .weather-footer a { color: var(--rain-accent); text-decoration: underline; text-underline-offset: 3px; }
 .weather-footer--archive { display: grid; gap: 3px; }
 .weather-panel .weather-empty { margin-top: 10px; min-height: 61px; display: grid; align-content: center; justify-items: start; gap: 6px; font-size: 12px; color: var(--aeg-color-map-panel-text-muted); }
-.rain-toolbar { margin-top: 10px; display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 12px; }
-.rain-toolbar label { display: inline-flex; align-items: center; gap: 6px; color: var(--aeg-color-map-panel-text-muted); }
+.rain-toolbar { margin-top: 10px; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 12px; }
+.rain-toolbar label { display: inline-flex; align-items: center; gap: 6px; color: var(--aeg-color-map-panel-text-muted); white-space: nowrap; }
+.rain-compare small { color: var(--aeg-color-map-panel-text-muted); }
+.rain-compare select { max-width: 165px; }
 .rain-toolbar select { padding: 5px 7px; color: var(--aeg-color-map-panel-text); background: var(--aeg-color-map-floatbar-bg); border: 1px solid var(--aeg-color-map-panel-border); border-radius: 8px; }
 .rain-reading { display: flex; justify-content: space-between; gap: 7px; align-items: center; margin-top: 9px; }
 .rain-reading > div { display: block; min-width: 0; }
@@ -406,6 +562,7 @@ onBeforeUnmount(() => {
 .rain-reading strong { margin-inline-end: 4px; color: var(--rain-accent); font-size: 29px; letter-spacing: -0.05em; font-variant-numeric: tabular-nums; }
 .rain-reading span { display: block; }
 .weather-panel .rain-location { margin-top: var(--aeg-space-s1); color: var(--aeg-color-map-panel-text-muted); font-size: var(--aeg-font-sm); }
+.rain-processing-link { display: inline-block; margin-top: 5px; color: var(--rain-accent); font-size: var(--aeg-font-sm); }
 .rain-timeline { margin-top: 10px; }
 .rain-timeline.is-docked {
   display: grid;
@@ -420,6 +577,9 @@ onBeforeUnmount(() => {
   color: var(--aeg-color-map-panel-text);
   box-shadow: var(--aeg-shadow-md);
 }
+.rain-timeline.is-docked-compact { grid-template-columns: minmax(0, 1fr); gap: 3px; }
+.is-docked-compact .rain-timeline__actions { justify-content: space-between; }
+.is-docked-compact .rain-timeline__actions button { min-height: 34px; }
 .rain-timeline__caption { color: var(--aeg-color-map-panel-text-muted); font-size: var(--aeg-font-xs); }
 .rain-timeline__chart { display: flex; gap: var(--aeg-space-s1); margin-top: 2px; }
 .rain-timeline__chart button {
@@ -453,6 +613,9 @@ onBeforeUnmount(() => {
 .rain-points { margin: 8px 0 0; padding: 0; list-style: none; }
 .rain-points li { display: flex; justify-content: space-between; gap: 8px; padding: 3px 5px; font-size: 12px; border-radius: 6px; }
 .rain-points li.is-picked { background: color-mix(in srgb, var(--rain-accent) 17%, transparent); }
+.case-rain-curve { margin: 8px 0 0; color: var(--rain-accent); }
+.case-rain-curve figcaption { color: var(--aeg-color-map-panel-text-muted); font-size: var(--aeg-font-xs); }
+.case-rain-curve svg { width: 100%; height: 42px; margin-top: 3px; display: block; }
 @media (max-width: 819px) {
   .weather-panel { padding: 12px 14px; }
   .weather-panel__header { margin-bottom: 8px; }

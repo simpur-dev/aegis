@@ -37,6 +37,8 @@ from aegis.connectors.base import DataSource
 from aegis.connectors.metrics import unit_for
 from aegis.connectors.trace import raw_number, source_probe, valid_region
 from aegis.domain.messages import TelemetryReading, now_iso
+from aegis.domain.precipitation import MAX_HOURLY_MM
+from aegis.domain.precipitation import parse_openmeteo_hour as _parse_utc
 from aegis.errors import SchemaInvalidError
 
 log = logging.getLogger("aegis.connectors.precip_hourly")
@@ -44,30 +46,11 @@ log = logging.getLogger("aegis.connectors.precip_hourly")
 #: 这条腿只给这一个 metric——因子名 `rainfall_mm_h` 是它经派生表换算（scale=1.0）后的去处。
 METRIC = "precip_mm_h"
 
-#: 小时雨强的物理上限（mm/h），与因子目录 `rainfall_mm_h` 的登记上界同一数。
-MAX_HOURLY_MM = 300.0
-
 #: 文件最新整点离当前的最大滞后。超过就整轮不产：源停更 6 小时以上的"实况"不是实况。
 MAX_LAG_HOURS = 6
 
 #: CSV 必须有的列。缺列是契约破了（上抛）；行内缺值是单行不合格（跳过计数）。
 _REQUIRED_COLUMNS = ("datetime_utc", "station_id", "region_code", "precip_mm_h")
-
-
-def _parse_utc(raw: str) -> datetime | None:
-    """Open-Meteo 的小时戳两种形态都要认：`2026-11-20T14:00`（naive 即 UTC）与带 Z。"""
-    text = raw.strip()
-    if not text:
-        return None
-    if text.endswith("Z"):
-        text = text[:-1] + "+00:00"
-    try:
-        moment = datetime.fromisoformat(text)
-    except ValueError:
-        return None
-    if moment.tzinfo is None:
-        moment = moment.replace(tzinfo=UTC)
-    return moment
 
 
 class PrecipHourlySource(DataSource):
@@ -147,8 +130,10 @@ class PrecipHourlySource(DataSource):
             for row in reader:
                 if probe is not None:
                     probe.capture(
-                        observed_at=row.get("datetime_utc"), station_id=row.get("station_id"),
-                        region_code=row.get("region_code"), value=raw_number(row.get("precip_mm_h")),
+                        observed_at=row.get("datetime_utc"),
+                        station_id=row.get("station_id"),
+                        region_code=row.get("region_code"),
+                        value=raw_number(row.get("precip_mm_h")),
                     )
                 moment = _parse_utc(row.get("datetime_utc") or "")
                 if moment is None:
@@ -182,8 +167,11 @@ class PrecipHourlySource(DataSource):
                 readings.append(reading)
             elif probe is not None:
                 probe.note(
-                    "invalid_row", "小时降水行缺测或字段格式有误",
-                    station_id=row.get("station_id"), region_code=row.get("region_code"), value=raw_number(row.get("precip_mm_h")),
+                    "invalid_row",
+                    "小时降水行缺测或字段格式有误",
+                    station_id=row.get("station_id"),
+                    region_code=row.get("region_code"),
+                    value=raw_number(row.get("precip_mm_h")),
                 )
         if probe is not None:
             probe.inputs["filtered_history"] = history

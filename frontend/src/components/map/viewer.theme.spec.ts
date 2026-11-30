@@ -96,6 +96,7 @@ function buildFakeCesium(captured: { dataSources: FakeDataSource[] }) {
     requestRender() {
       scene.requestRenderCount += 1
     },
+    postRender: { addEventListener: () => {}, removeEventListener: () => {} },
     pick: () => undefined,
   }
   const camera = {
@@ -104,6 +105,8 @@ function buildFakeCesium(captured: { dataSources: FakeDataSource[] }) {
     setView: () => {},
     flyTo: () => {},
     changed: { addEventListener: () => {}, removeEventListener: () => {} },
+    moveStart: { addEventListener: () => {}, removeEventListener: () => {} },
+    moveEnd: { addEventListener: () => {}, removeEventListener: () => {} },
   }
   const viewer = {
     scene,
