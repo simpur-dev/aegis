@@ -1,0 +1,227 @@
+name: aegis
+
+services:
+  nats:
+    image: nats:2.10-alpine
+    container_name: aegis-nats
+    # `-m 8222` 不是可选项：nats-server 默认不开监控端口，而下面的 healthcheck 打的正是 8222。
+    # 少了它，healthcheck 永远失败，`depends_on: condition: service_healthy` 的 backend 就永远起不来
+    # （docker exec 里 wget 127.0.0.1:8222 实测 connection refused；守卫见 test_deploy_env_contract.py）。
+    command: ["--jetstream", "--store_dir", "/data", "--cluster_name", "aegis", "-m", "8222"]
+    ports:
+      - "4222:4222" # 客户端
+      - "6222:6222" # 路由
+      - "8222:8222" # 监控
+    volumes:
+      - nats_data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8222/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  postgres:
+    # PostgreSQL 17 + PostGIS + pgvector 同镜像（P0 选型）。DDL 不在这里执行：
+    # 唯一事实源是 backend/src/aegis/persistence/sql/*.sql，由平台启动时按序应用并记校验和。
+    build:
+      context: ./postgres
+    container_name: aegis-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-aegis}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD 需在仓库根 .env 中设置（compose 命令带 --env-file .env）}
+      POSTGRES_DB: ${POSTGRES_DB:-aegis}
+    ports:
+      - "5432:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    restart: unless-stopped
+
+  neo4j:
+    image: neo4j:5-community
+    container_name: aegis-neo4j
+    environment:
+      NEO4J_AUTH: ${NEO4J_USERNAME:-neo4j}/${NEO4J_PASSWORD:?NEO4J_PASSWORD 需在仓库根 .env 中设置（compose 命令带 --env-file .env）}
+      NEO4J_PLUGINS: '["apoc"]'
+    ports:
+      - "7474:7474"
+      - "7687:7687"
+    volumes:
+      - neo4j_data:/data
+    restart: unless-stopped
+
+  minio:
+    image: minio/minio:latest
+    container_name: aegis-minio
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-aegis}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?MINIO_ROOT_PASSWORD 需在仓库根 .env 中设置（compose 命令带 --env-file .env）}
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio_data:/data
+    restart: unless-stopped
+    # 2026-10-12 实测：`minio/minio:latest` 已从可拉取状态撤走（pull access denied），
+    # 而它挂在默认档里 ⇒ 照文档 `up` 的人在第一个命令就失败。更根本的是这个服务在本仓
+    # **没有任何消费方**：`Settings` 里没有 minio/S3 相关键，`src`/`scripts`/`tests` 里
+    # 没有一处 import（`pyproject` 的 `objectstore` extra 装了 minio 客户端但无人用），
+    # 也没有任何腿的状态行会提到它。所以它移出默认档，放进 `reserved` profile 保留意图：
+    # 真要接对象存储时，先补配置键与消费方，再把它挪回来并钉一个具体 RELEASE tag。
+    profiles: ["reserved"]
+
+  redis:
+    image: redis:7-alpine
+    container_name: aegis-redis
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    restart: unless-stopped
+    # 同上：本仓无 redis 消费方（配置面与代码都没有），移出默认档，别让"起一堆没人在用的容器"
+    # 成为照文档部署的必经成本。需要时按 `--profile reserved` 显式起。
+    profiles: ["reserved"]
+
+  emqx:
+    image: emqx/emqx:5.8
+    container_name: aegis-emqx
+    environment:
+      EMQX_ALLOW_ANONYMOUS: "false"
+      EMQX_DASHBOARD__DEFAULT_PASSWORD: ${EMQX_DASHBOARD_PASSWORD:?EMQX_DASHBOARD_PASSWORD 需在仓库根 .env 中设置（compose 命令带 --env-file .env）}
+    ports:
+      - "1883:1883" # MQTT
+      - "8083:8083" # MQTT over WS
+      - "18083:18083" # Dashboard
+    volumes:
+      - emqx_data:/data
+    restart: unless-stopped
+    profiles: ["iot"]
+
+  prometheus:
+    image: prom/prometheus@sha256:378f4e03703557d1c6419e6caccf922f96e6d88a530f7431d66a4c4f4b1000fe # v2.55.0
+    container_name: aegis-prometheus
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      # 考核规则必须挂进容器：prometheus.yml 的 rule_files 指的就是这个路径，
+      # 少了这条挂载，九条 SLA 规则永不求值，Alertmanager 也就永远收不到告警。
+      - ./observability/alerts.yml:/etc/prometheus/rules/alerts.yml:ro
+      - prometheus_data:/prometheus
+    ports:
+      - "9090:9090"
+    restart: unless-stopped
+    profiles: ["observability"]
+
+  # 告警分发：Prometheus 的 alerting 段指向这里，路由与抑制口径见 observability/alertmanager.yml。
+  # 验收时的取证入口是 GET :9093/api/v2/alerts——能列出告警才说明"规则→告警→通知"这条链真的通。
+  alertmanager:
+    image: prom/alertmanager@sha256:e13b6ed5cb929eeaee733479dce55e10eb3bc2e9c4586c705a4e8da41e5eacf5 # v0.27.0
+    container_name: aegis-alertmanager
+    command:
+      - --config.file=/etc/alertmanager/alertmanager.yml
+      - --storage.path=/alertmanager
+    volumes:
+      - ./observability/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - alertmanager_data:/alertmanager
+    ports:
+      - "9093:9093"
+    restart: unless-stopped
+    profiles: ["observability"]
+
+  # 链路追踪取证件：跨度经 OTLP/HTTP 进来，验收时用 /api/traces/<traceID> 原样找回。
+  # 镜像按摘要锁定（本机实测：python -> OTLP -> Jaeger -> 查询 API 全链路通了 6 个跨度）。
+  jaeger:
+    image: jaegertracing/all-in-one@sha256:ab6f1a1f0fb49ea08bcd19f6b84f6081d0d44b364b6de148e1798eb5816bacac
+    container_name: aegis-jaeger
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+    ports:
+      - "16686:16686" # 查询 UI / API
+      - "4318:4318" # OTLP/HTTP
+    restart: unless-stopped
+    profiles: ["observability"]
+
+  backend:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: aegis-backend
+    env_file:
+      - ../.env
+    environment:
+      AEGIS_BUS_BACKEND: nats
+      AEGIS_NATS_URL: nats://nats:4222
+      # 三条可选腿必须显式选上：不写就等于在生产里静默跑内存视图/无图谱/无检索，
+      # 而 /readyz 依旧是绿的。启用事实一律经 /api/v1/integrations 对外可见。
+      AEGIS_STORE_BACKEND: postgres
+      AEGIS_PG_DSN: postgresql://aegis:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-aegis}
+      AEGIS_PG_APPLY_MIGRATIONS_ON_START: "true"
+      AEGIS_KNOWLEDGE_GRAPHITI_URI: bolt://neo4j:7687
+      AEGIS_NEO4J_USER: ${NEO4J_USERNAME:-neo4j}
+      AEGIS_NEO4J_PASSWORD: ${NEO4J_PASSWORD:?NEO4J_PASSWORD 需在仓库根 .env 中设置（compose 命令带 --env-file .env）}
+      AEGIS_RETRIEVAL_ENABLED: "true"
+      # 权重目录必须在 compose 里钉死成挂载点：镜像里的 ENV AEGIS_RETRIEVAL_MODEL_DIR=/models 会被
+      # `env_file: ../.env` 带来的 `./data/models` 覆盖掉（environment > env_file > 镜像 ENV），
+      # 而容器里并没有 /app/backend/data/models——密集腿于是静默换成 HashingEmbedder，
+      # /api/v1/integrations 的 retrieval 行变成 driver=hashing-ngram-1024（实测踩过），
+      # 而 /readyz 依旧 200：bge-m3 int8 这条 P0 腿就在"全绿"里没了。
+      AEGIS_RETRIEVAL_MODEL_DIR: /models
+      # MQTT 推送腿：broker 就是本文件 iot profile 里的 emqx。默认关；开启需要镜像装了 [iot] extra。
+      # 关掉时这条腿在链路里完全不存在，开启与否、连到哪儿都由 /api/v1/integrations 的 mqtt 行说明。
+      AEGIS_MQTT_ENABLED: ${AEGIS_MQTT_ENABLED:-false}
+      AEGIS_MQTT_HOST: ${AEGIS_MQTT_HOST:-emqx}
+      AEGIS_MQTT_PORT: "1883"
+      AEGIS_MQTT_USERNAME: ${MQTT_USERNAME:-}
+      AEGIS_MQTT_PASSWORD: ${MQTT_PASSWORD:-}
+      # 公开气象/水文拉取腿：默认留空=这条腿不存在。填了 base_url 才进摄取轮次，
+      # 采到的轮次/条数/失败次数由 /api/v1/integrations 的 weather 行说明。
+      AEGIS_WEATHER_API_BASE_URL: ${AEGIS_WEATHER_API_BASE_URL:-}
+      AEGIS_WEATHER_API_PATH: ${AEGIS_WEATHER_API_PATH:-/observation}
+      # 演练腿：默认关。开着时它按 surge 场景自产读数，雨量会越过规则轨 `R-DEBRIS-RAIN-1`
+      # 的阈值——平台会自产橙色预警。开启与否由 /api/v1/integrations 的 simulator 行说明。
+      AEGIS_SIMULATOR_ENABLED: ${AEGIS_SIMULATOR_ENABLED:-false}
+      # 工作流节点外呼（api_call/device_control）与真实触达通道：两道闸都在配置面，
+      # 留空即整条腿不可用（节点响亮失败 / 通道构造期报错），而不是"默认能发"。
+      AEGIS_WORKFLOW_HTTP_ALLOWED_HOSTS: ${AEGIS_WORKFLOW_HTTP_ALLOWED_HOSTS:-}
+      AEGIS_WORKFLOW_HTTP_TIMEOUT_MS: ${AEGIS_WORKFLOW_HTTP_TIMEOUT_MS:-4000}
+      AEGIS_DELIVERY_MODE: ${AEGIS_DELIVERY_MODE:-mock}
+      AEGIS_DELIVERY_HTTP_BASE_URL: ${AEGIS_DELIVERY_HTTP_BASE_URL:-}
+      AEGIS_DELIVERY_HTTP_PATH: ${AEGIS_DELIVERY_HTTP_PATH:-/publish}
+      AEGIS_DELIVERY_HTTP_CHANNELS: ${AEGIS_DELIVERY_HTTP_CHANNELS:-sms,broadcast}
+      AEGIS_DELIVERY_HTTP_ALLOWED_HOSTS: ${AEGIS_DELIVERY_HTTP_ALLOWED_HOSTS:-}
+      AEGIS_DELIVERY_HTTP_TIMEOUT_MS: ${AEGIS_DELIVERY_HTTP_TIMEOUT_MS:-5000}
+      # 凭据只经 .env 进来、只进请求头：状态面与日志一律脱敏为 scheme://host
+      AEGIS_DELIVERY_HTTP_TOKEN: ${AEGIS_DELIVERY_HTTP_TOKEN:-}
+      # 语义交互与人工上报（批次 B/C）：助手关掉就是路由不存在；两条增强腿可单独摘除做标定对照
+      AEGIS_ASSISTANT_ENABLED: ${AEGIS_ASSISTANT_ENABLED:-true}
+      AEGIS_ASSISTANT_SESSION_TTL_SECONDS: ${AEGIS_ASSISTANT_SESSION_TTL_SECONDS:-1800}
+      AEGIS_REPORT_REVIEW_CONFIDENCE: ${AEGIS_REPORT_REVIEW_CONFIDENCE:-0.6}
+      AEGIS_REPORT_LLM_LEG: ${AEGIS_REPORT_LLM_LEG:-true}
+      AEGIS_REPORT_EVIDENCE_LEG: ${AEGIS_REPORT_EVIDENCE_LEG:-true}
+      # 端点走 OTel 官方环境变量。只在 observability profile 关闭时留空即可：
+      # 跨度改为只记本地，业务链路不受影响（先起 observability 再起 app 就能拿到全量证据链）。
+      OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: ${OTEL_ENDPOINT:-}
+      AEGIS_HTTP_PORT: "8000"
+    ports:
+      - "8000:8000"
+    volumes:
+      # 检索权重只读挂载（~1.1GB，不烧进镜像）：由仓库根 scripts/fetch_retrieval_models.py 预置
+      - ../backend/data/models:/models:ro
+    depends_on:
+      nats:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+    profiles: ["app"]
+
+volumes:
+  nats_data:
+  pg_data:
+  neo4j_data:
+  minio_data:
+  redis_data:
+  emqx_data:
+  prometheus_data:
+  alertmanager_data:

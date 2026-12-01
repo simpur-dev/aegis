@@ -1,0 +1,80 @@
+* [33m7e44dd3[m[33m ([m[1;36mHEAD[m[33m -> [m[1;32mtest[m[33m, [m[1;31morigin/main[m[33m, [m[1;31morigin/HEAD[m[33m)[m feat: 更新高德地图、数据工作台和值班体验
+* [33m708f34e[m[33m ([m[1;32mmain[m[33m)[m feat(frontend): 统一导航、告警入口与页面光影
+* [33m7bbc410[m feat(frontend): 更新一张图天气、流程编排与指标量测
+* [33m222c74e[m feat(frontend): 改版告警与任务页面
+* [33mcd5af77[m feat(frontend): 更新态势总览、子系统状态和雨量回放
+* [33m01d0ee6[m fix: 改进值班席位确认和告警计数
+* [33mc58bf57[m docs: 链接降水原始数据下载
+* [33md65e933[m[33m ([m[1;33mtag: [m[1;33muntagged-ca2d5f79f00a2e89747e[m[33m, [m[1;33mtag: [m[1;33mchm-pre-v2-2020-2024[m[33m)[m data: 发布吉隆历史降水回放数据
+* [33mf5b6abc[m feat: 完善值班界面、数据处理与吉隆天气地图
+* [33m7e7ea89[m refactor(frontend): 梳理值班入口与流程运行界面
+*   [33mfbccb2b[m merge: 整合前端改版与主线离线地图
+[32m|[m[33m\[m  
+[32m|[m * [33m506749a[m[33m ([m[1;31morigin/codex/frontend-workflow[m[33m)[m feat(frontend): 优化值班界面与流程编排
+* [33m|[m [33m212b998[m[33m ([m[1;31morigin/test[m[33m)[m feat(dashboard): 态势总览 UI 细节精修（导航/指标/地图标记/智能体/底部卡）
+* [33m|[m [33m4aacc22[m feat(ui): 深蓝指挥中心主题 + 态势总览布局重构 + 静态地形资产
+[33m|[m[33m/[m  
+* [33mfd1bdc3[m docs: 本批门禁/复检/真机复验取证 + 用例格式
+* [33ma15af5b[m docs: 修正回放实测数字与结论（单日否决 / 7 日累计部分成立）+ 架构段落同步
+* [33m4fbba77[m feat(scripts): 回放评测器加累计窗口与留出检查（单日否决不等于数据没用）
+* [33m1d1ff1a[m fix(scripts): 回放标签两处 bug + 画像聚合口径（隐患点/陈旧覆盖/合并源）
+* [33m676bf98[m feat(assistant): 多轮灾种承接 + history.query + 意图上下文闸 + 润色缓存
+* [33mb049493[m fix(assess): 历史画像块改读 site_profile（观测裁剪不再吃掉先验）+ 季节措辞只陈述事实
+* [33m1a06427[m docs: 历史画像覆盖度如实报（3/88 区划可过因子门控，其余仅先验）
+* [33mc10d56b[m docs(architecture): 数据集→决策链路径与标定边界
+* [33ma0b7d0a[m feat(assistant): 多轮承接上文灾种——省略灾种的追问不再退化成通用预案
+* [33m759c49f[m docs: 决策质量优化批次——数据集进决策链、阈值标定实测否决、时延实测
+* [33mf2977b6[m perf(assistant): 润色缓存——同一事实重复问 1245ms → 4ms（300×）
+* [33mb040055[m fix(decision): 历史画像改为按区划合并——修覆盖普查属性导致的连锁降级
+* [33m3ef7713[m feat(decision): 数据集驱动研判先验 + 助手历史画像问答 + 准确率回放评测
+* [33m5d48651[m fix(agents): 真机联测抓漏——部署形态 explain 崩溃 + 执行异常留栈
+* [33m1278b25[m fix(agents): 审查轮2 复检收尾——p50 缓存冻结、shield 收尾、残留出口
+* [33mba4a64b[m docs: 智能体后端优化批次（研判 p50 2.3×）——REPORT 批次小节
+* [33m88d03b7[m fix(precip): skip_existing 的判据改为结构完整（h5py 可打开）
+* [33m39d5b50[m fix(agents): 智能体后端审查轮1——内核并发、助手审计/幂等/频控契约
+* [33mdf378d7[m perf+fix(agents): 灾种六体性能与并发批次——研判 p50 4.06→1.77ms（2.3×）
+* [33m66d854f[m docs: 首份真实派生表（2020-2021，2193 行）——CHM_PRE 派生链闭合
+* [33m6c5f291[m fix(assistant): 审查轮2 收尾——直建动作同享写频控；metrics_report 死条件
+* [33m532ff20[m fix(workflow): 审查轮2——核签绕过、并列核签终态误判、席位闸补全
+* [33mb0bc531[m fix(agents): 审查轮2——覆盖率门控 I 组、熔断试探泄漏、路由变体整组替换
+* [33m36a5c68[m fix(services): 审查轮1.5——席位闸、广播抑制、逐收件人隔离、会话簿记
+* [33mc593e56[m fix(core): 审查轮1——研判命中上限、遥测时间窗、孤儿淘汰、发布隔离
+* [33md06bdf8[m feat(calib): 证据包落库导出——校准的输入侧打通
+* [33mec0048a[m feat(precip): 站点表生成（Wikidata CC0 县域代理点）+ archive 日期越界自收敛
+* [33m2d499c6[m fix(precip): daily 分组缺 --years 时报错指向年份而不是文件清单
+* [33md7ea06e[m feat(calib): 因子权重校准骨架——真值区分度法 + not_measured 诚实出口
+* [33m36e2c5b[m feat(precip): Open-Meteo 小时降水腿——因子引擎的 rainfall_mm_h 第一次有真实源
+* [33m55c9cc5[m test(hypothesis): 样本数唯一出口 tests/hypothesis_depth.py + CI 封顶 20
+* [33mebc6422[m feat(data): 收 GLOF DB V3.1 全球冰湖溃决事件库（CC BY 4.0，3151 条）
+* [33m0efb425[m docs: 数据处理提质与门禁提速批次实测（REPORT / 看板 / 架构 / 许可证）
+* [33me9031f8[m test(gate): 门禁 xdist 并行 + e2e 段预算注入 + slow 标记（419s → 60–70s）
+* [33m6c66f25[m perf(assess): 遥测窗口查询走 region 索引 + 证据构建单趟化 + 权重预计算
+* [33m00c6144[m refactor(data): 统一信封改为 pydantic 写入时校验（形状错在 refresh 当场失败）
+* [33m903acd4[m feat(data): 收 PANGAEA 全球泥石流规模目录 + 数据摄取改用 polars/pandera
+* [33m61e32fd[m refactor(data): TPDC 的 SHP/DBF 读取改用 pyshp（删手写 struct 解析器）
+* [33me60f72b[m refactor(data): 表格读取改用 python-calamine（替换手搓 xlsx.py）
+* [33md87c1c4[m refactor(data): 降水派生改用 xarray + 修 CF 时间单位 bug（[data] extra）
+* [33m70d50ba[m docs: 触发因子（降雨）线收口 — REPORT 实测 + AGENT_PROGRESS 状态 + 目录索引
+* [33me0b7892[m feat(integrations): 演练腿默认关 + 外部逐日降水腿（第一个真实雨量来源）
+* [33mb175c14[m fix(assess): 派生量纲收口 + 上报读数进证据包 + 因子目录单一真源
+* [33m82f2729[m feat(ui): 按用户裁决恢复雾底与 KPI 协同球
+* [33m2dcec21[m feat(ui): 值班台视觉与智能助手体验升级
+* [33m5509626[m docs: 校准现行文档的过时表述（对照代码逐条核实，2026-11-17）
+* [33m3fa78b1[m feat(data): 外部公开数据目录统一内核 + 五套数据集
+* [33mdd5b576[m feat(assistant): 问答框常驻底部+墨色单色边框；抽屉会话优先、告警/处置图标化按需展开
+* [33m84f1a65[m feat(assistant): 值班台布局与整页拉杆，修叠字/hover 写高/对比度三缺陷
+* [33mbf5f685[m feat(dashboard): 首屏面板可折叠与 KPI 条美化，滚动/拖动 rAF 合帧消空白帧
+* [33mdde6d6e[m docs: 更正外部数据准入规则（CC BY-NC 例外与商用限制）
+* [33m1d5b80e[m feat(data): 收录西藏公路地质灾害普查数据（CC BY-NC 4.0，隔离放置）
+* [33me180aa9[m docs: 记外部灾情数据目录（准入规则、两类数据目录的区别、进度看板）
+* [33m5dacb5a[m feat(data): 外部公开灾情数据目录（NASA GLC 中国/西藏子集）+ 可复跑校验门禁
+* [33ma56a857[m docs: README 与进度看板同步统一后的现状
+* [33m58c6348[m docs(agents): 记 ADR-0017 阶段 3（台账口径对齐与治理出口合并）
+* [33me48a476[m fix(hazards): 四处旧名兜底都记 deprecation 日志（旧名用没用现在看得见）
+* [33ma43083e[m feat(llm): 治理出口并入灾种台账（用量/成本/首过率不再缺席）
+* [33me18cf5a[m feat(hazards): 灾种台账口径对齐平台（真实 token、attempt 分轮、不合规改判 malformed）
+* [33m977da9c[m test(agents): 提示词版本门禁（正文指纹）+ 文档补完
+* [33m8d65f40[m refactor(hazards): 环境变量族改名 AEGIS_EXT_* → AEGIS_HAZARD_*（旧名兼容读取）
+* [33mc31caf2[m feat(hazards): D10 凭证贯通 + trace_id 跨线程通路
+* [33mbac0fcc[m refactor(hazards): 灾种 provider 改用共享熔断与共享台账，删掉第二份 llm_breaker
+* [33mdecbefc[m refactor(agent

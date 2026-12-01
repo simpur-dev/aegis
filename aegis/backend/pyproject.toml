@@ -1,0 +1,170 @@
+[project]
+name = "aegis-backend"
+version = "0.1.0"
+description = "AEGIS 山地灾害多智能体协同调控平台 — 后端（平台侧）/ Adaptive Emergency Geo-hazard Intelligence System"
+requires-python = ">=3.11"
+authors = [{ name = "AEGIS Project Team" }]
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.32",
+    "pydantic>=2.9",
+    "pydantic-settings>=2.5",
+    "nats-py>=2.8",
+    "httpx>=0.27",
+    "jsonschema>=4.23",
+    "prometheus-client>=0.20",
+    "orjson>=3.10",
+    "openai>=1.50",
+    # 可观测性是平台的考核面（SLA 证据链需可被第三方引用），不是可插拔装饰：
+    # 缺席时 aegis.observability 会退化成空操作，因此必须在基础依赖里声明，
+    # 让任何一次干净安装都真的带上 OTLP 导出能力。
+    "opentelemetry-api>=1.27",
+    "opentelemetry-sdk>=1.27",
+    "opentelemetry-exporter-otlp-proto-http>=1.27",
+]
+
+[project.optional-dependencies]
+perf = ["uvloop>=0.21; sys_platform != 'win32'", "locust>=2.30"]
+postgres = ["asyncpg>=0.30", "pgvector>=0.5"]
+analytics = ["clickhouse-connect>=1.9", "duckdb>=1.5"]
+edge = ["eclipse-zenoh>=1.10"]
+retrieval = ["onnxruntime>=1.30", "tokenizers>=0.21", "numpy>=1.26"]
+iot = ["aiomqtt>=2.2"]
+graph = ["neo4j>=5.26", "graphiti-core>=0.30"]
+objectstore = ["minio>=7.2"]
+# 外部降水派生（`scripts/derive_precip_station_daily.py`）：读 CHM_PRE V2 的 NetCDF-4/HDF5。
+# **只在离线派生时用**：平台本身只读派生出来的 CSV，不读原件——所以这条 extra
+# 不进生产镜像（生产镜像不需要 h5py），CI 装它是为了让派生逻辑有用例守着。
+precip = ["h5py>=3.10"]
+# 离线数据链提质（`scripts/derive_precip_station_daily.py` + `scripts/external_data/*`）：
+# xarray 读 NetCDF-4/CF-time、calamine 读 xlsx/ods、pyshp 读 shapefile+DBF、
+# polars 严格类型 CSV/TSV、pandera dataframe schema 门禁。
+# **只在离线取件/派生时用**：生产镜像只读派生产物（CSV/JSONL），不读原件——
+# 所以这条 extra 不进生产镜像，CI 装它让派生逻辑有用例守着（与 [precip] 同构，
+# xarray 的 h5netcdf 后端会带上 h5py，[precip] 保留以兼容既有安装命令）。
+# 注：**不装 dbfread**——它只吃文件路径不吃内存流，会逼出临时文件与 Windows 句柄锁；
+# pyshp 的 `records()` 已能直接读 DBF（含 GB18030 列名），一个库读齐 SHP+DBF。
+data = [
+    "xarray>=2024.1",
+    "h5netcdf>=1.3",
+    "python-calamine>=0.2",
+    "pyshp>=2.3",
+    "polars>=1.0",
+    "pandera>=0.20",
+]
+# 灾种闭环模块（`aegis.agents.hazards`，2026-11-09 并入自 hazard-landslide-agent）：
+# LangGraph 图编排 + OpenAI 兼容客户端 + 结构化输出。**可选腿**：没装这层时灾种那六个本体
+# 装配不上（平台如实留痕跳过），平台自建五段内环不受影响。
+agents = [
+    "langgraph>=0.2",
+    # langgraph 1.x 把 SQLite checkpoint 拆成了独立包（`langgraph.checkpoint.sqlite` 不再随主包提供），
+    # 而外部模块的 Manager 断点恢复正用它。装主包不带它 → 4 条 checkpoint 用例在 import 期就红。
+    "langgraph-checkpoint-sqlite>=2.0",
+    "langchain-core>=0.3",
+    "langchain-openai>=0.2",
+]
+# MCP 工具层（§4.2 / R3）：可选腿。没装这层时平台一律退回 REST 兼容面，语义不变——
+# 装不装只改变 /api/v1/integrations 里 `mcp` 那一行的 driver，不改变任何一条链路。
+mcp = ["mcp>=2.3"]
+dev = [
+    "pytest>=8.3",
+    "pytest-asyncio>=0.24",
+    # 并行跑门禁：4393 条测试单进程约 7 分钟，其中 70% 时间集中在 11% 的用例上；
+    # `-n auto` 后按 CPU 核数分片（真端口用例都用 bind(0)，无抢号窗口）。
+    "pytest-xdist>=3.6",
+    # 覆盖率只用于新增 workflow 模块（CI 里显式给 --cov 目标），不改变全仓既有 pytest 口径。
+    "pytest-cov>=5.0",
+    "ruff>=0.7",
+    "mypy>=1.13",
+    "hypothesis>=6.168",
+    "schemathesis>=4.28",
+    # 告警链路与 compose 的一致性用例要真解析 YAML（规则文件/抓取配置/分发路由都是 YAML）
+    "PyYAML>=6.0",
+]
+seekdb = [
+    "pymysql>=1.1",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/aegis"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+# 脚本层（scripts/）里住着有判定逻辑的量测出口（metrics_report / load_curve），它们的用例要直接 import。
+# 不写这行，那些用例会在收集阶段 ModuleNotFoundError——整场 pytest 直接中断，而不是跳过那一个文件。
+pythonpath = ["."]
+addopts = "-q --strict-markers -n auto --dist loadgroup"
+markers = [
+    "contract: 契约一致性测试（Agent 接入规范门禁）",
+    "e2e: 端到端链路测试（含时延量测）",
+    "nats: 需要真实 NATS JetStream 服务的集成测试",
+    "slow: 耗时较长的测试",
+]
+
+[tool.ruff]
+line-length = 140
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "C4", "SIM", "RUF"]
+# 本项目文档与注释以简体中文为主：中文全角标点不应被视为歧义字符（RUF001/002/003）
+ignore = ["B008", "RUF001", "RUF002", "RUF003"]
+
+[tool.ruff.lint.per-file-ignores]
+# 外部交付的智能体模块（并入自 hazard-landslide-agent，2026-11-09）：三条**纯风格**规则放行，
+# 目的是把"改动面"限制在必要处（尽量不动她的代码），而不是降低质量门禁。
+#   RUF012 —— 可变类属性未标 ClassVar（她的 State/TypedDict 风格）；
+#   RUF013 —— 隐式 Optional（`x: dict = None`，她的"这键可能没有"语义）；
+#   SIM105 —— try/except/pass（她的确定性兜底写法）。
+# **缺陷类规则一条不放行**：F（未使用/重定义）、E/W（行宽与空白）、B（bugbear）、
+# C4（冗余推导）、RUF 其余规则、SIM 其余规则照常生效。
+# 另有一条独立门禁守"灾种模块不许直连数据库"（见 tests/unit/test_hazards_boundaries.py）。
+"src/aegis/agents/hazards/**" = ["RUF012", "SIM105"]
+# 迁入的外部测试用同一组口径（它们进本仓 CI，门禁就该一样）。
+"tests/unit/agents/hazards/**" = ["RUF012", "SIM105"]
+
+[tool.mypy]
+# 按 3.12 语法解析：clickhouse-connect 的传递依赖 numpy 的 .pyi 使用了 `type X = ...`（3.12+ 语法），
+# 以 3.11 口径会在解析第三方存根时就报语法错、连带阻断对自有代码的检查。
+# 运行时的 3.11 下限仍由 requires-python 与 ruff 的 target-version=py311 守住，两者分工不同。
+python_version = "3.12"
+warn_unused_ignores = true
+disallow_untyped_defs = false
+ignore_missing_imports = true
+
+# 新增 workflow 文档/草稿/发布/预览/变量/端口层从严，不改全仓历史口径。
+[[tool.mypy.overrides]]
+module = [
+  "aegis.workflow.documents",
+  "aegis.workflow.drafts",
+  "aegis.workflow.publishing",
+  "aegis.workflow.errors",
+  "aegis.workflow.store",
+  "aegis.workflow.preview",
+  "aegis.workflow.variables",
+  "aegis.workflow.ports",
+  "aegis.api.workflow.*",
+]
+disallow_untyped_defs = true
+warn_return_any = true
+no_implicit_optional = true
+
+# 外部交付的智能体模块（并入自 hazard-landslide-agent，2026-11-09）：**精确到错误码**地豁免，
+# 不是整模块 ignore_errors —— 下面这些错误码全部来自"她的代码用松散的 `dict` 注解"与
+# "langgraph 1.x 的泛型收紧"，不是真缺陷；真缺陷类（name-defined / return-value / call-arg /
+# assignment / attr-defined 之外的语法与契约错误）照常会被抓到。
+#   type-var   —— langgraph 的 `add_node` 要求节点入参类型与 State 一致，她的节点签名是 `(state: dict)`；
+#   arg-type   —— 同源（TypedDict 与 dict 参数互传）；
+#   attr-defined / index / operator —— `dict` 无参数注解导致值被推成 `object`；
+#   union-attr —— `sys.stdout` 的静态类型是 TextIO，`reconfigure` 是 TextIOWrapper 的方法；
+#   abstract   —— 仿真模型的抽象基类在测试替身里被直接实例化。
+# 记录在案：这不是"降低质量"，而是把外部交付代码的类型债**记在明处**而不是混进全仓口径。
+[[tool.mypy.overrides]]
+module = ["aegis.agents.hazards.*"]
+disable_error_code = ["type-var", "arg-type", "attr-defined", "index", "operator", "union-attr", "abstract"]

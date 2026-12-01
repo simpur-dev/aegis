@@ -1,0 +1,53 @@
+/* 数据处理与智能助手的页头和内容面板共用光影。 */
+.data-workspace-content {
+  --data-gap: 14px;
+  --data-column-gap: 16px;
+  --data-ice: var(--aeg-color-overview-accent);
+  --data-edge: var(--aeg-color-border);
+  --data-inset: var(--aeg-color-sunken);
+  min-width: 0;
+}
+
+:is(.data-workspace-panel, .workspace-surface) {
+  position: relative;
+  isolation: isolate;
+  min-width: 0;
+  border: 1px solid var(--aeg-color-border-surface);
+  border-radius: 15px;
+  background: var(--aeg-color-card);
+  box-shadow: var(--aeg-shadow-sm);
+}
+
+html[data-theme='dark'] .data-workspace-content {
+  --data-edge: color-mix(in srgb, var(--data-ice) 54%, var(--aeg-color-command-line));
+  --data-inset: color-mix(in srgb, var(--aeg-color-command-deep) 93%, var(--aeg-color-command-panel));
+}
+
+html[data-theme='dark'] :is(.data-workspace-panel, .workspace-surface) {
+  --data-panel-tint: var(--data-highlight-color, var(--aeg-color-overview-accent));
+  border-color: color-mix(in srgb, var(--data-panel-tint) 24%, var(--aeg-color-border-surface));
+  background:
+    radial-gradient(ellipse 67% 63% at var(--data-highlight-position, 38%) -10%, color-mix(in srgb, var(--data-panel-tint) 12%, transparent), transparent 73%),
+    var(--aeg-color-overview-panel);
+  box-shadow: var(--aeg-shadow-sm);
+}
+
+html[data-theme='dark'] :is(.data-workspace-panel, .workspace-surface)::before {
+  position: absolute;
+  inset: -1px;
+  border-radius: inherit;
+  padding: 1px;
+  background:
+    radial-gradient(ellipse 35% 100% at var(--data-highlight-position, 38%) 0%, color-mix(in srgb, var(--data-panel-tint) 44%, var(--aeg-color-border-surface)), transparent 74%);
+  mask: linear-gradient(black 0 0) content-box, linear-gradient(black 0 0);
+  mask-composite: exclude;
+  pointer-events: none;
+  content: '';
+}
+
+@media (max-width: 720px) {
+  .data-workspace-content {
+    --data-gap: 12px;
+    --data-column-gap: 12px;
+  }
+}

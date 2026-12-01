@@ -1,0 +1,577 @@
+/*
+ * AEGIS 视觉基座（阶段 1：令牌驱动、双主题）。
+ *
+ * 这一份只读令牌，不写颜色。真源在 `src/theme/tokens.ts`，由 `src/theme/vars.ts` 在
+ * `app.mount()` 之前注入成 `--aeg-*`（所以首屏就有变量可解析，不闪白），深色主题走
+ * `html[data-theme='dark']` 同一批槽位的另一组值。**这里出现一个 hex 就是一个换肤破绽**：
+ * 令牌换了、这里没换，切到深色就是"antd 变深、基座仍浅"的白底补丁。
+ * `src/uiTheme.spec.ts` 用棘轮数着这里的字面色，只许减不许增。
+ *
+ * 选择器统一加 `body` 前缀：antd 的样式是运行时 cssinjs 注入的，后注入且同权重时会压过
+ * 静态 CSS，前缀用来稳住权重。
+ *
+ * 与上一版（对标 NexusMind 的玻璃拟态那一版）的四处口径变更，都是"去掉没有功能目的的装饰"：
+ * 1. 卡片不再半透白 + `backdrop-filter`：换成不透明 `card` 底色 + 一档投影 + 细描边。
+ *    模糊在 Cesium/ECharts 之上还会造成真实的重绘代价，而它换来的只是"看起来透"。
+ * 2. 卡头标题下那道渐变细线、标题前的 ◆ 删除——它们不表达任何状态或层级。
+ * 3. 主按钮由渐变蓝 + 蓝雾投影改为实心 `brand`，悬停往深走（对比度判据没变：白字仍 ≥4.5:1）。
+ * 4. 滚动条由蓝渐变改中性描边色，只有悬停才提亮；位置指示不该抢内容的注意力。
+ *
+ * 保留的"看起来像装饰但有名分"的两处：卡片入场 `aegis-rise-in`（一次性，且 reduce 下关）、
+ * `.tip-list` 的 → 项目符号（替掉 `list-style`，中文长行不用回头重读；上一批是为可读性加的）。
+ */
+
+/* —— 页面基座 —— */
+body {
+  margin: 0;
+  background: var(--aeg-color-page);
+  color: var(--aeg-color-text);
+  font-family: var(--aeg-font-sans);
+  font-size: var(--aeg-font-base);
+  line-height: var(--aeg-lh-normal);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  /* 原生控件（勾选/单选）跟着主色走，不留浏览器默认蓝 */
+  accent-color: var(--aeg-color-brand);
+}
+
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  border-radius: var(--aeg-radius-pill);
+  background: var(--aeg-color-border-strong);
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--aeg-color-text-muted);
+}
+/* Firefox 不认 ::-webkit-scrollbar-* */
+html {
+  scrollbar-width: thin;
+  scrollbar-color: var(--aeg-color-border-strong) transparent;
+}
+
+/* —— 卡片：白卡 + 细描边 + 微妙投影（Arco/Linear 那一档，不是玻璃）——
+     悬停只加深投影与描边，不再 translateY：卡片里常嵌表格与地图，位移会让浮层锚点抖一下。 */
+body .ant-card {
+  border: 1px solid var(--aeg-color-border-surface);
+  border-radius: var(--aeg-radius-lg);
+  background: var(--aeg-color-card);
+  box-shadow: var(--aeg-shadow-sm);
+  transition:
+    box-shadow var(--aeg-motion-base) ease,
+    border-color var(--aeg-motion-base) ease;
+}
+html:where([data-theme='dark']) body .ant-card {
+  background: var(--aeg-color-overview-panel);
+}
+body .ant-card-hoverable:hover {
+  border-color: color-mix(in srgb, var(--aeg-color-brand-hover) 32%, var(--aeg-color-border-surface));
+  box-shadow: var(--aeg-shadow-md);
+}
+
+/* 工作页的卡面和窄屏列表共用同一套层级。记录面保留实底，方便快速读数。 */
+body .ant-card.ops-surface {
+  min-width: 0;
+  border-radius: var(--aeg-radius-xl);
+  background: var(--aeg-color-overview-panel);
+  box-shadow: var(--aeg-shadow-sm);
+}
+.ops-filters {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 156px), 1fr));
+  align-items: end;
+  gap: var(--aeg-space-s3);
+  min-width: 0;
+}
+.ops-filters__field {
+  display: grid;
+  gap: var(--aeg-space-s1);
+  min-width: 0;
+  font-size: var(--aeg-font-sm);
+  color: var(--aeg-color-text-secondary);
+}
+.ops-filters__field > :is(.ant-select, .ant-input, .ant-input-affix-wrapper, .ant-input-number) {
+  width: 100%;
+  min-width: 0;
+}
+.ops-list {
+  display: grid;
+  gap: var(--aeg-space-s2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.ops-record {
+  padding: var(--aeg-space-s3);
+  border: 1px solid var(--aeg-color-border);
+  border-radius: var(--aeg-radius-lg);
+  background: var(--aeg-color-overview-tile);
+  color: var(--aeg-color-text);
+  overflow-wrap: anywhere;
+}
+.ops-record__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--aeg-space-s2);
+  margin-bottom: var(--aeg-space-s1);
+  font-weight: var(--aeg-weight-semibold);
+}
+.ops-record__meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--aeg-space-s1) var(--aeg-space-s2);
+  color: var(--aeg-color-text-secondary);
+  font-size: var(--aeg-font-sm);
+}
+.ops-record__meta time {
+  font-variant-numeric: tabular-nums;
+}
+
+/* —— 卡头：一条实色分隔线就够，渐变细线与 ◆ 已退役 —— */
+body .ant-card-head {
+  border-bottom: 1px solid var(--aeg-color-border-subtle);
+}
+
+/* —— 表头柔和底色 + 数字列等宽对齐 —— */
+body .ant-table-thead > tr > th {
+  background: var(--aeg-color-alter);
+}
+body .ant-table-thead > tr > th::before {
+  background-color: transparent;
+}
+body .ant-table td {
+  font-variant-numeric: tabular-nums;
+}
+body .ant-statistic-content {
+  font-variant-numeric: tabular-nums;
+}
+
+/* —— 标签：三件套换成令牌三件套（底 / 描边 / 字）——
+   上一版是"12% 雾底 + 同色描边 + 压深字"，六个色相写死在这里。现在四档色调各一组
+   `--aeg-tag-*`，两主题各一套，且**每一组都是实色**（不是 alpha），对比度在令牌层就能算死：
+   浅底 5.66–7.63:1、深底 8.60–9.38:1，全部过 AA（探针 E:\tmp\tag-contrast-probe.mjs）。 */
+body .ant-tag {
+  border-width: 1px;
+  border-style: solid;
+  border-radius: var(--aeg-radius-pill);
+  padding: 1px 10px;
+  font-size: var(--aeg-font-sm);
+  font-weight: var(--aeg-weight-semibold);
+}
+body .ant-tag-green,
+body .ant-tag-success {
+  background: var(--aeg-tag-green-bg);
+  border-color: var(--aeg-tag-green-line);
+  color: var(--aeg-tag-green-text);
+}
+body .ant-tag-orange,
+body .ant-tag-gold,
+body .ant-tag-warning {
+  background: var(--aeg-tag-orange-bg);
+  border-color: var(--aeg-tag-orange-line);
+  color: var(--aeg-tag-orange-text);
+}
+body .ant-tag-blue,
+body .ant-tag-processing {
+  background: var(--aeg-tag-blue-bg);
+  border-color: var(--aeg-tag-blue-line);
+  color: var(--aeg-tag-blue-text);
+}
+body .ant-tag-red,
+body .ant-tag-error {
+  background: var(--aeg-tag-red-bg);
+  border-color: var(--aeg-tag-red-line);
+  color: var(--aeg-tag-red-text);
+}
+
+/* 分页里那个"•••"与前后箭头是跳页入口，antd 给的是 25% 黑（真机 1.83:1），提到正文灰。
+   选择器要压过 antd 运行时注入的那条：它带 css- 哈希类（四级 class），所以这里也得到四级。 */
+body .ant-pagination .ant-pagination-item-link,
+body .ant-pagination .ant-pagination-item-link .ant-pagination-item-container .ant-pagination-item-ellipsis {
+  color: var(--aeg-color-text-secondary);
+}
+/* 页码本身也一样：antd 给当前页的是主色系链接（深色主题下真机量到 #3572D4 压深蓝黑卡底 3.74:1），
+   统一走 `brand-hover`——浅色那档是压深的 #1D4ED8（白底 8.6:1），深色那档是提亮的 #60A5FA（暗底 6.6:1）。 */
+body .ant-pagination .ant-pagination-item a {
+  color: var(--aeg-color-text-secondary);
+}
+body .ant-pagination .ant-pagination-item-active a {
+  color: var(--aeg-color-brand-hover);
+}
+
+/* —— 按钮：实心主色，悬停/按下往深走 ——
+   悬停**变深不是变亮**：主按钮的字是 14px/400 要 4.5:1，浅一档（#3b82f6）白字只有 3.68:1。
+   深色主题下 `brand` 是提亮的 #3B82F6，配的hover/active 与文字槽（`text-inverse`）都换向，
+   这一段两主题都成立——具体数值由 `tokens.spec.ts` 的 AA 判据现算现验。 */
+body .ant-btn.ant-btn-primary:not(:disabled):not(.ant-btn-disabled) {
+  background: var(--aeg-color-brand);
+  border-color: var(--aeg-color-brand);
+  /* 字色必须自己写，不能留给 antd 的 `colorTextLightSolid`（那一枚恒是白）：
+     深色主题的主色是提亮过的 #3B82F6，白字压上去只有 3.68:1（真机 @1440 助手页"发送"量到的），
+     换成 `text-inverse`（深色=深蓝黑 #0B1220）之后 5.09:1；浅色主题它仍是白，5.17:1。 */
+  color: var(--aeg-color-text-inverse);
+  box-shadow: none;
+}
+body .ant-btn.ant-btn-primary:not(:disabled):not(.ant-btn-disabled):hover {
+  background: var(--aeg-color-brand-hover);
+  border-color: var(--aeg-color-brand-hover);
+}
+body .ant-btn.ant-btn-primary:not(:disabled):not(.ant-btn-disabled):active {
+  background: var(--aeg-color-brand-active);
+  border-color: var(--aeg-color-brand-active);
+}
+/* 次级按钮：底色不动，描边与字给主色 */
+body .ant-btn-default:not(:disabled):hover {
+  background: var(--aeg-color-brand-soft);
+  border-color: var(--aeg-color-brand-line);
+  color: var(--aeg-color-brand-hover);
+}
+
+/* —— 焦点环：两层（内层用卡片底色把环与控件隔开，外层主色）——
+   上一版顺手写了 `border-radius: 8px`，那会在获得焦点的一刻改掉控件自己的形状；
+   环应该跟着元素的圆角走，所以这里只画环不改形状。 */
+body :focus-visible {
+  outline: none;
+  box-shadow:
+    0 0 0 2px var(--aeg-color-card),
+    0 0 0 4px var(--aeg-color-brand-line);
+}
+body .ant-input:focus-visible,
+body .ant-select-focused .ant-select-selector,
+body .ant-btn:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 4px var(--aeg-color-brand-soft);
+}
+
+/* —— 空态：图形 + 一句话 + 一个出口 ——
+   antd 的 a-empty 只给一张灰图和一行字，值班员看完不知道下一步去哪。
+   底色走 `alter`（浅主题近白、深主题深蓝），图标底走主色雾 + 主色字，两主题都成立。 */
+body .empty-hero {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+  padding: 18px 20px;
+  border: 1px solid var(--aeg-color-border);
+  border-radius: var(--aeg-radius-lg);
+  background: var(--aeg-color-alter);
+  text-align: left;
+}
+body .empty-hero__icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 48px;
+  height: 48px;
+  min-width: 48px;
+  border-radius: var(--aeg-radius-md);
+  background: var(--aeg-color-brand-soft);
+  color: var(--aeg-color-brand);
+  font-size: var(--aeg-font-lg);
+}
+body .empty-hero__title {
+  margin-bottom: 6px;
+  font-size: var(--aeg-font-md);
+  font-weight: var(--aeg-weight-bold);
+  color: var(--aeg-color-text);
+}
+body .empty-hero__desc {
+  font-size: var(--aeg-font-base);
+  line-height: var(--aeg-lh-normal);
+  color: var(--aeg-color-text-secondary);
+}
+body .empty-hero__action {
+  display: inline-flex;
+  align-items: center;
+  min-height: 32px;
+  margin-top: 8px;
+  font-size: var(--aeg-font-sm);
+  font-weight: var(--aeg-weight-semibold);
+  /* 这枚链接挂在 `alter` 面上（不是卡片白），深色主题下 brand(#3B82F6) 压 alter(#13203A) 只有 4.41:1，
+     12px/600 要 4.5:1。取 brand-hover：浅档 #1D4ED8 / 深档 #60A5FA，两档都在 6:1 以上。 */
+  color: var(--aeg-color-brand-hover);
+}
+body .empty-hero__action:hover {
+  text-decoration: underline;
+}
+/* 窄屏：空态出口整行成按钮。真机量到 390px 下链接被挤成 23px 宽、一字一行竖排。 */
+@media (max-width: 640px) {
+  body .empty-hero__action {
+    display: flex;
+    width: 100%;
+    justify-content: center;
+    border: 1px solid var(--aeg-color-border);
+    border-radius: var(--aeg-radius-pill);
+    background: var(--aeg-color-card);
+    text-decoration: none;
+  }
+}
+
+/* —— 态势总览三块空态的「紧凑档」+ 实心动作按钮 ——
+   只挂在新增的 `--compact` / `__cta` 两个类上：监测页、预警页用的是基类，
+   基类一行没动，所以那两页的空态高度与蓝字链接保持原样（提示词 §3 的方案甲）。 */
+body .empty-hero--compact {
+  gap: 12px;
+  padding: 12px 16px;
+}
+body .empty-hero--compact .empty-hero__icon {
+  width: 40px;
+  height: 40px;
+  min-width: 40px;
+  font-size: var(--aeg-font-md);
+}
+body .empty-hero--compact .empty-hero__title {
+  margin-bottom: 4px;
+}
+/* 描述降到 sm(12px)：11px 中文在深色底上太紧，12px 是"还能一眼读完"的底线 */
+body .empty-hero--compact .empty-hero__desc {
+  font-size: var(--aeg-font-sm);
+  line-height: var(--aeg-lh-normal);
+}
+body .empty-hero__cta {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 32px;
+  margin-top: 8px;
+  padding: 8px 16px;
+  border: none;
+  border-radius: var(--aeg-radius-pill);
+  background: var(--aeg-color-action-bg);
+  box-shadow: var(--aeg-shadow-sm);
+  color: var(--aeg-color-action-text);
+  font-size: var(--aeg-font-sm);
+  font-weight: var(--aeg-weight-semibold);
+  line-height: 1;
+  text-decoration: none;
+  white-space: nowrap;
+  transition: background-color var(--aeg-motion-base) ease;
+}
+body .empty-hero__cta:hover {
+  background: var(--aeg-color-action-bg-hover);
+  /* 基类那条 hover 下划线必须在这里显式关掉，否则按钮文字带下划线 */
+  text-decoration: none;
+}
+body .empty-hero__cta:active {
+  background: var(--aeg-color-action-bg-active);
+}
+body .empty-hero__cta:focus-visible {
+  outline: 2px solid var(--aeg-color-brand);
+  outline-offset: 2px;
+}
+
+/* "使用提示"式列表与 dashed 状态胶囊：指标页与助手页共用，所以放基座而不是页面里。 */
+body .tip-list {
+  margin: 4px 0 0;
+  padding: 0;
+  list-style: none;
+}
+body .tip-list li {
+  position: relative;
+  padding-left: 16px;
+  font-size: var(--aeg-font-sm);
+  line-height: 1.8;
+}
+body .tip-list li::before {
+  content: '→';
+  position: absolute;
+  left: 0;
+  color: var(--aeg-color-brand);
+  font-weight: var(--aeg-weight-bold);
+}
+/* "没量过 / 不在这台机器上"用虚线胶囊：实心色标签在界面上意味着"这是测出来的状态" */
+body .pill-dashed {
+  display: inline-block;
+  margin: 0 2px;
+  padding: 1px 8px;
+  border: 1px dashed var(--aeg-color-border-strong);
+  border-radius: var(--aeg-radius-pill);
+  background: transparent;
+  color: var(--aeg-color-text-secondary);
+  font-size: var(--aeg-font-sm);
+  font-weight: var(--aeg-weight-semibold);
+  letter-spacing: 0.04em;
+}
+
+/* —— 入场动效：一次性淡入上移 5px。
+     用 `backwards` 而不是 `both`：`both` 会把最后一帧的 transform 永久留在元素上，
+     那会让卡片一直充当 `position: fixed` 后代的包含块——一个入场动画不该改坐标系。 —— */
+@keyframes aegis-rise-in {
+  from {
+    opacity: 0;
+    transform: translateY(5px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+body .ant-card {
+  animation: aegis-rise-in var(--aeg-motion-slow) ease-out backwards;
+}
+
+/* —— 页头的数字托盘条目（`.page-head__stats` 里的 `.stat-cell`）——
+     阶段 1 后半·旧视觉停用：这两块原来叫"藏青横幅专用"，里面全是白/半透白字面量
+     （横幅底色不随主题翻，那些槽位会翻，翻了就是白字压白底——那是它存在的唯一理由）。
+     横幅退役后托盘落在 `--aeg-color-alter` 上，所以整块改读槽位：本文件从此没有一处字面色。
+     原来挂在横幅里的 `.ant-tag` / `.ant-btn` 深底特例（"暗底暗字 ratio=1.63"那批）一并删除：
+     页头是亮面，全局那套 `--aeg-tag-*` 与 `--aeg-color-brand` 规则直接成立。 */
+body .stat-cell {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 0 var(--aeg-space-s2);
+}
+body .stat-cell + .stat-cell {
+  border-left: 1px solid var(--aeg-color-border);
+}
+body .stat-cell .ant-statistic {
+  /* 标签在下、数字在上：读数时眼睛先抓大数，再找它是什么 */
+  display: flex;
+  flex-direction: column-reverse;
+  align-items: center;
+}
+body .stat-cell .ant-statistic-title {
+  margin: 2px 0 0;
+  font-size: var(--aeg-font-sm);
+  font-weight: var(--aeg-weight-semibold);
+  letter-spacing: 0.06em;
+  color: var(--aeg-color-text-secondary);
+}
+body .stat-cell .ant-statistic-content {
+  font-family: var(--aeg-font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: var(--aeg-font-xl);
+  font-weight: var(--aeg-weight-bold);
+  line-height: 1.1;
+  color: var(--aeg-color-text);
+}
+body .stat-cell .ant-statistic-content-suffix {
+  margin-left: var(--aeg-space-s1);
+  font-size: var(--aeg-font-xs);
+  font-weight: var(--aeg-weight-semibold);
+  color: var(--aeg-color-text-muted);
+}
+
+/* NexusMind 全站没有 prefers-reduced-motion（grep 零命中），这条是我们自己补的兜底：
+   前庭敏感的用户不该被强制看脉冲与抬升。
+   这里必须**逐条列出** src 里每一支 infinite 动画——漏一条就等于那条没写
+   （第二十六批真机量到的正是漏掉的页头徽标：七页全在 reduce 态继续无限循环。
+   那一支脉冲已随旧视觉退役，名单里也就没有它——门禁扫的是"还在跑的"，不是历史名单）。
+   源码门禁 src/uiTheme.spec.ts 会扫 src 里的 `animation: … infinite` 并逐条核对这张名单，
+   新增脉冲忘兜底先在单测红，不用等体检。 */
+@media (prefers-reduced-motion: reduce) {
+  body .ant-card,
+  .status-dot.live,
+  .agent__dot.is-live,
+  .ed-head__polling::before {
+    animation: none !important;
+  }
+  /* antd 自己那几支无限循环也在名单里：按钮加载态的 `loadingCircle`、Spin 的 `antRotate`/`antSpinMove`、
+     卡片加载用的 Skeleton 微光 `ant-skeleton-loading`。真机量到"减动效下 dashboard 还有 12 条在转"，
+     因为原先只列了我们自己写的三条。
+     **注意有两支挂在伪元素上**（`.anticon-spin::before` 与 `li::after`）——只写元素选择器等于没写，
+     这是同一批里第二次撞到（廿六批的 `.wf__polling::before` 就是伪元素）。
+     停的是转，不是这个指示本身：图标与骨架条仍摆在那儿（按钮同时是禁用态、字还在），
+     读的人照样知道"这一下还没完"——Grafana 的 `Spinner.tsx:47-48` 走的就是这个口径。 */
+  .anticon-spin,
+  .anticon-spin::before,
+  .ant-spin-dot,
+  .ant-spin-dot-item,
+  .ant-skeleton-title::after,
+  .ant-skeleton-paragraph > li::after,
+  .ant-skeleton-avatar::after,
+  .ant-skeleton-button::after,
+  .ant-progress-active .ant-progress-bg {
+    animation: none !important;
+  }
+}
+
+/* 「实例状态轮询中」此前是一句静止的文本——它说的恰恰是"此刻还在动"，
+   配一颗和顶栏事件流同款的脉冲点才对得上。
+   2026-10-23 编排页换成沉浸式编辑器之后，这句文本住在 `EditorHeader.vue` 的 `.ed-head__polling`，
+   旧的 `.wf__polling` 随那一版页头一起退役（选择器留在这儿等于没有：命不中任何元素）。 */
+.ed-head__polling {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.ed-head__polling::before {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--aeg-color-brand);
+  animation: aegis-status-pulse 1.5s infinite;
+  content: '';
+}
+@keyframes aegis-status-pulse {
+  50% {
+    opacity: 0.45;
+  }
+}
+
+/* —— 画布连线：库里默认是 1px 的浅灰 #b1b1b7，而 zoom 作用在整个变换层上——
+     真机打开那份 111 节点的定义，fit 落在 zoom=0.318，1px 只剩 **0.32 设备像素**，
+     线基本看不见；而"看全局"恰恰要缩到那一档。所以按 `--canvas-stroke-k`（1/zoom，封顶 3）补偿，
+     参照 n8n `CanvasEdge.vue:212` 的同一条做法。
+     颜色不在这里：连线按两端运行态取色是 `WorkflowEdge.vue` 的 `is-*` 档位，这里只钉粗细。 —— */
+.ed-canvas .vue-flow__edge-path {
+  stroke-width: calc(1.5px * var(--canvas-stroke-k, 1));
+  stroke-linecap: round;
+}
+
+/* —— 边中标签层（条件胶囊 + 中点 “+”）必须抬到节点卡之上。
+   真机量到 `.vue-flow__edge-labels` 的 z-index 是 auto，而库给每棵节点写内联 z-index
+   （普通 0、选中/拖动那棵 1000）——两颗竖着排的节点之间那个 “+” 正好落在上一棵卡的
+   "超时 5000 ms" 那行字下面，`document.elementFromPoint` 指到的是节点子树：
+   "在中间插一步"这条动线在默认布局下点不到。比库里给选中节点的 1000 再高一档。 —— */
+.ed-canvas .vue-flow__edge-labels {
+  z-index: 1001;
+}
+
+/* —— 画布浮层：@vue-flow 的 minimap 默认只有一个 `background-color:#fff`，controls 只有 2px 投影，
+     放进我们的画布里就是两块生硬的白方块（深色主题下更是一块发光的白板）。
+     统一成卡片族同一套语言：`elevated` 底 + 令牌描边 + md 圆角 + md 投影。 —— */
+.ed-canvas .vue-flow__minimap {
+  overflow: hidden;
+  border: 1px solid var(--aeg-color-border);
+  border-radius: var(--aeg-radius-md);
+  background: var(--aeg-color-elevated);
+  box-shadow: var(--aeg-shadow-md);
+}
+/* 空画布上这块"什么都没有的框"不画出来，但要留在 DOM 里——落点让位得量它的真实尺寸当禁落区，
+   否则第一颗贴着右下角落的节点会在落好之后被刚挂载的小地图盖住（`visibility:hidden` 仍占布局）。 */
+.ed-canvas .vue-flow__minimap.is-ghost {
+  visibility: hidden;
+}
+.ed-canvas .vue-flow__controls {
+  overflow: hidden;
+  border: 1px solid var(--aeg-color-border);
+  border-radius: var(--aeg-radius-md);
+  background: var(--aeg-color-elevated);
+  box-shadow: var(--aeg-shadow-md);
+}
+.ed-canvas .vue-flow__controls-button {
+  width: 22px;
+  height: 22px;
+  padding: 6px;
+  border-bottom: 1px solid var(--aeg-color-border);
+  background: transparent;
+  color: var(--aeg-color-text-secondary);
+  fill: currentColor;
+}
+.ed-canvas .vue-flow__controls-button:hover {
+  background: var(--aeg-color-brand-soft);
+}
+.ed-canvas .vue-flow__controls-button:last-child {
+  border-bottom: none;
+}
