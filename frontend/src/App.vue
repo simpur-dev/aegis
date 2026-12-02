@@ -1190,8 +1190,43 @@ html[data-theme='dark'] .is-command > .app-backdrop::after {
   background: linear-gradient(180deg, var(--aeg-color-command-deep), transparent 75%);
   opacity: 0.42;
 }
+html[data-theme='dark'] .is-dashboard {
+  --overview-masthead-height: 115px;
+  --overview-sky: var(--aeg-color-overview-accent);
+}
 html[data-theme='dark'] .is-dashboard > .app-backdrop {
   background: linear-gradient(165deg, var(--aeg-color-command-panel), var(--aeg-color-command-deep) 67%);
+}
+html[data-theme='dark'] .is-dashboard > .app-backdrop::before {
+  inset: 0 0 auto;
+  height: calc(var(--overview-masthead-height) + 70px);
+  background: var(--aeg-header-ridge) center calc(41% - 41px) / max(100%, 725px) auto no-repeat;
+  mask-image: linear-gradient(90deg, transparent 4%, black 22% 89%, transparent),
+    linear-gradient(180deg, black 45%, transparent 96%);
+  mask-composite: intersect;
+  filter: brightness(1.12);
+}
+html[data-theme='dark'] .is-dashboard > .app-backdrop::after {
+  background:
+    radial-gradient(ellipse 55% 175px at 53% var(--overview-masthead-height), color-mix(in srgb, var(--overview-sky) 10%, transparent), transparent 100%),
+    radial-gradient(ellipse at 24% 48%, color-mix(in srgb, var(--overview-sky) 8%, transparent), transparent 69%);
+  opacity: 1;
+}
+html[data-theme='dark'] .is-dashboard .topbar {
+  --nav-selected-edge: color-mix(in srgb, var(--overview-sky) 70%, transparent);
+  --nav-selected-face: radial-gradient(ellipse at 50% 110%, color-mix(in srgb, var(--overview-sky) 53%, transparent), transparent 85%),
+    linear-gradient(180deg, color-mix(in srgb, var(--overview-sky) 32%, var(--aeg-color-command-deep)), var(--aeg-color-command-deep) 73%);
+  --nav-selected-shadow: inset 0 1px 5px color-mix(in srgb, var(--overview-sky) 53%, transparent),
+    0 0 15px color-mix(in srgb, var(--overview-sky) 26%, transparent);
+  background: linear-gradient(180deg, color-mix(in srgb, var(--aeg-color-masthead-bg) 72%, transparent),
+    color-mix(in srgb, var(--aeg-color-command-deep) 46%, transparent));
+  border-bottom-color: color-mix(in srgb, var(--overview-sky) 35%, var(--aeg-color-border));
+}
+@media (max-width: 1219px) {
+  html[data-theme='dark'] .is-dashboard { --overview-masthead-height: 151px; }
+}
+@media (max-width: 640px) {
+  html[data-theme='dark'] .is-dashboard { --overview-masthead-height: 101px; }
 }
 .main-content.is-overview {
   padding-top: var(--aeg-space-s4);

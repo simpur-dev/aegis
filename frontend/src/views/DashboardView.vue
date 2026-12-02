@@ -343,19 +343,18 @@ onBeforeUnmount(() => {
         <a-button class="overview-action" :loading="refreshing" data-testid="dashboard-refresh" @click="refreshDashboard">
           <template #icon><ReloadOutlined aria-hidden="true" /></template>刷新
         </a-button>
-        <RouterLink class="overview-action" to="/monitor#drill" data-testid="dashboard-drill">
+        <RouterLink class="overview-action overview-action--primary" to="/monitor#drill" data-testid="dashboard-drill">
           <PlayCircleOutlined aria-hidden="true" /> 处置演练
         </RouterLink>
       </template>
     </PageHero>
 
     <div class="overview-inbox" role="group" aria-label="值班待办">
-      <button type="button" class="overview-counter" :class="{ 'has-alerts': typeof alertCount === 'number' && alertCount > 0 }"
+      <button type="button" class="overview-counter overview-counter--alerts" :class="{ 'has-alerts': typeof alertCount === 'number' && alertCount > 0 }"
         :aria-expanded="inboxOpened === 'alerts'" aria-controls="overview-inbox-details" @click="toggleInbox('alerts')"
         :data-testid="alertCount && alertCount !== '—' ? 'alert-banner' : undefined">
-        <span class="overview-counter__label"><BellOutlined aria-hidden="true" />
-          <strong data-testid="alert-banner-text">红橙告警待确认</strong>
-        </span>
+        <span class="overview-counter__icon" aria-hidden="true"><BellOutlined /></span>
+        <strong class="overview-counter__label" data-testid="alert-banner-text">红橙告警待确认</strong>
         <b class="overview-counter__value">{{ alertCount }}</b>
         <small v-if="alerts?.status === 'unavailable' || requestFailed || !online">{{ statusText(alerts) }}</small>
         <small v-else-if="alerts?.data?.urgent_drill_count">含 {{ alerts.data.urgent_drill_count }} 条演练</small>
@@ -363,7 +362,8 @@ onBeforeUnmount(() => {
       </button>
       <button type="button" class="overview-counter" data-testid="dashboard-todos"
         :aria-expanded="inboxOpened === 'workflows'" aria-controls="overview-inbox-details" @click="toggleInbox('workflows')">
-        <span class="overview-counter__label"><FileDoneOutlined aria-hidden="true" /><strong>待核签工单</strong></span>
+        <span class="overview-counter__icon" aria-hidden="true"><FileDoneOutlined /></span>
+        <strong class="overview-counter__label">待核签工单</strong>
         <b class="overview-counter__value">{{ workflows?.data?.waiting_count ?? '—' }}</b>
         <small v-if="workflows?.status === 'unavailable' || requestFailed || !online">{{ statusText(workflows) }}</small>
         <span class="overview-counter__link">{{ inboxOpened === 'workflows' ? '收起' : '展开工单' }}<DownOutlined aria-hidden="true" /></span>
@@ -574,12 +574,26 @@ onBeforeUnmount(() => {
   --overview-hover: color-mix(in srgb, var(--aeg-color-brand) 7%, var(--overview-face));
 }
 html[data-theme='dark'] .dashboard {
-  --overview-face: color-mix(in srgb, var(--aeg-color-overview-panel) 73%, var(--aeg-color-overview-tile));
+  --overview-face: color-mix(in srgb, var(--aeg-color-command-deep) 80%, var(--aeg-color-overview-panel));
+  --overview-border: color-mix(in srgb, var(--dash-sky-light) 31%, var(--aeg-color-border-surface));
   --dash-detail-face: var(--overview-face);
   --dash-detail-rim: var(--overview-border);
   --dash-sky-light: var(--aeg-color-overview-accent);
 }
-.overview-heading { margin: 0; padding: 8px 2px 3px; }
+.overview-heading { margin: 0; padding: 8px 2px 3px 13px; position: relative; }
+.overview-heading::before {
+  position: absolute;
+  inset: 11px auto auto 0;
+  inline-size: 4px;
+  block-size: clamp(22px, 2.3cqi, 32px);
+  border-radius: var(--aeg-radius-pill);
+  background: var(--aeg-color-brand);
+  content: '';
+}
+html[data-theme='dark'] .overview-heading::before {
+  background: linear-gradient(var(--dash-sky-light), var(--aeg-color-brand));
+  box-shadow: 0 0 14px color-mix(in srgb, var(--dash-sky-light) 55%, transparent);
+}
 .overview-heading :deep(.page-head__title) { font-size: clamp(24px, 3cqi, 34px); }
 .overview-heading :deep(.page-head__caption) { margin-block-start: 4px; color: var(--aeg-color-text-secondary); font-size: 12px; }
 .overview-summary {
@@ -628,6 +642,20 @@ html[data-theme='dark'] .dashboard {
   background: var(--overview-face);
 }
 .overview-card { overflow: hidden; }
+html[data-theme='dark'] .overview-card,
+html[data-theme='dark'] .overview-counter {
+  --overview-light: var(--dash-sky-light);
+  border-color: transparent;
+  background:
+    radial-gradient(ellipse 55% 122px at 8% -8px, color-mix(in srgb, var(--overview-light) 24%, transparent), transparent) padding-box,
+    linear-gradient(146deg, color-mix(in srgb, var(--overview-light) 8%, var(--overview-face)), var(--overview-face) 54%,
+      color-mix(in srgb, var(--overview-light) 7%, var(--overview-face))) padding-box,
+    linear-gradient(128deg, color-mix(in srgb, var(--overview-light) 77%, transparent), var(--overview-border) 32% 76%,
+      color-mix(in srgb, var(--overview-light) 58%, transparent)) border-box;
+  box-shadow: inset 0 1px 10px color-mix(in srgb, var(--overview-light) 14%, transparent),
+    0 7px 18px -11px color-mix(in srgb, var(--overview-light) 34%, var(--aeg-color-command-deep));
+}
+.overview-card__head > div { min-width: 0; }
 .overview-card__head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 14px; padding: 14px 18px; }
 .overview-card__head h2 { display: flex; align-items: center; gap: 8px; margin: 0; color: var(--aeg-color-text); font-size: 17px; font-weight: 650; }
 .overview-card__head h3 { margin: 0; color: var(--aeg-color-text); font-size: 14px; }
@@ -653,6 +681,20 @@ html[data-theme='dark'] .dashboard {
   cursor: pointer;
 }
 .overview-action:hover { border-color: var(--aeg-color-brand); background: var(--overview-hover); }
+.overview-action--primary {
+  border-color: var(--aeg-color-brand);
+  background: var(--aeg-color-brand);
+  color: var(--aeg-color-masthead-tab-ink);
+  font-weight: 650;
+}
+.overview-action--primary:hover { background: var(--aeg-color-brand); color: var(--aeg-color-masthead-tab-ink); }
+html[data-theme='dark'] .overview-action--primary {
+  border-color: var(--dash-sky-light);
+  background: linear-gradient(165deg, color-mix(in srgb, var(--dash-sky-light) 72%, white), var(--dash-sky-light) 42%, var(--aeg-color-brand));
+  color: var(--aeg-color-command-deep);
+  box-shadow: 0 3px 15px color-mix(in srgb, var(--dash-sky-light) 30%, transparent);
+}
+html[data-theme='dark'] .overview-action--primary:hover { filter: brightness(1.1); }
 .overview-counter:focus-visible, .overview-readings button:focus-visible, .overview-action:focus-visible {
   outline: 2px solid var(--aeg-color-brand);
   outline-offset: -2px;
@@ -661,10 +703,19 @@ html[data-theme='dark'] .dashboard {
 .overview-secondary > .overview-card__head { padding-inline-end: 66px; }
 .overview-map__viewport {
   position: relative;
-  height: clamp(350px, 46svh, 540px);
-  border-top: 1px solid var(--overview-rule);
+  height: clamp(330px, 41svh, 515px);
+  margin-inline: 5px;
+  overflow: hidden;
+  border: 1px solid var(--overview-rule);
+  border-radius: 9px;
   background: var(--overview-subtle);
 }
+.overview-map__viewport :deep(.map-shell) { min-height: 0; }
+html[data-theme='dark'] .overview-map__viewport {
+  --aeg-color-map-floatbar-bg: color-mix(in srgb, var(--overview-face) 87%, transparent);
+  --aeg-color-map-panel-border: var(--overview-border);
+}
+.overview-objects > .overview-card__head { padding-block: 9px 6px; }
 .overview-map__preview {
   position: absolute;
   inset: 0;
@@ -685,14 +736,14 @@ html[data-theme='dark'] .dashboard {
 }
 .overview-inbox { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; min-width: 0; }
 .overview-counter {
-  --counter-ink: var(--aeg-color-text);
+  --counter-accent: var(--aeg-color-brand);
   display: grid;
-  grid-template: 'value label action' auto 'value note action' auto / minmax(62px, max-content) minmax(0, 1fr) max-content;
+  grid-template: 'value icon label action' auto 'value icon note action' auto / minmax(48px, max-content) auto minmax(0, 1fr) auto;
   align-content: center;
   align-items: center;
-  column-gap: 16px;
-  min-height: 85px;
-  padding: 12px 18px;
+  column-gap: clamp(7px, 1cqi, 14px);
+  min-height: 77px;
+  padding: 11px 15px;
   color: var(--aeg-color-text);
   font: inherit;
   text-align: start;
@@ -703,21 +754,41 @@ html[data-theme='dark'] .dashboard {
   border-color: color-mix(in srgb, var(--aeg-color-brand) 58%, var(--overview-border));
   background: var(--overview-hover);
 }
-.overview-counter.has-alerts { --counter-ink: var(--aeg-color-status-danger); }
-.overview-counter__label { grid-area: label; display: flex; gap: 8px; align-items: center; min-width: 0; }
-.overview-counter__label :deep(.anticon) { flex: 0 0 auto; color: var(--counter-ink); font-size: 15px; }
-.overview-counter__label strong { font-size: 14px; font-weight: 650; }
+.overview-counter--alerts { --counter-accent: var(--aeg-color-status-warning); }
+.overview-counter.has-alerts { --counter-accent: var(--aeg-color-status-danger); }
+html[data-theme='dark'] .overview-counter { --overview-light: var(--counter-accent); }
+html[data-theme='dark'] .overview-counter:is(:hover, [aria-expanded='true']) {
+  border-color: color-mix(in srgb, var(--counter-accent) 66%, transparent);
+}
+.overview-counter__icon {
+  grid-area: icon;
+  display: grid;
+  place-items: center;
+  inline-size: 37px;
+  block-size: 37px;
+  border: 1px solid color-mix(in srgb, var(--counter-accent) 44%, transparent);
+  border-radius: 10px;
+  background: radial-gradient(ellipse at 25% 0%, color-mix(in srgb, var(--counter-accent) 21%, transparent), transparent 85%);
+  color: var(--counter-accent);
+  font-size: 18px;
+}
+html[data-theme='dark'] .overview-counter__icon {
+  box-shadow: inset 0 1px 6px color-mix(in srgb, var(--counter-accent) 24%, transparent),
+    0 3px 16px color-mix(in srgb, var(--counter-accent) 23%, transparent);
+}
+.overview-counter__label { grid-area: label; min-width: 0; font-size: 14px; font-weight: 650; }
 .overview-counter small { grid-area: note; color: var(--aeg-color-text-secondary); font-size: 12px; }
 .overview-counter__value {
   grid-area: value;
   padding-inline-end: 16px;
   border-inline-end: 1px solid var(--overview-rule);
-  color: var(--counter-ink);
+  color: var(--aeg-color-text);
   font-size: clamp(32px, 3cqi, 40px);
   font-weight: 650;
   font-variant-numeric: tabular-nums;
   line-height: 1;
 }
+.overview-counter.has-alerts .overview-counter__value { color: var(--counter-accent); }
 .overview-counter__link {
   grid-area: action;
   display: flex;
@@ -841,19 +912,46 @@ html[data-theme='dark'] .dashboard {
 .overview-case-links span { display: grid; }
 .overview-case-links small { color: var(--aeg-color-text-secondary); font-size: 11px; }
 .overview-case-links :deep(.anticon) { color: var(--aeg-color-brand); }
+html[data-theme='dark'] .overview-agents :deep(.agent-board__labels) {
+  background: var(--aeg-color-command-panel);
+}
+html[data-theme='dark'] .overview-agents :deep(.agent:not(:hover):nth-of-type(even)) {
+  background: color-mix(in srgb, var(--dash-sky-light) 4%, transparent);
+}
+html[data-theme='dark'] .overview-case-links a {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  padding-inline: 12px;
+  border: 1px solid var(--overview-rule);
+  border-radius: 9px;
+  background: linear-gradient(135deg, var(--overview-hover), var(--overview-face));
+}
+html[data-theme='dark'] .overview-case-links a:hover { border-color: var(--overview-border); }
+html[data-theme='dark'] .overview-case-links a::before {
+  position: absolute;
+  z-index: -1;
+  inset: 0 6% 0 auto;
+  width: 48%;
+  background: url('/backgrounds/aegis-glacier-ridge.png') right bottom / auto 100% no-repeat;
+  mask-image: linear-gradient(90deg, transparent, black 70%);
+  opacity: .28;
+  content: '';
+  pointer-events: none;
+}
 @container dashboard (max-width: 790px) {
   .overview-summary { grid-template: 'monitor' 'risk' 'agents' / minmax(0, 1fr); gap: 10px; }
   .overview-map__viewport { height: clamp(200px, 29svh, 260px); }
   .overview-map__viewport.is-active { height: clamp(304px, 37svh, 410px); }
   .overview-map__viewport.is-active.has-debug-tools { height: clamp(535px, 75svh, 660px); }
-  .overview-map__viewport :deep(.map-shell) { min-height: 0; }
   .overview-map__preview :deep(.terrain-preview__regions) { display: none; }
 }
 @media (max-width: 640px) {
   .overview-secondary > .overview-card__head { padding-inline-end: 14px; }
 }
 @container dashboard (max-width: 470px) {
-  .overview-heading { padding: 4px 0; }
+  .overview-heading { padding: 4px 0 4px 11px; }
+  .overview-heading::before { inset-block-start: 10px; }
   .overview-heading :deep(.page-head__row) { display: grid; grid-template: 'title actions' auto 'status status' auto / minmax(0, 1fr) auto; }
   .overview-heading :deep(.page-head__title) { grid-area: title; }
   .overview-heading :deep(.page-head__actions) { grid-area: actions; gap: 6px; }
@@ -861,15 +959,14 @@ html[data-theme='dark'] .dashboard {
   .overview-card__head { padding: 11px 12px; }
   .overview-inbox { gap: 10px; }
   .overview-counter {
-    grid-template: 'label label' minmax(18px, auto) 'value action' 32px 'note note' auto / minmax(0, 1fr) auto;
+    grid-template: 'icon label label' minmax(27px, auto) 'value value action' 32px 'note note note' auto / auto minmax(0, 1fr) auto;
     align-content: start;
     gap: 5px 4px;
     min-height: 104px;
     padding: 10px 11px;
   }
-  .overview-counter__label { gap: 5px; }
-  .overview-counter__label :deep(.anticon) { font-size: 13px; }
-  .overview-counter__label strong, .overview-counter small { font-size: 12px; }
+  .overview-counter__icon { inline-size: 27px; block-size: 27px; border-radius: 7px; font-size: 14px; }
+  .overview-counter__label, .overview-counter small { font-size: 12px; }
   .overview-counter__value { align-self: end; padding: 0; border: 0; font-size: 32px; }
   .overview-counter__link { align-self: end; gap: 4px; font-size: 11px; }
   .overview-inbox-message, .overview-inbox-rows { padding-inline: 12px; }
@@ -877,5 +974,8 @@ html[data-theme='dark'] .dashboard {
   .overview-tabs { margin-inline: 12px; }
   .overview-case-links { padding-inline: 12px; }
   .overview-map__open { padding-inline: 7px; font-size: 12px; }
+}
+@media (forced-colors: active) {
+  .overview-card, .overview-counter, .overview-counter__icon { border-color: ButtonText; }
 }
 </style>
