@@ -20,6 +20,7 @@ import { message, Modal } from 'ant-design-vue'
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 
+import HazardResearch from '@/components/research/HazardResearch.vue'
 import DefinitionInspector from '@/components/workflow/DefinitionInspector.vue'
 import NodeInspector from '@/components/workflow/NodeInspector.vue'
 import RuntimePanel from '@/components/workflow/RuntimePanel.vue'
@@ -57,6 +58,27 @@ const context = provideEditorContext()
 const { catalog, document: documentStore, editor, run } = context
 const route = useRoute()
 const router = useRouter()
+const RESEARCH_MODE_STORAGE_KEY = 'aegis.workflow.research'
+const initialLink = readWorkflowDeepLink(route.query)
+const researchMode = ref(!initialLink.instance && !initialLink.workflow && !initialLink.lineage && readResearchMode())
+
+function readResearchMode(): boolean {
+  try {
+    return localStorage.getItem(RESEARCH_MODE_STORAGE_KEY) === 'true'
+  } catch {
+    return false
+  }
+}
+
+function setResearchMode(value: boolean): void {
+  researchMode.value = value
+  try {
+    localStorage.setItem(RESEARCH_MODE_STORAGE_KEY, String(value))
+  } catch {
+    // Storage can be disabled in private browsing.
+  }
+}
+
 onBeforeRouteLeave(() => {
   if (!documentStore.hasUnsavedChanges) return true
   return new Promise<boolean>((resolve) => {
@@ -316,12 +338,13 @@ useWorkflowShortcuts({
     locateOpen.value = true
   },
   moveSelection,
-})
+}, () => !researchMode.value)
 
 type PanelTab = 'run' | 'def' | 'node'
 const PANEL_STORAGE_KEY = 'aegis.workflow.panel'
 const panelOpen = ref(false)
 const panelTab = ref<PanelTab>(readPanelTab())
+
 watch(panelOpen, () => {
   if (run.systemChain && window.matchMedia('(min-width: 721px)').matches) void fitToGraph()
 }, { flush: 'post' })
@@ -691,10 +714,14 @@ onUnmounted(() => {
       @layout="autoLayoutAndFit"
       @fit="fitToGraph"
       @open-panel="openPanel"
+      :research-mode="researchMode"
+      @toggle-research="setResearchMode"
     />
 
-    <div class="ed-body" :class="{ 'has-panel': panelOpen }">
+    <div class="ed-body" :class="{ 'has-panel': !researchMode && panelOpen }">
+      <HazardResearch v-if="researchMode" />
       <div
+        v-if="!researchMode"
         ref="canvasRef"
         class="ed-canvas"
         :style="{ '--canvas-stroke-k': strokeScale }"
@@ -831,7 +858,7 @@ onUnmounted(() => {
       </div>
 
       <NodePanel
-        v-if="panelOpen"
+        v-if="!researchMode && panelOpen"
         :panel="panelTab"
         :waiting="waitingTickets.length"
         :has-selection="editor.selectedNodeId !== null"
@@ -843,19 +870,19 @@ onUnmounted(() => {
         <RuntimePanel v-else @focus-node="focusRuntimeNode" @locate-node="locateCanvasNode" />
       </NodePanel>
 
-      <BlockSelector v-if="request !== null" :request="request" @select="selectBlock" @close="request = null" />
+      <BlockSelector v-if="!researchMode && request !== null" :request="request" @select="selectBlock" @close="request = null" />
     </div>
 
     <CanvasContextMenu
-      v-if="menu !== null"
+      v-if="!researchMode && menu !== null"
       :x="menu.x"
       :y="menu.y"
       :items="menu.items"
       @select="onMenuSelect"
       @close="menu = null"
     />
-    <ShortcutHelp v-if="helpOpen" @close="helpOpen = false" />
-    <NodeLocator v-if="locateOpen" :nodes="locatorNodes" @close="locateOpen = false" @pick="pickLocatedNode" />
+    <ShortcutHelp v-if="!researchMode && helpOpen" @close="helpOpen = false" />
+    <NodeLocator v-if="!researchMode && locateOpen" :nodes="locatorNodes" @close="locateOpen = false" @pick="pickLocatedNode" />
   </div>
 </template>
 

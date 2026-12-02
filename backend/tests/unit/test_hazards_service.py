@@ -477,7 +477,7 @@ async def test_dedicated_pool_bounds_concurrent_graph_runs(monkeypatch: pytest.M
 
 async def test_pool_propagates_request_context(monkeypatch: pytest.MonkeyPatch) -> None:
     """专用池像 asyncio.to_thread 一样带上下文进线程：日志 trace_id 不丢。"""
-    from aegis.logging import trace_id_var
+    from aegis.logutil import trace_id_var
 
     seen: list[str | None] = []
 

@@ -11,7 +11,7 @@ provider 适配器（平台网关 / 灾种客户端）在**底层**才知道这�
 
 ## trace_id 的老问题
 
-`aegis/logging.py` 里早就有 `trace_id_var`（JSON 日志的 `trace_id` 字段靠它），但
+`aegis/_logging.py` 里早就有 `trace_id_var`（JSON 日志的 `trace_id` 字段靠它），但
 **全仓没有任何一处 `.set()`**——于是那条字段从来是空的，"一次灾害事件全链路可归因"
 这句话没有兑现。两侧一起补上：
 
@@ -19,7 +19,7 @@ provider 适配器（平台网关 / 灾种客户端）在**底层**才知道这�
 - 灾种侧：本体 `handle()` 按总线信封的 trace_id set，`pool.run_blocking` 的
   `copy_context()` 把它穿透进图节点。
 
-本模块的 `trace_id_var` 就是 `aegis/logging.py` 的**同一个** ContextVar（不是副本），
+本模块的 `trace_id_var` 就是 `aegis/_logging.py` 的**同一个** ContextVar（不是副本），
 两处 set 都对同一份生效。
 """
 
@@ -31,7 +31,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 
-from aegis.logging import trace_id_var
+from aegis.logutil import trace_id_var
 
 __all__ = ["CallMeta", "llm_call_meta", "trace_id_var"]
 

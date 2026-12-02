@@ -1,0 +1,345 @@
+/**
+ * 灾种闭环契约层（后端 `POST /api/v1/hazards/workflow`，`backend/src/aegis/api/routers/hazards.py`）。
+ *
+ * 隔离边界同 `@/api/simulation.ts` / `@/api/reports.ts`：自带 axios 实例与错误包装，
+ * **不**从 `@/api/client` 导入符号；凭据由 `installServiceToken` 统一携带。
+ *
+ * 后端事实（决定这里能声明什么）：
+ * - 闭环是**同步**请求：一条 `POST` 等完五条腿才交回报告，所以 axios 超时必须放到
+ *   覆盖后端 `timeout_ms` 上限（600 000ms）再加余量，否则大闭环会被前端先掐断。
+ * - `hazard_type` 显式必填，取值域是五类灾种标准键（`hazard_registry.py:SUPPORTED_HAZARDS`）；
+ *   前端用 `@/api/types` 的 `HazardType` 标准键直发（后端可归一化中文，但标准键更稳）。
+ * - `task_type` 是受控词表（六类，`manager_agent/state.py:TASK_TYPES`）；`simulation_only` /
+ *   `warning_only` / `feedback_only` 需要外部直供上游交付物，而本端点不接收交付物入参，
+ *   经 HTTP 发起通常得到 `insufficient_data` / `MISSING_DEPENDENCY`——这是后端真实行为，
+ *   前端如实展示，不替它"补一个上游"。
+ * - 报告里 `agent_status` / `error_history` / `agent_call_log` 是各 Agent 状态与错误定位的真源；
+ *   五份交付物（data_result 等）原样带回，收窄成"一段总结"等于把产物扔了。
+ */
+
+import axios, { AxiosError, type AxiosInstance, type AxiosRequestConfig } from 'axios'
+
+import { installServiceToken } from '@/api/serviceToken'
+import { describeValidationDetail } from '@/utils/validationDetail'
+
+// 闭环 deadline 上限 600s（hazards.py:_MAX_DEADLINE_MS）+ 余量；同步接口，超时必须比后端宽。
+const http = axios.create({ baseURL: '/', timeout: 660_000 })
+installServiceToken(http)
+
+export const HAZARD_ENDPOINT = '/api/v1/hazards/workflow'
+
+export class HazardApiError extends Error {
+  readonly status: number
+  readonly detail: unknown
+
+  constructor(status: number, message: string, detail?: unknown) {
+    super(message)
+    this.name = 'HazardApiError'
+    this.status = status
+    this.detail = detail
+  }
+}
+
+export const HAZARD_FIELD_LABELS: Record<string, string> = {
+  hazard_type: '灾种',
+  task_type: '任务类型',
+  region: '区域',
+  user_request: '研究请求',
+  event_id: '事件编号',
+  analysis_time: '研判时间',
+  timeout_ms: '超时预算',
+}
+
+/** 422 拼成一行中文原因（字段名用页面上的叫法），其余状态直接给 message。 */
+export function describeHazardError(error: unknown): string {
+  if (!(error instanceof HazardApiError)) return error instanceof Error ? error.message : String(error)
+  if (error.status !== 422) return error.message
+  const text = describeValidationDetail(error.detail, HAZARD_FIELD_LABELS)
+  return text === '' ? error.message : text
+}
+
+async function dispatch<T>(instance: AxiosInstance, config: AxiosRequestConfig): Promise<T> {
+  try {
+    const response = await instance.request<T>(config)
+    return response.data
+  } catch (error) {
+    if (error instanceof AxiosError) {
+      const status = error.response?.status ?? 0
+      const detail = error.response?.data
+      const prefix = `研究闭环接口调用失败（HTTP ${status}）`
+      if (detail === undefined) throw new HazardApiError(status, `${prefix}：${error.message}`, undefined)
+      const reason = describeValidationDetail(detail, HAZARD_FIELD_LABELS)
+      throw new HazardApiError(status, reason === '' ? `${prefix}：${error.message}` : `${prefix}：${reason}`, detail)
+    }
+    throw error
+  }
+}
+
+// ---------- 请求体（`api/routers/hazards.py` 的 HazardWorkflowRequest 逐格抄来） ----------
+
+export const HAZARD_TASK_TYPES = [
+  'full_analysis',
+  'data_only',
+  'risk_only',
+  'simulation_only',
+  'warning_only',
+  'feedback_only',
+] as const
+export type HazardTaskType = (typeof HAZARD_TASK_TYPES)[number]
+
+export type HazardAgentId = 'data_agent' | 'risk_agent' | 'simulation_agent' | 'warning_agent' | 'feedback_agent'
+
+export interface HazardWorkflowBody {
+  hazard_type: string
+  task_type: HazardTaskType
+  region: string
+  user_request: string
+  event_id: string
+  analysis_time: string
+  require_simulation: boolean
+  preset_scenario_configs: Record<string, unknown>[]
+  timeout_ms: number
+}
+
+/** 取值域：逐格抄自 `HazardWorkflowRequest` 的 Field（min/max/pattern）。 */
+export const HAZARD_LIMITS = {
+  hazard_type: { min: 2, max: 32 },
+  region: { max: 64 },
+  user_request: { max: 2000 },
+  event_id: { pattern: /^(evt_[0-9a-f]{12})?$/ },
+  analysis_time: { max: 40 },
+  preset_scenario_configs: { max: 16 },
+  timeout_ms: { min: 5_000, max: 600_000 },
+} as const
+
+/** 后端默认值（`HazardWorkflowRequest` 各格 Field default）：表单初值取它，前端不自估任何数。 */
+export const HAZARD_DEFAULTS: HazardWorkflowBody = {
+  hazard_type: 'debris_flow',
+  task_type: 'full_analysis',
+  region: '',
+  user_request: '',
+  event_id: '',
+  analysis_time: '',
+  require_simulation: false,
+  preset_scenario_configs: [],
+  timeout_ms: 300_000,
+}
+
+/** 表单草稿：文本格清空给空串、布尔格给布尔、超时给数字；收敛只在 `toHazardWorkflowBody` 一处。 */
+export type HazardDraft = {
+  hazard_type: string
+  task_type: string
+  region: string
+  user_request: string
+  event_id: string
+  analysis_time: string
+  require_simulation: boolean
+  timeout_ms: number | null
+}
+
+export function emptyHazardDraft(): HazardDraft {
+  return {
+    hazard_type: HAZARD_DEFAULTS.hazard_type,
+    task_type: HAZARD_DEFAULTS.task_type,
+    region: '',
+    user_request: '',
+    event_id: '',
+    analysis_time: '',
+    require_simulation: false,
+    timeout_ms: null,
+  }
+}
+
+/** 缺格回落到后端默认值（不是前端自估的数）；越界不裁，交给 `preflightHazardWorkflow` 拦。 */
+export function toHazardWorkflowBody(draft: HazardDraft): HazardWorkflowBody {
+  const text = (value: string | undefined, max: number): string => (value ?? '').trim().slice(0, max)
+  const body: HazardWorkflowBody = {
+    hazard_type: text(draft.hazard_type, HAZARD_LIMITS.hazard_type.max),
+    task_type: (HAZARD_TASK_TYPES as readonly string[]).includes(draft.task_type)
+      ? (draft.task_type as HazardTaskType)
+      : HAZARD_DEFAULTS.task_type,
+    region: text(draft.region, HAZARD_LIMITS.region.max),
+    user_request: text(draft.user_request, HAZARD_LIMITS.user_request.max),
+    event_id: text(draft.event_id, 40),
+    analysis_time: text(draft.analysis_time, HAZARD_LIMITS.analysis_time.max),
+    require_simulation: draft.require_simulation,
+    preset_scenario_configs: [],
+    timeout_ms:
+      typeof draft.timeout_ms === 'number' && Number.isFinite(draft.timeout_ms)
+        ? draft.timeout_ms
+        : HAZARD_DEFAULTS.timeout_ms,
+  }
+  return body
+}
+
+/**
+ * 发出前按后端口径本地挡一次（`api/simulation.ts` 同一手法）。
+ * 这一页最先要拦的是 `hazard_type` 留空：后端显式必填（闭环不猜灾种）。
+ * 返回空串表示可以发。
+ */
+export function preflightHazardWorkflow(body: HazardWorkflowBody): string {
+  const hazard = body.hazard_type.trim()
+  if (hazard.length < HAZARD_LIMITS.hazard_type.min) {
+    return `${HAZARD_FIELD_LABELS.hazard_type}是必填项：闭环不猜灾种。`
+  }
+  if (hazard.length > HAZARD_LIMITS.hazard_type.max) {
+    return `${HAZARD_FIELD_LABELS.hazard_type} ${hazard.length} 字，超过后端的 ${HAZARD_LIMITS.hazard_type.max} 字上限。`
+  }
+  if (!(HAZARD_TASK_TYPES as readonly string[]).includes(body.task_type)) {
+    return `${HAZARD_FIELD_LABELS.task_type}「${body.task_type}」不在后端受控词表里（${HAZARD_TASK_TYPES.join(' / ')}）。`
+  }
+  if (body.region.length > HAZARD_LIMITS.region.max) {
+    return `${HAZARD_FIELD_LABELS.region} ${body.region.length} 字，超过后端的 ${HAZARD_LIMITS.region.max} 字上限。`
+  }
+  if (body.user_request.length > HAZARD_LIMITS.user_request.max) {
+    return `${HAZARD_FIELD_LABELS.user_request} ${body.user_request.length} 字，超过后端的 ${HAZARD_LIMITS.user_request.max} 字上限。`
+  }
+  if (body.analysis_time.length > HAZARD_LIMITS.analysis_time.max) {
+    return `${HAZARD_FIELD_LABELS.analysis_time} ${body.analysis_time.length} 字，超过后端的 ${HAZARD_LIMITS.analysis_time.max} 字上限。`
+  }
+  if (body.event_id !== '' && !HAZARD_LIMITS.event_id.pattern.test(body.event_id)) {
+    return `${HAZARD_FIELD_LABELS.event_id}「${body.event_id}」形状不合法：留空或形如 evt_ 后接 12 位十六进制。`
+  }
+  if (body.timeout_ms < HAZARD_LIMITS.timeout_ms.min || body.timeout_ms > HAZARD_LIMITS.timeout_ms.max) {
+    return `${HAZARD_FIELD_LABELS.timeout_ms} ${body.timeout_ms} 超出后端的 ${HAZARD_LIMITS.timeout_ms.min}..${HAZARD_LIMITS.timeout_ms.max}。`
+  }
+  return ''
+}
+
+// ---------- 响应体 ----------
+
+export interface AgentCallLogEntry {
+  agent: string
+  attempt: number
+  status: string
+  error: string | null
+  elapsed_s: number
+}
+
+export interface ErrorHistoryEntry {
+  agent: string
+  error_type: string
+  message: string
+  attempt: number
+  fatal: boolean
+}
+
+export interface ExecutionSummary {
+  execution_plan: string[]
+  completed_agents: string[]
+  failed_agents: string[]
+  skipped_agents: string[]
+  retry_counts: Record<string, number>
+  total_retries: number
+  feedback_loop_count: number
+  agent_call_log: AgentCallLogEntry[]
+}
+
+export interface MockDisclosure {
+  data_is_mock?: boolean | null
+  data_source?: string | null
+  risk_is_mock?: boolean | null
+  risk_rule_version?: string | null
+  simulation_is_real_prediction?: boolean | null
+  warning_mock_only?: boolean | null
+  note?: string
+}
+
+export interface FeedbackReview {
+  feedback_loop_count: number
+  max_feedback_loops: number
+  rerun_plan: string[]
+  decisions: unknown[]
+  note: string
+}
+
+export interface FinalReport {
+  event_id?: string
+  hazard_type?: string
+  task_type?: string
+  region?: string
+  analysis_time?: string
+  task_status?: string
+  finished_at?: string
+  agent_status?: Record<string, string>
+  results_present?: Record<string, boolean>
+  execution_summary?: ExecutionSummary
+  error_history?: ErrorHistoryEntry[]
+  human_review_required?: boolean
+  feedback_review?: FeedbackReview
+  mock_disclosure?: MockDisclosure
+  capability_limits?: string[]
+  summary_text?: string
+  llm_summary?: string
+  llm_summary_used_llm?: boolean
+  /** Mock 替身出口（`agents/mock.py:_hazard_workflow`）的简化字段：一句说明 + 是否 mock。 */
+  summary?: string
+  mock_only?: boolean
+}
+
+export interface HazardWorkflowReport {
+  event_id: string
+  hazard_type: string
+  region: string
+  task_status: string
+  agent_status: Record<string, string>
+  human_review_required: boolean
+  final_report: FinalReport
+  error_message: string
+  /** 五份交付物为可选增值：老版本出口不随报告带回，渲染层降级为「本轮未产出交付物」。 */
+  data_result?: Record<string, unknown>
+  risk_result?: Record<string, unknown>
+  simulation_result?: Record<string, unknown>
+  warning_result?: Record<string, unknown>
+  feedback_result?: Record<string, unknown>
+  /** 部分出口（如 mock 替身）把执行计划与错误历史放在顶层，而非 final_report.execution_summary 内。 */
+  execution_plan?: string[]
+  error_history?: ErrorHistoryEntry[]
+}
+
+const REQUIRED_TOP_KEYS: (keyof HazardWorkflowReport)[] = ['event_id', 'task_status', 'agent_status', 'final_report']
+
+/**
+ * 报告进渲染层前的边界校验（`requireSimulationReport` 同一手法）：
+ * 渲染层拿不到这些键会直接抛或把"没跑成"渲染成"空表"；缺键在边界判读失败，
+ * 比"显示成空结果"更诚实——空结果会让人以为闭环跑完却什么都没产出。
+ *
+ * 五份交付物（data_result 等）是可选增值：后端老版本出口不带它们时，渲染层按
+ * 「本轮未产出交付物」降级，不整页拒绝——任务状态、各 Agent 状态与错误定位都在
+ * `final_report` 里，那才是闭环报告的真源。
+ */
+export function requireHazardWorkflowReport(raw: unknown): HazardWorkflowReport {
+  const data = (raw ?? {}) as Partial<HazardWorkflowReport>
+  const missing = REQUIRED_TOP_KEYS.filter((key) => data[key] === undefined)
+  if (missing.length > 0) {
+    throw new HazardApiError(502, `闭环报告缺键：${missing.join(' / ')}（出口形状与页面契约不一致，这页拒绝猜）`, raw)
+  }
+  const report = data as HazardWorkflowReport
+  if (typeof report.final_report !== 'object' || report.final_report === null) {
+    throw new HazardApiError(502, '闭环报告的 final_report 不是对象：无法呈现各 Agent 执行摘要', raw)
+  }
+  return {
+    ...report,
+    data_result: report.data_result ?? {},
+    risk_result: report.risk_result ?? {},
+    simulation_result: report.simulation_result ?? {},
+    warning_result: report.warning_result ?? {},
+    feedback_result: report.feedback_result ?? {},
+  }
+}
+
+/** 工厂：生产用默认实例，测试注入桩适配器（全程离线，同 `api/simulation.ts` 的手法）。 */
+export function createHazardApiClient(instance: AxiosInstance) {
+  return {
+    run(body: HazardWorkflowBody): Promise<HazardWorkflowReport> {
+      const config: AxiosRequestConfig = { url: HAZARD_ENDPOINT, method: 'POST', data: body }
+      return dispatch<unknown>(instance, config).then(requireHazardWorkflowReport)
+    },
+  }
+}
+
+export const hazardClient = createHazardApiClient(http)
+
+export function runHazardWorkflow(body: HazardWorkflowBody): Promise<HazardWorkflowReport> {
+  return hazardClient.run(body)
+}

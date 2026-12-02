@@ -19,6 +19,7 @@ Data Agent 灾种数据需求注册表（五类山地灾害，因子来源可追
   提供给：data_agent 五节点 / 通用数据工具 / 测试。
 """
 
+import os
 from functools import cache
 from typing import Any
 
@@ -28,6 +29,22 @@ from aegis.agents.hazards.data_agent.tools.avalanche_data_tool import avalanche_
 from aegis.agents.hazards.data_agent.tools.debris_flow_data_tool import debris_flow_data_tool
 from aegis.agents.hazards.data_agent.tools.glacial_lake_data_tool import glacial_lake_data_tool
 from aegis.agents.hazards.data_agent.tools.landslide_data_tool import landslide_data_tool
+from aegis.agents.hazards.data_agent.tools.real_data_source import EXTRACT_ROOT
+from aegis.agents.hazards.data_agent.tools.real_data_tools import (
+    avalanche_data_tool as real_avalanche_data_tool,
+)
+from aegis.agents.hazards.data_agent.tools.real_data_tools import (
+    debris_flow_data_tool as real_debris_flow_data_tool,
+)
+from aegis.agents.hazards.data_agent.tools.real_data_tools import (
+    glacial_lake_data_tool as real_glacial_lake_data_tool,
+)
+from aegis.agents.hazards.data_agent.tools.real_data_tools import (
+    landslide_data_tool as real_landslide_data_tool,
+)
+from aegis.agents.hazards.data_agent.tools.real_data_tools import (
+    rockfall_data_tool as real_rockfall_data_tool,
+)
 from aegis.agents.hazards.data_agent.tools.rockfall_data_tool import rockfall_data_tool
 from aegis.agents.hazards.hazard_registry import (
     DEBRIS_FLOW,
@@ -39,6 +56,21 @@ from aegis.agents.hazards.hazard_registry import (
     UnsupportedHazardError,
     normalize_hazard_type,
 )
+
+_configured_source = os.environ.get("AEGIS_HAZARD_DATA_SOURCE_MODE", "").strip().lower()
+if _configured_source in ("real", "mock"):
+    DATA_SOURCE_MODE = _configured_source
+else:
+    DATA_SOURCE_MODE = "real" if any(EXTRACT_ROOT.glob("*/02_标准化表格/*.csv")) else "mock"
+
+# 真实数据源工具路由表（供 get_data_source_tool 按模式选择）
+_REAL_DATA_SOURCE_TOOLS = {
+    LANDSLIDE: real_landslide_data_tool,
+    ROCKFALL: real_rockfall_data_tool,
+    DEBRIS_FLOW: real_debris_flow_data_tool,
+    ICE_ROCK_SNOW_AVALANCHE: real_avalanche_data_tool,
+    GLACIAL_LAKE_OUTBURST: real_glacial_lake_data_tool,
+}
 
 # 所有灾种观测记录共有的公共字段（标识/时间/空间），与灾种无关
 COMMON_FIELDS = ["event_id", "time", "latitude", "longitude", "region"]
@@ -305,8 +337,14 @@ def get_hazard_data_requirements(hazard_type: str) -> dict:
 
 
 def get_data_source_tool(hazard_type: str):
-    """返回该灾种的数据源工具函数（当前为 Mock 构造器）。无效灾种抛异常。"""
-    return get_hazard_data_requirements(hazard_type)["data_source_tool"]
+    """返回该灾种的数据源工具函数（真实历史目录 / Mock，按 DATA_SOURCE_MODE）。无效灾种抛异常。"""
+    if DATA_SOURCE_MODE == "mock":
+        return get_hazard_data_requirements(hazard_type)["data_source_tool"]
+    key = normalize_hazard_type(hazard_type)
+    tool = _REAL_DATA_SOURCE_TOOLS.get(key)
+    if tool is None:
+        raise UnsupportedHazardError(f"灾种'{hazard_type}'未提供或无法识别，Data Agent 无法路由数据源。")
+    return tool
 
 
 @cache
@@ -336,15 +374,16 @@ def build_query_param_model(hazard_type: str):
 
 
 def list_hazard_data_capabilities() -> list:
-    """返回五灾种数据能力清单（含 Mock 标记与缺失能力）。"""
+    """返回五灾种数据能力清单（按当前数据源模式标注 data_source / is_mock）。"""
+    using_real = DATA_SOURCE_MODE != "mock"
     out = []
     for key, req in HAZARD_DATA_REQUIREMENTS.items():
         out.append(
             {
                 "hazard_type": key,
                 "hazard_type_cn": req["hazard_type_cn"],
-                "data_source": "mock",
-                "is_mock": True,
+                "data_source": "historical_catalog" if using_real else "mock",
+                "is_mock": not using_real,
                 "observation_fields": list(req["observation_fields"].keys()),
                 "missing_capabilities": list(req["missing_capabilities"]),
             }

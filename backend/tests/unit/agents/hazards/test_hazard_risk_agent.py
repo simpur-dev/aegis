@@ -374,7 +374,7 @@ def test_graph_r_zero_maps_to_none_not_unknown() -> None:
 
 
 def test_nodes_log_instead_of_print(capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture) -> None:
-    """图跑一轮：节点日志走 logging，stdout 不再冒出调试行。"""
+    """图跑一轮：节点日志走 logutil，stdout 不再冒出调试行。"""
     with caplog.at_level("INFO", logger="aegis.agents.hazards.risk_agent.nodes"):
         _run_graph("debris_flow")
 

@@ -20,7 +20,7 @@ from aegis.agents.hazards.risk_agent.state import RiskAgentState
 from aegis.agents.hazards.risk_agent.tools.hazard_risk_registry import get_hazard_risk_profile
 from aegis.domain.provenance import DataProvenance
 
-_TELEMETRY_KEYS = frozenset({"event_id", "time", "latitude", "longitude", "region", "source", "hazard_type"})
+_TELEMETRY_KEYS = frozenset({"event_id", "time", "latitude", "longitude", "region", "source", "hazard_type", "field_source"})
 
 
 def _observations_from_events(events: list) -> list[dict]:
@@ -79,14 +79,16 @@ def _observations_from_events(events: list) -> list[dict]:
 def run_risk_agent_legacy(task: str, data_result: dict, hazard_type: str, max_retries: int = 3) -> dict:
     """旧形状入口：返回 Risk 最终 `risk_result` dict（未接线的 manager 读它）。"""
     hazard = normalize_hazard_type(hazard_type) or hazard_type
-    events = (data_result.get("processed_data") or {}).get("events") or []
+    processed = data_result.get("processed_data") or {}
+    events = processed.get("events") or []
+    historical = processed.get("data_source") == "historical_catalog"
     region = str(events[0].get("region", "unknown")) if events and isinstance(events[0], dict) else "unknown"
     provenance = DataProvenance(
-        data_kind="unknown",
-        sources=["legacy_events"],
+        data_kind="observed" if historical else "unknown",
+        sources=["historical_catalog"] if historical else ["legacy_events"],
         method="unknown",
-        is_mock=bool((data_result.get("processed_data") or {}).get("is_mock")),
-        disclaimer="legacy 入口（未接线 manager 内部使用），数据出处不可考",
+        is_mock=bool(processed.get("is_mock")),
+        disclaimer="历史事件目录，仅供研究" if historical else "legacy 入口，数据出处不可考",
     )
     initial_state: RiskAgentState = {
         "task": task,

@@ -20,6 +20,8 @@ const props = defineProps<{
   readOnly?: boolean
   canUndo?: boolean
   canRedo?: boolean
+  /** 智能体研究模式：隐藏通用编排的命名/版本/保存/运行控件，只留返回与模式切换。 */
+  researchMode?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -33,6 +35,7 @@ const emit = defineEmits<{
   undo: []
   redo: []
   openPanel: [panel: 'run' | 'def']
+  toggleResearch: [value: boolean]
 }>()
 
 const moreRef = ref<HTMLDetailsElement | null>(null)
@@ -59,15 +62,44 @@ function run(action: () => void): void {
     <h1 class="ed-head__page-title">流程编排</h1>
     <div class="ed-head__left">
       <router-link class="ed-head__back" to="/dashboard" aria-label="返回态势总览" title="返回态势总览">←</router-link>
-      <input class="ed-head__name" :value="name" :readonly="readOnly || busy" maxlength="64" aria-label="流程名称" @change="rename" />
-      <span class="ed-head__version">{{ version === null ? '未发布' : `v${version}` }}</span>
-      <span v-if="readOnly" class="ed-head__save">只读</span>
-      <span v-else class="ed-head__save" :class="`is-${saveTone}`" :title="saveTitle">
-        <span class="ed-head__save-dot" aria-hidden="true"></span>{{ saveText }}
-      </span>
+      <div class="ed-head__mode" role="group" aria-label="编排模式">
+        <button
+          type="button"
+          :class="{ 'is-active': !researchMode }"
+          :aria-pressed="!researchMode"
+          data-testid="mode-generic"
+          @click="emit('toggleResearch', false)"
+        >
+          通用编排
+        </button>
+        <button
+          type="button"
+          :class="{ 'is-active': researchMode }"
+          :aria-pressed="researchMode"
+          data-testid="mode-research"
+          @click="emit('toggleResearch', true)"
+        >
+          智能体研究
+        </button>
+      </div>
+      <template v-if="!researchMode">
+        <input
+          class="ed-head__name"
+          :value="name"
+          :readonly="readOnly || busy"
+          maxlength="64"
+          aria-label="流程名称"
+          @change="rename"
+        />
+        <span class="ed-head__version">{{ version === null ? '未发布' : `v${version}` }}</span>
+        <span v-if="readOnly" class="ed-head__save">只读</span>
+        <span v-else class="ed-head__save" :class="`is-${saveTone}`" :title="saveTitle">
+          <span class="ed-head__save-dot" aria-hidden="true"></span>{{ saveText }}
+        </span>
+      </template>
     </div>
 
-    <div class="ed-head__right">
+    <div v-if="!researchMode" class="ed-head__right">
       <button type="button" class="ed-head__btn" data-testid="header-run" @click="emit('openPanel', 'run')">
         运行态
         <span v-if="waiting > 0" class="ed-head__count" data-testid="waiting-count">{{ waiting }}</span>
@@ -117,8 +149,12 @@ function run(action: () => void): void {
   background: var(--aeg-color-masthead-bg);
   color: var(--aeg-color-text);
 }
-html[data-theme='dark'] .ed-head { position: relative; }
-html[data-theme='dark'] .ed-head:has(.ed-head__more[open]) { z-index: 8; }
+html[data-theme='dark'] .ed-head {
+  position: relative;
+}
+html[data-theme='dark'] .ed-head:has(.ed-head__more[open]) {
+  z-index: 8;
+}
 .ed-head__page-title {
   position: absolute;
   width: 1px;
@@ -215,6 +251,41 @@ html[data-theme='dark'] .ed-head:has(.ed-head__more[open]) { z-index: 8; }
 }
 .ed-head__save.is-bad {
   color: var(--aeg-color-status-danger);
+}
+.ed-head__mode {
+  display: inline-flex;
+  flex: 0 0 auto;
+  gap: 2px;
+  padding: 3px;
+  border: 1px solid var(--aeg-color-border);
+  border-radius: var(--aeg-radius-pill);
+  background: var(--aeg-color-sunken);
+}
+.ed-head__mode button {
+  display: inline-flex;
+  align-items: center;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid transparent;
+  border-radius: var(--aeg-radius-pill);
+  background: transparent;
+  color: var(--aeg-color-text-secondary);
+  font: inherit;
+  font-size: var(--aeg-font-sm);
+  font-weight: var(--aeg-weight-semibold);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.ed-head__mode button:hover {
+  color: var(--aeg-color-text);
+}
+.ed-head__mode button.is-active {
+  background: var(--aeg-color-brand-soft);
+  color: var(--aeg-color-brand-hover);
+}
+.ed-head__mode button:focus-visible {
+  outline: 2px solid var(--aeg-color-brand);
+  outline-offset: -2px;
 }
 .ed-head__btn {
   display: inline-flex;

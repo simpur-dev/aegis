@@ -21,6 +21,7 @@ from pydantic import BaseModel, Field
 from aegis.agents.core.meta import llm_call_meta
 from aegis.agents.core.prompts import build_prompt
 from aegis.agents.hazards.data_agent.state import DataAgentState
+from aegis.agents.hazards.data_agent.tools import hazard_data_registry
 from aegis.agents.hazards.data_agent.tools.hazard_data_registry import (
     build_query_param_model,
     get_hazard_data_requirements,
@@ -124,7 +125,7 @@ def data_plan_node(state: DataAgentState) -> dict[str, Any]:
         "observation_fields": list(req["observation_fields"].keys()),
         "query_params": params,  # 仅菜单内参数
         "quality_threshold": {"min_completeness": 0.8, "max_anomaly_ratio": 0.1},
-        "is_mock": True,  # 当前数据源为 Mock 构造器
+        "is_mock": hazard_data_registry.DATA_SOURCE_MODE == "mock",
     }
 
     log.info(f"[DataPlan] 解析结果:\n{json.dumps(data_requirement, ensure_ascii=False, indent=2)}\n[DataPlan] used_llm={used_llm}")

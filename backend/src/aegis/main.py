@@ -8,7 +8,7 @@ import uvicorn
 
 from aegis.api.app import create_app
 from aegis.config import get_settings
-from aegis.logging import setup_logging
+from aegis.logutil import setup_logging
 
 log = logging.getLogger("aegis.main")
 

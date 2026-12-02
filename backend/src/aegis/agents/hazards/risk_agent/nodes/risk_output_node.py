@@ -35,7 +35,10 @@ def risk_output_node(state: RiskAgentState) -> dict[str, Any]:
     hazard_type = normalize_hazard_type(state.get("hazard_type", "")) or state.get("hazard_type", "")
 
     # ---------- 判定最终状态 ----------
-    if risk_result.get("needs_more_data") and not evidence:
+    if risk_result.get("limited_assessment"):
+        # real 历史目录缺监测因子的有限评估：保守等级 + 极低置信，标 success（有限）让闭环继续
+        status = "success"
+    elif risk_result.get("needs_more_data") and not evidence:
         status = "insufficient_data"  # 没数据，让 Manager 决定是否回调 Data
     elif validation.get("is_valid"):
         status = "success"

@@ -99,6 +99,42 @@ def _insufficient_return(
     }
 
 
+def _limited_return(hazard_key: str, hazard_raw: str, profile: dict, assessment: dict) -> dict:
+    """真实历史目录缺监测因子的有限评估（保守等级 + 极低置信，诚实标注不编数值）。
+
+    因子引擎因缺监测矩阵字段（降雨/坡度等）无法数值评分；历史目录有真实事件，
+    据此给出保守经验性提示（risk_level=low），让闭环继续到 simulation/warning/feedback。
+    置信度封顶在地板值，assessment 原样保留缺因子信封供诊断。
+    """
+    return {
+        "hazard_type": hazard_key or hazard_raw,
+        "risk_factors": list(profile.get("risk_factors", [])),
+        "calculation_result": assessment,
+        "evidence": [],
+        "risk_result": {
+            "hazard_type": hazard_key or hazard_raw,
+            "risk_level": "low",  # 保守经验性提示（非数值评分）
+            "reasoning": (
+                "基于真实历史事件目录的有限评估：因子引擎因缺监测矩阵字段（降雨/坡度等）"
+                "无法进行数值评分。本结论为保守经验性提示，非数值评分，置信度极低，"
+                "不构成真实地质灾害风险预测。"
+            ),
+            "needs_more_data": False,
+            "limited_assessment": True,  # >>> risk_output 据此标 success（有限）
+            "missing_info": assessment.get("missing_factors", []),
+            "trigger_conditions": [],
+            "rule_version": profile.get("rule_version", ""),
+            "implementation_status": profile.get("implementation_status", ""),
+            "assessment": assessment,
+        },
+        "uncertainties": [
+            "因子引擎缺监测矩阵字段（历史目录无实时监测），未进行数值评分",
+            "风险等级为保守经验性提示，置信度极低，禁止用于实际预警决策",
+        ],
+        "next": "output",  # 跳过 validate（无因子证据可验），直送 output
+    }
+
+
 def risk_assess_node(state: RiskAgentState) -> dict[str, Any]:
     """风险评估节点（按灾种路由因子评估；LLM 仅解释）。"""
 
@@ -156,6 +192,11 @@ def risk_assess_node(state: RiskAgentState) -> dict[str, Any]:
         missing_info = [f"{k}: {profile['hazard_type_cn']}评估必需因子" for k in assessment["missing_factors"] if k in required]
         missing_info += [f"{k}: 因子无观测值" for k in assessment["missing_factors"] if k not in required]
         missing_info += list(assessment.get("insufficient_reasons", []))
+        # real 历史目录缺监测因子：降级为有限评估（保守等级 + 极低置信），让闭环继续
+        provenance = state.get("data_provenance") or {}
+        if provenance.get("is_mock") is False and "historical_catalog" in provenance.get("sources", []) and observations:
+            log.info("[RiskAssess] real 历史目录缺监测因子，降级为有限评估（保守 low 等级）")
+            return _limited_return(hazard_key, hazard_raw, profile, assessment)
         return _insufficient_return(
             hazard_key,
             hazard_raw,

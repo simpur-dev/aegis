@@ -17,11 +17,16 @@ Data Agent 测试套件（面向西藏五类山地地质灾害）
 
 import sys
 from datetime import UTC
+from pathlib import Path
+
+import pytest
 
 from aegis.agents.hazards.data_agent.tools import (
     data_clean_tool,
     data_normalize_tool,
     data_validate_tool,
+    hazard_data_registry,
+    real_data_source,
 )
 from aegis.agents.hazards.data_agent.tools.hazard_data_registry import (
     HAZARD_DATA_REQUIREMENTS,
@@ -36,6 +41,31 @@ from aegis.agents.hazards.hazard_registry import (
 )
 
 ALL_HAZARDS = ["landslide", "rockfall", "debris_flow", "avalanche", "lake_outburst"]
+
+
+@pytest.fixture(autouse=True)
+def _use_mock_source(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(hazard_data_registry, "DATA_SOURCE_MODE", "mock")
+
+
+def test_real_catalog_keeps_source_and_missing_factors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    directory = tmp_path / "滑坡" / "02_标准化表格"
+    directory.mkdir(parents=True)
+    (directory / "滑坡事件_NASA_GLC.csv").write_text(
+        "event_id,event_date,latitude,longitude,country_name\nfixture-glc,2020-06-01,29.5,95.0,China\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(real_data_source, "EXTRACT_ROOT", tmp_path)
+    monkeypatch.setattr(hazard_data_registry, "DATA_SOURCE_MODE", "real")
+
+    result = get_data_source_tool("landslide")({"scope": "china"})
+    assert result["data_source"] == "historical_catalog"
+    assert result["is_mock"] is False
+    assert result["total_count"] == 1
+    event = result["events"][0]
+    assert event["event_id"] == "fixture-glc"
+    assert event["field_source"]["latitude"] == "latitude"
+    assert event.get("rainfall_24h") is None
 
 
 # ============================================================
@@ -101,18 +131,29 @@ def test_registry_field_spec_per_hazard():
 
 
 def test_mock_data_source_contract():
-    """数据源工具：五个 Mock 构造器返回统一外层契约 + 正确的灾种来源标记。"""
-    for key in ALL_HAZARDS:
-        tool = get_data_source_tool(key)
-        raw = tool({"region": "西藏", "time_range": "24h"})
-        assert raw["data_source"] == "mock"
-        assert raw["is_mock"] is True, f"{key} 数据源必须显式标记 Mock"
-        assert raw["total_count"] == len(raw["events"]) > 0
-        for ev in raw["events"]:
-            assert "event_id" in ev and "latitude" in ev and "region" in ev
-    # 灾种 → 工具路由正确（data_source_detail 一一对应）
-    assert get_data_source_tool("landslide")({"x": 1})["data_source_detail"] == "mock_landslide_constructor"
-    assert get_data_source_tool("lake_outburst")({"x": 1})["data_source_detail"] == "mock_glacial_lake_constructor"
+    """数据源工具：五个 Mock 构造器返回统一外层契约 + 正确的灾种来源标记。
+
+    默认数据源已是真实历史目录；本测试显式锁定 mock 模式（try/finally 恢复），
+    以继续校验"回退档"的契约不变。
+    """
+    from aegis.agents.hazards.data_agent.tools import hazard_data_registry as _reg
+
+    _prev = _reg.DATA_SOURCE_MODE
+    _reg.DATA_SOURCE_MODE = "mock"
+    try:
+        for key in ALL_HAZARDS:
+            tool = get_data_source_tool(key)
+            raw = tool({"region": "西藏", "time_range": "24h"})
+            assert raw["data_source"] == "mock"
+            assert raw["is_mock"] is True, f"{key} 数据源必须显式标记 Mock"
+            assert raw["total_count"] == len(raw["events"]) > 0
+            for ev in raw["events"]:
+                assert "event_id" in ev and "latitude" in ev and "region" in ev
+        # 灾种 → 工具路由正确（data_source_detail 一一对应）
+        assert get_data_source_tool("landslide")({"x": 1})["data_source_detail"] == "mock_landslide_constructor"
+        assert get_data_source_tool("lake_outburst")({"x": 1})["data_source_detail"] == "mock_glacial_lake_constructor"
+    finally:
+        _reg.DATA_SOURCE_MODE = _prev
     print("  √ test_mock_data_source_contract")
 
 

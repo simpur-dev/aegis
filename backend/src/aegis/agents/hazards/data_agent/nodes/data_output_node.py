@@ -30,6 +30,7 @@ def data_output_node(state: DataAgentState) -> dict[str, Any]:
 
     # ---------- 判断最终状态 ----------
     is_valid = data_quality.get("is_valid", False)
+    data_source = processed_data.get("data_source", "") if isinstance(processed_data, dict) else ""
     if is_valid:
         status = "success"
     elif error_message:
@@ -45,6 +46,18 @@ def data_output_node(state: DataAgentState) -> dict[str, Any]:
         }
     elif error_message:
         data_sufficiency = {"sufficient": False, "reason": f"数据获取失败: {error_message}"}
+    elif data_source == "historical_catalog" and processed_data.get("events"):
+        # 真实历史事件目录：监测矩阵字段（降雨/坡度等）缺失是数据源性质（历史目录无实时监测），
+        # 不是数据质量问题。事件/时间/位置等目录字段可用，足以支撑下游有限分析（risk 降级为低置信）。
+        status = "partial"
+        data_sufficiency = {
+            "sufficient": True,
+            "reason": (
+                f"真实历史事件目录部分可用: {data_quality.get('validation_reason', '质量未达标')}；"
+                f"监测矩阵字段缺失为数据源性质所致（历史目录无实时监测），"
+                f"目录字段（事件/时间/位置）可用，支撑事件级有限分析"
+            ),
+        }
     else:
         data_sufficiency = {
             "sufficient": False,

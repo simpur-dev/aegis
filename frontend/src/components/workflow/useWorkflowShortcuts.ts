@@ -38,7 +38,7 @@ export interface WorkflowShortcutActions {
   moveSelection: (delta: Position) => boolean
 }
 
-export function useWorkflowShortcuts(actions: WorkflowShortcutActions) {
+export function useWorkflowShortcuts(actions: WorkflowShortcutActions, enabled: () => boolean = () => true) {
   function runShortcut(id: WorkflowCanvasShortcutKey): void {
     switch (id) {
       case 'workflow.delete':
@@ -101,7 +101,7 @@ export function useWorkflowShortcuts(actions: WorkflowShortcutActions) {
   }
 
   function handleKeydown(event: KeyboardEvent): void {
-    if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return
+    if (!enabled() || event.defaultPrevented || event.isComposing || event.keyCode === 229) return
     const target = event.target
     if (target instanceof Element && target.closest('[role="dialog"]')) return
 
