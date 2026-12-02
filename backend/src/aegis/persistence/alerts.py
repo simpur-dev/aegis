@@ -132,6 +132,20 @@ async def list_alerts(
     return [alert_from_row(row, with_warning=True) for row in rows]
 
 
+async def urgent_alert_counts(pool: Any, *, as_of: datetime) -> tuple[int, int]:
+    row = await pool.fetchrow(
+        f"""
+        SELECT count(*) AS urgent, count(*) FILTER (WHERE drill) AS drill
+        FROM assistant_alerts
+        WHERE status IN {_ACTIONABLE}
+          AND level <= 2
+          AND (snooze_until IS NULL OR snooze_until <= $1)
+        """,
+        as_of,
+    )
+    return int(row["urgent"]), int(row["drill"])
+
+
 async def ack_alert(pool: Any, alert_id: str, operator_id: str) -> dict[str, Any] | None:
     """接手：`status → acked`，同时把处置人补成操作者（已有受理人不覆盖）。"""
     row = await pool.fetchrow(

@@ -23,6 +23,8 @@ export interface CanvasPixelStats {
   readonly dominantShare: number
   readonly darkestLuminance: number
   readonly brightestLuminance: number
+  /** 近白色像素占比，用于检测地形缺测区是否露出大面积白底。 */
+  readonly nearWhiteShare: number
   /**
    * "绿多于红蓝"的像素占比：合成底图把山体阴影直接烘进 PNG（高原一带是暗橄榄），
    * 所以这一项量的是"起伏在画面上看得见"。刻意不用"暗像素占比"——画面外的深墨色天空
@@ -125,6 +127,7 @@ function summarize(pixels: Buffer, width: number, height: number, channels: numb
   const counts = new Map<number, number>()
   let samples = 0
   let olive = 0
+  let nearWhite = 0
   let darkest = Number.POSITIVE_INFINITY
   let brightest = Number.NEGATIVE_INFINITY
 
@@ -140,6 +143,7 @@ function summarize(pixels: Buffer, width: number, height: number, channels: numb
       counts.set(key, (counts.get(key) ?? 0) + 1)
       const luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b
       if (g > r + 4 && g > b + 8) olive += 1
+      if (Math.min(r, g, b) > 215 && Math.max(r, g, b) - Math.min(r, g, b) < 25) nearWhite += 1
       if (luminance < darkest) darkest = luminance
       if (luminance > brightest) brightest = luminance
     }
@@ -156,6 +160,7 @@ function summarize(pixels: Buffer, width: number, height: number, channels: numb
     dominantShare: samples === 0 ? 1 : dominant / samples,
     darkestLuminance: samples === 0 ? 0 : darkest,
     brightestLuminance: samples === 0 ? 0 : brightest,
+    nearWhiteShare: samples === 0 ? 0 : nearWhite / samples,
     oliveShare: samples === 0 ? 0 : olive / samples,
   }
 }

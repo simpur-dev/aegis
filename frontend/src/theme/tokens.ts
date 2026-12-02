@@ -19,12 +19,29 @@
 
 import { RISK_COLORS, type RiskLevel } from '@/api/types'
 
+export const atamiColors = {
+  'case-terrain-backdrop': '#08131e',
+  'case-terrain-horizon': '#1b2d3c',
+  'case-terrain-paper': '#142432',
+  'case-terrain-line': '#3c5364',
+  'case-terrain-ink': '#ecf5fa',
+  'case-terrain-muted': '#aabfcc',
+  'case-terrain-loss': '#e1785d',
+  'case-terrain-neutral': '#818987',
+  'case-terrain-context': '#607a8a',
+  'case-terrain-gain': '#56c2d9',
+  'case-terrain-marker': '#ffcc8a',
+} as const
+
 const terrainColors = {
   'terrain-bg': '#09192D',
   'terrain-ink': '#EDF5FF',
   'terrain-line': '#3B5877',
   'terrain-accent': '#7DE4F4',
   'terrain-building': '#F2BE94',
+  'map-satellite-backdrop': '#17242e',
+  'map-satellite-loading-text': '#e5edf7',
+  ...atamiColors,
 } as const
 
 /** 数据图例与两个地图引擎共用固定的天气色阶。 */

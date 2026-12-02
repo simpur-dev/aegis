@@ -108,7 +108,9 @@ def build_stations_in_polygon(*, polygon_wkt: str, region_code: str | None = Non
     return sql, args
 
 
-def build_stations_list(*, region_code: str | None = None, limit: int = MAX_LIMIT) -> tuple[str, list[Any]]:
+def build_stations_list(
+    *, region_code: str | None = None, station_id: str | None = None, limit: int = MAX_LIMIT
+) -> tuple[str, list[Any]]:
     """站点维表清单：与半径/面查询不同，这里不带任何距离条件，唯一要求是 `station_id` 稳定升序。
 
     坐标是这一路的重点，所以必须把 `geom` 显式取回来（`STATION_FIELDS` 那四条查询不带坐标，
@@ -116,10 +118,13 @@ def build_stations_list(*, region_code: str | None = None, limit: int = MAX_LIMI
     """
     check_limit(limit)
     args: list[Any] = []
-    where = "1=1"
+    conditions: list[str] = []
     if region_code:
         args.append(region_code)
-        where = f"region_code = ${len(args)}"
+        conditions.append(f"region_code = ${len(args)}")
+    if station_id:
+        args.append(station_id)
+        conditions.append(f"station_id = ${len(args)}")
     args.append(limit)
     sql = (
         f"SELECT {STATION_FIELDS},\n"
@@ -127,7 +132,7 @@ def build_stations_list(*, region_code: str | None = None, limit: int = MAX_LIMI
         f"       ST_Y(geom::geometry) AS lat,\n"
         f"       ST_AsEWKT(geom::geometry) AS geom\n"
         f"FROM monitoring_stations\n"
-        f"WHERE {where}\n"
+        f"WHERE {' AND '.join(conditions) or '1=1'}\n"
         f"ORDER BY station_id\n"
         f"LIMIT ${len(args)}\n"
     )
@@ -203,8 +208,10 @@ async def stations_in_polygon(conn: Connection, *, polygon_wkt: str, region_code
     return [dict(row) for row in await conn.fetch(sql, *args)]
 
 
-async def stations_list(conn: Connection, *, region_code: str | None = None, limit: int = MAX_LIMIT) -> list[dict[str, Any]]:
-    sql, args = build_stations_list(region_code=region_code, limit=limit)
+async def stations_list(
+    conn: Connection, *, region_code: str | None = None, station_id: str | None = None, limit: int = MAX_LIMIT
+) -> list[dict[str, Any]]:
+    sql, args = build_stations_list(region_code=region_code, station_id=station_id, limit=limit)
     return [dict(row) for row in await conn.fetch(sql, *args)]
 
 

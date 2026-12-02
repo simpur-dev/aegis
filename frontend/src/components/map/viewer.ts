@@ -49,7 +49,7 @@ import { PLAN_LAYERS, TIBET_RECTANGLE, zoomForCameraHeight } from './entities'
 import type { HistoricalSite } from './gyirongCase'
 import type { ProbeFetch } from './offline'
 import { collectFacts, tileUrlForTemplate } from './offline'
-import { chooseTerrainMode, createTerrainSetup, DEFAULT_TERRAIN_URL, terrainProbeUrl } from './terrain'
+import { chooseTerrainMode, createTerrainSetup, DEFAULT_TERRAIN_URL, mapScaleForSpan, terrainProbeUrl, type MapScale } from './terrain'
 import { EMPTY_WEATHER_LAYER, rainCellAt, rainSelectionPoint, weatherMarkerText, type WeatherMapLayer } from './weather'
 
 /** Cesium 命名空间的类型别名（type-only，不产生运行时导入）。 */
@@ -67,11 +67,6 @@ export type LayerVisibility = Record<LayerName, boolean>
 
 /** 渲染载荷：契约定义在 entities.ts（纯逻辑层），本文件只按它画，不再另立形状。 */
 export type RenderData = RenderPlan
-
-export interface MapScale {
-  meters: number
-  width: number
-}
 
 export type HistoricalReliefStatus = 'visible' | 'closeup' | 'street' | 'surroundings' | 'outside' | 'unavailable'
 
@@ -193,7 +188,7 @@ declare global {
  * 清单见 public/basemaps/README.md）。不设置则退回按 `import.meta.url` 猜路径，
  * 打包后必猜错，现场表现是"开发环境正常、构建产物白屏"。
  */
-async function loadCesium(): Promise<CesiumModule> {
+export async function loadCesium(): Promise<CesiumModule> {
   if (typeof window !== 'undefined' && !window.CESIUM_BASE_URL) {
     const base = typeof import.meta.env?.BASE_URL === 'string' ? import.meta.env.BASE_URL : '/'
     window.CESIUM_BASE_URL = `${base}cesium/`
@@ -1179,11 +1174,7 @@ export async function createMapScene(el: HTMLElement, options: MapSceneOptions =
       ellipsoid.cartesianToCartographic(right),
       ellipsoid,
     ).surfaceDistance
-    if (!Number.isFinite(distance) || distance <= 0) return null
-    const unit = 10 ** Math.floor(Math.log10(distance))
-    const step = distance / unit
-    const meters = unit * (step >= 5 ? 5 : step >= 2 ? 2 : 1)
-    return { meters, width: (100 * meters) / distance }
+    return mapScaleForSpan(distance, 100)
   }
 
   let pendingFitBounds: BBox | null = null

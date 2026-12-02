@@ -1308,5 +1308,8 @@ class WorkflowEngine:
             raise WorkflowValidationError(f"未找到工作流模板: {name}")
         return await self.start(definition.workflow_id, trace_id=trace_id, payload=payload)
 
+    def waiting_count(self) -> int:
+        return sum(instance.status is InstanceStatus.WAITING for instance in self._instances.values())
+
     def instances(self) -> list[dict[str, Any]]:
         return [detail for detail in (self.instance_detail(key) for key in self._instances) if detail]

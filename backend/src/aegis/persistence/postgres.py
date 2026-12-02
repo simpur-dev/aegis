@@ -219,6 +219,11 @@ class _TelemetryFacade:
     ) -> list[TelemetryReading]:
         return self._inner.query(station_id=station_id, metric=metric, region_code=region_code, since=since, until=until, limit=limit)
 
+    def overview_readings(
+        self, *, region_code: str | None, station_id: str | None, metric: str | None, limit: int
+    ) -> tuple[list[TelemetryReading], list[str]]:
+        return self._inner.overview_readings(region_code=region_code, station_id=station_id, metric=metric, limit=limit)
+
     @property
     def size(self) -> int:
         return self._inner.size
@@ -601,6 +606,9 @@ class PostgresStore:
             drill=drill,
             limit=limit,
         )
+
+    async def urgent_alert_counts(self, *, as_of: datetime) -> tuple[int, int]:
+        return await alerts.urgent_alert_counts(await self.connect(), as_of=as_of)
 
     async def ack_alert(self, alert_id: str, operator_id: str) -> dict[str, Any] | None:
         return await alerts.ack_alert(await self.connect(), alert_id, operator_id)
@@ -1085,7 +1093,9 @@ class PostgresStore:
                 raise suggestions.SuggestionConflictError("确认后读不回这条建议", detail={"suggestion_id": suggestion_id})
             return decided
 
-    async def list_stations(self, *, region_code: str | None = None, limit: int = 500) -> list[dict[str, object]]:
+    async def list_stations(
+        self, *, region_code: str | None = None, station_id: str | None = None, limit: int = 500
+    ) -> list[dict[str, object]]:
         """站点清单：维表行（有名称与坐标）优先，再用"报过数但不在维表"的站点补齐。
 
         合并而不是二选一：维表由运维导入，遥测会自己冒出没登记过的站，只回一边必然对不上真实站数。
@@ -1101,7 +1111,7 @@ class PostgresStore:
         if self.connected:
             try:
                 async with self.acquire() as conn:
-                    fetched = await geo.stations_list(conn, region_code=region_code, limit=limit)
+                    fetched = await geo.stations_list(conn, region_code=region_code, station_id=station_id, limit=limit)
             except Exception as exc:
                 log.warning("站点维表读取失败，清单退回读视图", extra={"error": f"{type(exc).__name__}: {exc}"})
             else:
@@ -1121,7 +1131,7 @@ class PostgresStore:
                         )
                     )
 
-        for row in await self._read.list_stations(region_code=region_code, limit=limit):
+        for row in await self._read.list_stations(region_code=region_code, station_id=station_id, limit=limit):
             if row["station_id"] not in seen:
                 rows.append(row)
         # 两个来源各排各的序，拼起来就不是序；清单要能逐轮对账，必须按同一口径重排

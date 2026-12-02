@@ -31,6 +31,8 @@ const navHighlight = ref<HTMLElement | null>(null)
 const navShine = ref<HTMLElement | null>(null)
 const assistantDock = ref<InstanceType<typeof AssistantDock> | null>(null)
 const assistantView = ref<InstanceType<typeof AssistantView> | null>(null)
+const assistantOpen = ref(false)
+watch(assistantDock, (dock) => { if (!dock) assistantOpen.value = false })
 const immersive = computed(() => route.meta?.immersive === true)
 const workspace = computed(() => workspaceFor(route))
 const dataWorkspace = computed(() => workspace.value.key === 'data')
@@ -96,11 +98,14 @@ watch([() => route.path, () => route.hash], () => {
 
 const health = ref<{ status: string; version: string } | null>(null)
 const { events, connected, stalled } = useEventStream()
-// 顶栏告警入口和助手告警列表共用同一份卡片状态。
+const summaryOnly = computed(() => route.name === 'dashboard' || route.name === 'atami-case')
+const alertDetailsActive = computed(() => assistantOpen.value || !!route.name && !summaryOnly.value)
+const handlingActive = computed(() => assistantOpen.value || route.name === 'assistant')
+// 顶栏和助手共用处置状态。总览由自己的摘要接口供数。
 const { attachStream, urgentCards, urgentDrillCount, refresh } = useAlerts()
-attachStream({ events, connected })
-void refresh()
-const showPendingAlertEntry = computed(() => route.name !== 'dashboard' && urgentCards.value.length > 0)
+attachStream({ events, connected, active: alertDetailsActive })
+watch(alertDetailsActive, (active) => { if (active) refresh() }, { immediate: true })
+const showPendingAlertEntry = computed(() => !summaryOnly.value && urgentCards.value.length > 0)
 const urgentAlertSummary = computed(() =>
   `${urgentCards.value.length} 条红色或橙色告警待确认${urgentDrillCount.value ? `，其中演练 ${urgentDrillCount.value} 条` : ''}`,
 )
@@ -110,8 +115,8 @@ function showPendingAlerts(): void {
 }
 // 同一条共享流同时喂告警卡与处置空间：按 subject 分流，不开第二条 SSE 连接。
 const { attachStream: attachSpaceStream, refresh: refreshSpaces } = useHandlingSpace()
-attachSpaceStream({ events, connected })
-void refreshSpaces()
+attachSpaceStream({ events, connected, active: handlingActive })
+watch(handlingActive, (active) => { if (active) refreshSpaces() }, { immediate: true })
 
 let timer: number | undefined
 let uninstallSelectA11y: (() => void) | undefined
@@ -354,6 +359,7 @@ const statusTitle = computed<string>(() =>
         :avoid-map-bar="route.name === 'map'"
         :keep-overview-visible="route.name === 'dashboard'"
         :bottom-clearance="dataWorkspace ? 104 : 0"
+        @open-change="assistantOpen = $event"
       />
     </div>
   </a-config-provider>

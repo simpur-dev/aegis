@@ -31,6 +31,7 @@ from aegis.api.routers import (
     agents,
     alerts,
     audit,
+    cases,
     data,
     datasets,
     drill,
@@ -40,6 +41,7 @@ from aegis.api.routers import (
     notifications,
     operators,
     ops,
+    overview,
     rules,
     spaces,
     stream,
@@ -145,7 +147,9 @@ def create_app(settings: Settings | None = None, *, container: PlatformContainer
     # 端点本体在 `routers/` 的各资源模块里；这里的顺序就是 OpenAPI 的分组顺序。
     # 闸不挂在任何一条路由上：上面那道中间件对 `/api/` 整面生效，"新端点漏挂"结构上不可能发生。
     app.include_router(ops.build_router())
+    app.include_router(overview.build_router())
     app.include_router(data.build_router())
+    app.include_router(cases.build_router())
     app.include_router(datasets.build_router())
     app.include_router(knowledge.build_router())
     app.include_router(rules.build_router())

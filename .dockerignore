@@ -25,6 +25,7 @@
 **/.coverage
 **/htmlcov/
 backend/data/
+.tmp-data/
 # 在镜像中提供同一份回放数据和署名，保留对原始 NetCDF、模型和临时文件的排除。
 !backend/data/precip/README.md
 !backend/data/precip/stations.csv

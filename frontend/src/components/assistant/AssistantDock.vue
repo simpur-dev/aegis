@@ -23,6 +23,7 @@ import {
 } from '@/components/assistant/dock'
 
 const props = defineProps<{ immersive?: boolean; avoidMapBar?: boolean; keepOverviewVisible?: boolean; bottomClearance?: number }>()
+const emit = defineEmits<{ 'open-change': [open: boolean] }>()
 
 const STORAGE_KEY = 'aegis.assistant.dock'
 
@@ -272,6 +273,7 @@ onMounted(() => {
 watch(
   open,
   (value) => {
+    emit('open-change', value)
     document.documentElement.classList.toggle('assistant-drawer-open', value)
     if (value) {
       panelMounted.value = true

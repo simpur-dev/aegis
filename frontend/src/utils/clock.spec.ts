@@ -26,11 +26,16 @@ describe('formatOperatingTime：UTC 换东八区', () => {
     expect(formatOperatingTime('2026-01-01T00:00:00.999Z')).toBe('2026-01-01 08:00:00')
   })
 
+  it('告警的数值时区偏移与 Z 后缀等价', () => {
+    expect(formatOperatingTime('2026-12-01T12:22:02.702118+00:00')).toBe('2026-12-01 20:22:02')
+    expect(formatOperatingTime('2026-12-01T20:22:02+08:00')).toBe('2026-12-01 20:22:02')
+  })
+
   it('空值给破折号，坏值原样退回而不是编一个时间', () => {
     expect(formatOperatingTime(null)).toBe('—')
     expect(formatOperatingTime(undefined)).toBe('—')
     expect(formatOperatingTime('昨天下午')).toBe('昨天下午')
-    // 没有 Z 后缀 = 时区未知，猜一个正好错八小时，所以原样显示
+    // 缺少时区时原样显示
     expect(formatOperatingTime('2026-10-03T16:45:13')).toBe('2026-10-03T16:45:13')
   })
 

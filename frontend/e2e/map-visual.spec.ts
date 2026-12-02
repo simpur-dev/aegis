@@ -345,7 +345,7 @@ test('吉隆剖面读取加密高程，移动采样点会更新地图测线', as
 
 test('手机地图深链能直达地图，巡览与俯视控制都能点击', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 })
-  await page.goto('/dashboard?mapDebug=1#risk-map')
+  await page.goto('/dashboard?mapDebug=1&basemap=offline#risk-map')
   const map = page.locator('#risk-map')
   await expect(map.locator(MAP_CANVAS)).toBeVisible({ timeout: 60_000 })
   await expect.poll(() => map.evaluate((el) => {
@@ -368,11 +368,13 @@ test('全屏和内嵌地图支持滚轮缩放，地图外仍可滚动总览', as
       await page.goto('/dashboard?view=tibet&basemap=offline&mapDebug=1#risk-map')
       await expect(page.locator(MAP_CANVAS)).toBeVisible({ timeout: 60_000 })
     }
+    const explorer = page.locator('button[aria-controls="map-explorer"][aria-expanded="true"]')
+    if (await explorer.isVisible()) await explorer.click()
     await settle(page)
     const canvas = page.locator(MAP_CANVAS)
     const size = await canvas.boundingBox()
     expect(size).not.toBeNull()
-    await canvas.hover({ position: { x: size!.width * 0.62, y: size!.height * 0.54 } })
+    await canvas.hover({ position: { x: size!.width * 0.62, y: size!.height * 0.54 }, timeout: 10_000 })
     const before = await cameraHeight()
     const scrollBefore = await scrollPosition()
     expect(before).toBeGreaterThan(0)
@@ -395,10 +397,8 @@ test('全屏和内嵌地图支持滚轮缩放，地图外仍可滚动总览', as
 
 test('总览地图可见时建场，离开视口暂停，返回后复用原场景', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 })
-  await page.goto('/dashboard?mapDebug=1')
+  await page.goto('/dashboard?mapDebug=1&basemap=offline')
   await expect(page.getByRole('heading', { name: '现场监测' })).toBeVisible()
-  await expect(page.locator(MAP_CANVAS)).toHaveCount(0)
-  await page.getByTestId('dashboard-terrain').getByRole('link', { name: '区域风险地图' }).click()
   await expect(page.locator(MAP_CANVAS)).toBeVisible({ timeout: 60_000 })
   const renders = () => page.evaluate(() => {
     const debug = (window as unknown as { __aegisMap?: { viewer: import('cesium').Viewer } }).__aegisMap
@@ -407,11 +407,27 @@ test('总览地图可见时建场，离开视口暂停，返回后复用原场�
   await expect.poll(renders).toBe(true)
   const initialCanvas = await page.locator(MAP_CANVAS).elementHandle()
 
-  await page.locator('.main-content').evaluate((element) => { element.scrollTop = 0 })
+  await page.getByRole('button', { name: '展开监测' }).click()
+  await expect(page.locator('#overview-monitor-details').getByRole('heading', { name: '现场监测' })).toBeVisible()
+  await page.setViewportSize({ width: 1440, height: 300 })
+  await page.locator('.main-content').evaluate((element) => { element.scrollTop = element.scrollHeight })
   await expect.poll(renders).toBe(false)
-  await page.locator('#risk-map').scrollIntoViewIfNeeded()
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.locator(MAP_CANVAS).scrollIntoViewIfNeeded()
   await expect.poll(renders).toBe(true)
   expect(await page.locator(MAP_CANVAS).evaluate((element, initial) => element === initial, initialCanvas)).toBe(true)
+})
+
+test('手机总览主动打开地图前不拉地图 SDK 或监测明细', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  requestUrls = []
+  await page.goto('/dashboard?basemap=offline')
+  await expect(page.getByRole('button', { name: '打开交互地图' })).toBeVisible()
+  await expect(page.locator('#risk-map .map-shell')).toHaveCount(0)
+  await expect(page.locator('#overview-monitor-details')).toHaveCount(0)
+  expect(requestUrls.some((url) => /webapi\.amap\.com|\/api\/v1\/telemetry(?:\?|$)/.test(url))).toBe(false)
+  await page.getByRole('button', { name: '打开交互地图' }).click()
+  await expect(page.locator(MAP_CANVAS)).toBeVisible({ timeout: 60_000 })
 })
 
 test('飞行途中降低渲染分辨率，停稳后恢复地形精度', async ({ page }) => {

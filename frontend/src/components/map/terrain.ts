@@ -18,6 +18,20 @@ import { isLocalAssetUrl } from './offline'
 
 export type TerrainMode = 'quantized-mesh' | 'ellipsoid'
 
+export interface MapScale {
+  meters: number
+  width: number
+}
+
+/** Turn a measured horizontal ground span into a 1–2–5 scale bar. */
+export function mapScaleForSpan(metersAcross: number, pixelsAcross: number): MapScale | null {
+  if (!Number.isFinite(metersAcross) || metersAcross <= 0 || pixelsAcross <= 0) return null
+  const unit = 10 ** Math.floor(Math.log10(metersAcross))
+  const step = metersAcross / unit
+  const meters = unit * (step >= 5 ? 5 : step >= 2 ? 2 : 1)
+  return { meters, width: (pixelsAcross * meters) / metersAcross }
+}
+
 /** quantized-mesh 服务器必须暴露的元数据入口；探不到它就不要尝试。 */
 export const TERRAIN_METADATA_SUFFIX = 'layer.json'
 

@@ -167,15 +167,17 @@ export function resetHandlingSpace(nextClient: SpaceApiClient = spaceApi): void 
 }
 
 export function useHandlingSpace() {
-  function attachStream(handle: { events: Ref<StreamEvent[]>; connected: Ref<boolean> }): void {
+  function attachStream(handle: { events: Ref<StreamEvent[]>; connected: Ref<boolean>; active?: Ref<boolean> }): void {
     if (attached === handle.events) return
     for (const stop of stops) stop()
     attached = handle.events
     // immediate：挂上时流里已有的历史事件也要能补上（版本闸保证旧帧不覆盖新态）
     stops = [
-      watch(handle.events, onEvents, { immediate: true }),
+      watch(handle.events, (events) => {
+        if (handle.active?.value !== false) onEvents(events)
+      }, { immediate: true }),
       watch(handle.connected, (now, prev) => {
-        if (now && !prev) void syncAll()
+        if (now && !prev && handle.active?.value !== false) void syncAll()
       }),
     ]
   }

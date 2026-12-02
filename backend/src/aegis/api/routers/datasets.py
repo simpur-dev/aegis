@@ -15,6 +15,7 @@ from aegis.container import PlatformContainer
 from aegis.domain.operator import OperatorRole, role_at_least
 from aegis.integrations.dataset_catalog import Asset, CleanSelection, DatasetError, ToolRun
 from aegis.integrations.dataset_workbench import JobConflict, WorkbenchUnavailable
+from aegis.services.case_scene import VERSION_PATTERN, read_scene
 
 Container = Annotated[PlatformContainer, Depends(get_container)]
 OperatorKey = Annotated[str | None, Header(alias="X-Aegis-Operator-Key")]
@@ -98,9 +99,29 @@ def build_router() -> APIRouter:
         }
 
     @router.get("/{dataset_id}")
-    async def detail(dataset_id: str, ctn: Container, before: datetime | None = None, limit: int = Query(15, ge=1, le=50)):
+    async def detail(
+        dataset_id: str, ctn: Container, before: datetime | None = None, limit: int = Query(15, ge=1, le=50),
+        version: str | None = Query(None, pattern=VERSION_PATTERN),
+    ):
         asset = _asset(ctn, dataset_id)
         history = {"jobs": [], "versions": [], "next_before": None}
+        if asset.kind == "case-scene":
+            try:
+                _, scene, receipt = read_scene(ctn.datasets.root, version)
+            except FileNotFoundError:
+                return {
+                    "dataset": asset.describe(), **history, "scene_receipt": None,
+                    "file_reason": "请求的三维场景版本尚未发布或已经下线。",
+                }
+            except (ValueError, OSError):
+                return {
+                    "dataset": asset.describe(), **history, "scene_receipt": None,
+                    "file_reason": "三维场景的回执或产物未通过校验。",
+                }
+            return {
+                "dataset": asset.describe(), **history, "scene_receipt": receipt,
+                "scene_version": scene.version,
+            }
         if not asset.research_only or ctn.datasets.research:
             history = await ctn.datasets.detail(dataset_id, before=before, limit=limit)
         if asset.kind == "case-rain":

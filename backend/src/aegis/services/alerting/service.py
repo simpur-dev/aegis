@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any
 
 from aegis.domain.alert import Alert
@@ -105,6 +106,9 @@ class AlertService:
             drill=drill,
             limit=limit,
         )
+
+    async def urgent_counts(self, *, as_of: datetime) -> tuple[int, int]:
+        return await self._require().urgent_alert_counts(as_of=as_of)
 
     async def get(self, alert_id: str) -> dict[str, Any]:
         record = await self._require().get_alert(alert_id)

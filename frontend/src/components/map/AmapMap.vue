@@ -18,27 +18,31 @@ import { gcj02ToWgs84, wgs84ToGcj02 } from './gcj02'
 import { mapPalette } from '@/theme/map'
 import { useTheme } from '@/theme/useTheme'
 import { rainCellAt, rainSelectionPoint, weatherMarkerText, type WeatherMapLayer } from './weather'
+import { mapScaleForSpan, type MapScale } from './terrain'
 import type { TerrainProfilePoint } from './viewer'
 
 const props = defineProps<{
   plan: RenderPlan
+  selectedId?: string | null
   visibility: LayerVisibility
   camera: { center: LngLat; zoom: number; pitch: number; heading: number; mainlandChina: boolean; immediately: boolean; bounds: BBox }
   historicalSites?: readonly HistoricalSite[]
   weather?: WeatherMapLayer
   basemapStyle: AmapStyle
+  compact: boolean
   profile: readonly TerrainProfilePoint[]
   profileIndex: number
 }>()
 const emit = defineEmits<{
   (event: 'select', featureId: string | null): void
   (event: 'failure'): void
-  (event: 'view', bounds: BBox | null, zoom: number): void
+  (event: 'view', bounds: BBox | null, zoom: number, scale: MapScale | null): void
 }>()
 
 const { resolved } = useTheme()
 const host = ref<HTMLElement | null>(null)
 const loading = ref(false)
+const painted = ref(false)
 
 let amap: AMapNamespace | null = null
 let map: AMapMapInstance | null = null
@@ -49,6 +53,7 @@ let profileLine: AMapOverlay | null = null
 let profileMarker: AMapCircleMarker | null = null
 let renderedRain: WeatherMapLayer['rain']
 let unmounted = false
+let paintTimer = 0
 let wheelFrame = 0
 let wheelDelta = 0
 
@@ -79,7 +84,31 @@ function focusAt(point: LngLat): void {
   map?.setZoomAndCenter(Math.max(13, map.getZoom()), [lon, lat])
 }
 
-defineExpose({ zoomBy, focusAt })
+function fitArea(box: BBox, padding: number[]): boolean {
+  if (!map?.setBounds || !amap?.Bounds) return false
+  const sw = wgs84ToGcj02({ lon: box.west, lat: box.south })
+  const ne = wgs84ToGcj02({ lon: box.east, lat: box.north })
+  map.setBounds(new amap.Bounds([sw.lon, sw.lat], [ne.lon, ne.lat]), true, padding)
+  return true
+}
+
+defineExpose({ zoomBy, focusAt, fitArea })
+
+function scaleAtViewCenter(): MapScale | null {
+  const Pixel = amap?.Pixel
+  const target = host.value
+  if (!Pixel || !target || !map?.containerToLngLat || target.clientWidth < 100) return null
+  const x = target.clientWidth / 2
+  const y = target.clientHeight / 2
+  const left = map.containerToLngLat(new Pixel(x - 50, y))
+  const right = map.containerToLngLat(new Pixel(x + 50, y))
+  if (!left || !right) return null
+  const radians = Math.PI / 180
+  const north = Math.sin((right.getLat() - left.getLat()) * radians / 2)
+  const east = Math.sin((right.getLng() - left.getLng()) * radians / 2)
+  const arc = north ** 2 + Math.cos(left.getLat() * radians) * Math.cos(right.getLat() * radians) * east ** 2
+  return mapScaleForSpan(12_742_000 * Math.asin(Math.min(1, Math.sqrt(arc))), 100)
+}
 
 function reportView(): void {
   if (!map || unmounted) return
@@ -92,7 +121,7 @@ function reportView(): void {
     west: sw.getLng() - margin, south: sw.getLat() - margin,
     east: ne.getLng() + margin, north: ne.getLat() + margin,
   } : null
-  emit('view', box, Math.round(map.getZoom()))
+  emit('view', box, Math.round(map.getZoom()), scaleAtViewCenter())
 }
 
 function cameraCenter(): [number, number] {
@@ -129,9 +158,16 @@ async function ensureMap(pose?: CameraPose): Promise<boolean> {
       ...(satellite && Satellite ? { layers: RoadNet ? [new Satellite(), new RoadNet()] : [new Satellite()] } : {}),
       resizeEnable: true,
     })
-    map.on('complete', reportView)
+    paintTimer = window.setTimeout(() => emit('failure'), 15_000)
+    map.on('complete', () => {
+      window.clearTimeout(paintTimer)
+      painted.value = true
+      reportView()
+    })
     map.on('moveend', reportView)
     map.on('zoomend', reportView)
+    map.on('rotateend', reportView)
+    map.on('resize', reportView)
     map.on('zoomend', () => { draw(); drawWeather() })
     map.on('click', ({ lnglat }) => {
       const cells = props.weather?.cells
@@ -153,7 +189,8 @@ function draw(): void {
   if (overlays.length) map.remove(overlays)
   overlays = []
   const plan = props.plan
-  const historyColor = mapPalette(resolved.value).historicalMarker
+  const palette = mapPalette(resolved.value)
+  const historyColor = palette.historicalMarker
   for (const zone of props.visibility.hazards ? plan.hazards : []) {
     overlays.push(
       new amap.Polygon({
@@ -175,15 +212,16 @@ function draw(): void {
   ]
   for (const point of points) {
     const shifted = wgs84ToGcj02(point.lonlat)
+    const selected = point.id === props.selectedId
     const marker = new amap.CircleMarker({
       center: [shifted.lon, shifted.lat],
-      radius: 6,
-      strokeColor: point.colorCss,
-      strokeWeight: 2,
+      radius: selected ? 10 : 6,
+      strokeColor: selected ? palette.labelText : point.colorCss,
+      strokeWeight: selected ? 3 : 2,
       fillColor: point.colorCss,
-      fillOpacity: 0.55,
+      fillOpacity: selected ? 0.9 : 0.55,
       cursor: 'pointer',
-      zIndex: 30,
+      zIndex: selected ? 32 : 30,
       // 标题挂在 label 上：高德没有 Cesium 那套 disableDepthTest，靠 label 保证"点是谁"可读
       bubble: false,
     })
@@ -201,16 +239,19 @@ function draw(): void {
     button.addEventListener('click', () => emit('select', cluster.id))
     overlays.push(new amap.Marker({ position: [lon, lat], content: button, anchor: 'center' }))
   }
-  for (const site of map.getZoom() >= 10 ? props.historicalSites ?? [] : []) {
+  const gridVisible = !!props.weather?.cells.length
+  const siteMinZoom = gridVisible ? 9 : 10
+  const labelsBelow = gridVisible && props.compact
+  for (const site of map.getZoom() >= siteMinZoom ? props.historicalSites ?? [] : []) {
     if (props.weather?.points.some((point) => point.id === `weather-${site.id}` || (site.id === 'history-gyirong-port' && point.id === 'weather-gyirong-grid-reference'))) continue
     const { lon, lat } = site.mainlandChina ? wgs84ToGcj02(site.lonlat) : site.lonlat
     const label = document.createElement('button')
     label.type = 'button'
-    label.className = 'amap-history-marker'
+    label.className = labelsBelow ? 'amap-history-marker is-below' : 'amap-history-marker'
     label.textContent = site.label
     label.style.setProperty('--marker-accent', historyColor)
     label.addEventListener('click', () => emit('select', site.id))
-    const marker = new amap.Marker({ position: [lon, lat], content: label, anchor: 'bottom-center' })
+    const marker = new amap.Marker({ position: [lon, lat], content: label, anchor: labelsBelow ? 'top-center' : 'bottom-center' })
     overlays.push(marker)
   }
   if (overlays.length) map.add(overlays)
@@ -307,7 +348,7 @@ async function render(pose?: CameraPose): Promise<void> {
   if (await ensureMap(pose)) { draw(); drawWeather(); drawProfile() }
 }
 
-watch([() => props.plan, () => props.historicalSites, () => props.visibility], () => {
+watch([() => props.plan, () => props.historicalSites, () => props.visibility, () => props.selectedId, () => props.compact], () => {
   if (map) draw()
 })
 watch(() => props.weather?.points.map(({ id }) => id).join(), draw)
@@ -324,6 +365,8 @@ watch(() => props.profileIndex, moveProfileMarker)
 watch(resolved, draw)
 
 function destroyMap(): void {
+  window.clearTimeout(paintTimer)
+  painted.value = false
   if (wheelFrame) window.cancelAnimationFrame(wheelFrame)
   wheelFrame = 0
   wheelDelta = 0
@@ -355,8 +398,8 @@ onMounted(() => { void render() })
 
 <template>
   <div class="amap-frame">
-    <div ref="host" class="amap-host" data-testid="amap-host" @wheel.capture="zoomWithWheel" />
-    <div v-if="loading" class="amap-note" role="status">正在加载高德地图…</div>
+    <div ref="host" class="amap-host" :class="{ 'is-satellite': basemapStyle === 'satellite' }" data-testid="amap-host" @wheel.capture="zoomWithWheel" />
+    <div v-if="!painted" class="amap-note" role="status">正在加载高德地图…</div>
   </div>
 </template>
 
@@ -389,6 +432,11 @@ onMounted(() => { void render() })
 .amap-host {
   width: 100%;
   height: 100%;
+  isolation: isolate;
+}
+.amap-host.is-satellite {
+  /* The SDK applies a light inline background beneath transparent satellite tiles. */
+  background-color: var(--aeg-color-map-satellite-backdrop) !important;
 }
 .amap-host :deep(.amap-cluster-marker) {
   min-width: 30px;
@@ -427,9 +475,17 @@ onMounted(() => { void render() })
   background: var(--marker-accent);
   content: '';
 }
+.amap-host :deep(.amap-history-marker.is-below) {
+  margin: 9px 0 0;
+}
+.amap-host :deep(.amap-history-marker.is-below::after) {
+  top: auto;
+  bottom: calc(100% + 2px);
+}
 .amap-note {
   position: absolute;
   inset: 0;
+  z-index: 1;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -440,5 +496,9 @@ onMounted(() => { void render() })
   font-size: var(--aeg-font-sm);
   color: var(--aeg-color-text-secondary);
   background: var(--aeg-color-sunken);
+}
+.amap-host.is-satellite + .amap-note {
+  color: var(--aeg-color-map-satellite-loading-text);
+  background: var(--aeg-color-map-satellite-backdrop);
 }
 </style>

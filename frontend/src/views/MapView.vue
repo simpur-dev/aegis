@@ -12,15 +12,16 @@
  */
 
 import { message } from 'ant-design-vue'
-import { AimOutlined, AppstoreOutlined, BarChartOutlined, CloudOutlined, CompassOutlined, DownOutlined, InfoCircleOutlined, LinkOutlined, MinusOutlined, PauseOutlined, PlayCircleOutlined, PlusOutlined, ReloadOutlined, SettingOutlined } from '@ant-design/icons-vue'
+import { AimOutlined, AppstoreOutlined, BarChartOutlined, CloseOutlined, CloudOutlined, CompassOutlined, DownOutlined, InfoCircleOutlined, LinkOutlined, MinusOutlined, PauseOutlined, PlayCircleOutlined, PlusOutlined, ReloadOutlined, SettingOutlined } from '@ant-design/icons-vue'
 import { useDocumentVisibility, useElementSize, useIntersectionObserver, usePreferredReducedMotion } from '@vueuse/core'
-import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { useRoute, useRouter, type LocationQueryRaw } from 'vue-router'
 
 import mapApi, { isMissingResource, MAP_ASSET_PATHS, normalizeAnchors } from '@/api/map'
 import type { RegionAnchorDto, StationDto } from '@/api/map'
+import { overviewSelection, selectionQuery, type OverviewReading, type OverviewSelection, type OverviewSnapshot } from '@/api/overview'
 import type { ChainSummary, RiskLevel, TelemetryReading, WarningRecord } from '@/api/types'
-import type { BBox, LayerVisibility, MapLayers, PlanLayer } from '@/components/map/entities'
+import type { BBox, LayerVisibility, MapLayers, PlanLayer, RegionRisk } from '@/components/map/entities'
 import PageHero from '@/components/PageHero.vue'
 import {
   bboxOfPoints,
@@ -53,8 +54,8 @@ import AmapMap from '@/components/map/AmapMap.vue'
 import { GYIRONG_CASE, type HistoricalSite } from '@/components/map/gyirongCase'
 import gyirongRelief from '@/components/map/gyirong-relief.json'
 import gyirongGeography from '@/components/map/gyirong-geography.json'
-import { terrainProbeUrl } from '@/components/map/terrain'
-import type { HistoricalReliefStatus, LayerName, MapCameraView, MapScale, MapScene, MapSceneInfo, TerrainProfilePoint } from '@/components/map/viewer'
+import { terrainProbeUrl, type MapScale } from '@/components/map/terrain'
+import type { HistoricalReliefStatus, LayerName, MapCameraView, MapScene, MapSceneInfo, TerrainProfilePoint } from '@/components/map/viewer'
 import { useTheme } from '@/theme/useTheme'
 import { preferredBasemapMode, type AmapStyle, type BasemapMode, type MapPreset } from '@/components/map/external'
 import { amapConfigured } from '@/components/map/amap'
@@ -83,10 +84,15 @@ const amapPanel = ref<InstanceType<typeof AmapMap> | null>(null)
 let sceneSeq = 0
 /** 画布内部读不到 CSS 变量，所以主题要显式喂给场景（见 `@/theme/map`）。 */
 const { resolved: themeMode } = useTheme()
-const props = defineProps<{ embedded?: boolean }>()
+const props = defineProps<{ embedded?: boolean; snapshot?: OverviewSnapshot | null; selection?: OverviewSelection }>()
+const emit = defineEmits<{ select: [selection: OverviewSelection]; ready: []; refresh: [] }>()
 const route = useRoute()
 const router = useRouter()
-const preset = ref<MapPreset>(route.query.view === 'tibet' ? 'tibet' : 'gyirong')
+const overviewEmbedded = computed(() => !!props.embedded && props.snapshot !== undefined)
+const summaryTools = computed(() => overviewEmbedded.value && !('mapDebug' in route.query))
+const routePreset = (view: unknown): MapPreset => view === 'gyirong' || (view !== 'tibet' && !summaryTools.value) ? 'gyirong' : 'tibet'
+const preset = ref<MapPreset>(routePreset(route.query.view))
+const businessSelection = computed(() => overviewEmbedded.value ? props.selection ?? null : overviewSelection(route.query))
 const hasAmap = amapConfigured()
 const resolveBasemap = () => preferredBasemapMode(hasAmap && globalThis.navigator?.onLine !== false, route.query.basemap)
 const basemapMode = ref<BasemapMode>(resolveBasemap())
@@ -191,14 +197,20 @@ const weatherOpen = computed(() => weatherMode.value !== null)
 const weatherPicked = ref<string | null>(null)
 const weatherLayer = shallowRef<WeatherMapLayer>(EMPTY_WEATHER_LAYER)
 const weatherPosition = ref<{ at?: string; compare?: string }>({})
+let fittedMobileWeather: WeatherMode | null = null
 const rainSplit = ref(50)
-const shareHref = computed(() => new URL(router.resolve({ name: 'map', query: {
-  view: preset.value,
-  basemap: basemapMode.value,
-  style: amapStyle.value === 'road' && basemapMode.value === 'amap' ? 'road' : undefined,
-  mode: weatherMode.value ?? undefined,
-  ...weatherPosition.value,
-} }).href, window.location.href).href)
+const shareHref = computed(() => new URL(router.resolve({
+  name: overviewEmbedded.value ? 'dashboard' : 'map',
+  hash: overviewEmbedded.value ? '#risk-map' : undefined,
+  query: {
+    view: preset.value,
+    basemap: basemapMode.value,
+    style: amapStyle.value === 'road' && basemapMode.value === 'amap' ? 'road' : undefined,
+    mode: weatherMode.value ?? undefined,
+    ...selectionQuery(businessSelection.value),
+    ...weatherPosition.value,
+  },
+}).href, window.location.href).href)
 const shareOpen = ref(false)
 async function copyMapLink(): Promise<void> {
   try {
@@ -222,9 +234,10 @@ const visibleWeather = computed(() => {
 })
 const rainReplay = computed(() => weatherMode.value !== null && !isLiveWeather(weatherMode.value))
 const showExplorer = computed(() =>
-  !settingsOpen.value && (profileOpen.value || (explorerOpen.value && !weatherOpen.value))
+  !summaryTools.value && !settingsOpen.value && (profileOpen.value || (explorerOpen.value && (!weatherOpen.value || !compact.value)))
     && (compact.value ? mobilePane.value === null : panelsCollapsed.value),
 )
+const profileOnly = computed(() => weatherOpen.value && (compact.value || !explorerOpen.value))
 const cameraBounds = shallowRef<BBox>(isCase.value ? GYIRONG_CASE.bounds : TIBET_RECTANGLE)
 const cameraInMainland = ref(!isCase.value)
 const fitCurrentViewport = ref(!isCase.value)
@@ -254,24 +267,58 @@ const amapCamera = computed(() => {
 function toggleMobilePane(pane: 'status' | 'layers'): void {
   stopTour()
   closeWeather()
+  if (route.query.mode) saveMapQuery({ mode: undefined, at: undefined, compare: undefined })
+  closeSettings()
   mobilePane.value = mobilePane.value === pane ? null : pane
 }
 
 function toggleExplorer(): void {
-  if (showExplorer.value && !weatherOpen.value) {
+  if (showExplorer.value && explorerOpen.value && !profileOnly.value) {
     stopTour()
     explorerOpen.value = false
     profileOpen.value = false
     return
   }
-  closeWeather()
-  settingsOpen.value = false
+  if (compact.value && weatherOpen.value) closeWeatherPanel()
+  closeSettings()
   mobilePane.value = null
   panelsCollapsed.value = true
   explorerOpen.value = true
 }
 
+function saveMapQuery(query: LocationQueryRaw): void {
+  if (!props.embedded && route.name === 'map') void router.replace({ query: { ...route.query, ...query } })
+}
+
+function closeSettings(restoreFocus = false): void {
+  settingsOpen.value = false
+  shareOpen.value = false
+  if (restoreFocus) toolbarRef.value?.querySelector<HTMLButtonElement>('.map-settings-toggle')?.focus()
+}
+
+function toggleSettings(): void {
+  stopTour()
+  if (settingsOpen.value) closeSettings()
+  else settingsOpen.value = true
+}
+
+function onMapPointer(): void {
+  interruptTour()
+  if (isCase.value && !props.embedded && settingsOpen.value) closeSettings()
+}
+
+function onEscape(event: KeyboardEvent): void {
+  if (event.defaultPrevented) return
+  if (settingsOpen.value) closeSettings(true)
+  else if (weatherOpen.value) closeWeatherPanel()
+  else if (showExplorer.value) {
+    toggleExplorer()
+    toolbarRef.value?.querySelector<HTMLButtonElement>('.map-explorer-toggle')?.focus()
+  }
+}
+
 function closeWeather(): void {
+  fittedMobileWeather = null
   weatherMode.value = null
   weatherPosition.value = {}
   weatherPicked.value = null
@@ -281,11 +328,17 @@ function closeWeather(): void {
 function closeWeatherPanel(): void {
   toolbarRef.value?.querySelector<HTMLButtonElement>('[aria-controls="map-weather"][aria-pressed="true"]')?.focus({ preventScroll: true })
   closeWeather()
+  saveMapQuery({ mode: undefined, at: undefined, compare: undefined })
 }
 
 function toggleWeather(mode: WeatherMode): void {
-  if (weatherMode.value === mode) closeWeather()
-  else changeWeatherMode(mode)
+  if (weatherMode.value === mode || (isLiveWeather(mode) && isLiveWeather(weatherMode.value))) closeWeatherPanel()
+  else chooseWeatherMode(mode)
+}
+
+function chooseWeatherMode(mode: WeatherMode): void {
+  changeWeatherMode(mode)
+  saveMapQuery({ view: preset.value, mode, at: undefined, compare: undefined })
 }
 
 function changeWeatherMode(mode: WeatherMode): void {
@@ -300,13 +353,35 @@ function changeWeatherMode(mode: WeatherMode): void {
   weatherMode.value = mode
   panelsCollapsed.value = true
   mobilePane.value = null
-  settingsOpen.value = false
+  closeSettings()
 }
 
-function fitWeather(bounds: BBox): void {
+async function fitWeather(bounds: BBox, automatic = false): Promise<void> {
   if (!isCase.value) selectPreset('gyirong')
   const box = expandBBox(bounds, compact.value ? 0.29 : 0.15)
   if (compact.value && weatherOpen.value) {
+    const mode = weatherMode.value
+    const map = shellRef.value
+    if (map && basemapMode.value === 'amap') {
+      const wasOverhead = overhead.value
+      overhead.value = true
+      await nextTick()
+      if (weatherMode.value !== mode || settingsOpen.value) return
+      const frame = map.getBoundingClientRect()
+      const panel = map.querySelector<HTMLElement>('#map-weather')?.getBoundingClientRect()
+      const bar = toolbarRef.value?.getBoundingClientRect()
+      if (panel && bar && panel.top - bar.bottom >= 76) {
+        const top = Math.ceil(bar.bottom - frame.top) + 22
+        const bottom = Math.ceil(frame.bottom - panel.top) + 36
+        // Fit the labels as well as their point coordinates, leaving room for zoom controls on the right.
+        if (amapPanel.value?.fitArea(box, [top, bottom, 116, 76])) return
+      }
+      if (automatic) {
+        overhead.value = wasOverhead
+        fittedMobileWeather = null
+        return
+      }
+    }
     // Leave the data in the exposed map area above the weather sheet.
     const shift = (bounds.north - bounds.south) * (isLiveWeather(weatherMode.value) ? 0.64 : 0.41)
     box.south -= shift
@@ -314,6 +389,20 @@ function fitWeather(bounds: BBox): void {
   }
   moveCamera(box, true, true)
 }
+
+function fitMobileWeatherOnce(): void {
+  const mode = weatherMode.value
+  const hasPoints = visibleWeather.value.points.length > 0 || visibleWeather.value.cells.length > 0
+  if (!mode || fittedMobileWeather === mode || !isCase.value || !compact.value || !hasPoints
+    || settingsOpen.value || basemapMode.value !== 'amap') return
+  const bounds = bboxOfPoints(GYIRONG_CASE.sites.map((site) => site.lonlat))
+  if (!bounds) return
+  fittedMobileWeather = mode
+  void fitWeather(bounds, true)
+}
+
+watch([weatherMode, compact, () => visibleWeather.value.points.length > 0 || visibleWeather.value.cells.length > 0],
+  fitMobileWeatherOnce, { flush: 'post' })
 const regionCode = ref<string>('')
 const observedRegionCodes = ref<string[]>([])
 /** 第几趟 `load()`：换筛选、点刷新、30 秒自动刷新都算一次，只有最新那趟的结果才落页面。 */
@@ -328,16 +417,37 @@ const visibility = ref<LayerVisibility>({ ...DEFAULT_LAYER_VISIBILITY })
 const selectedId = ref<string | null>(null)
 /** 「定位到有点的区域」按完之后的下落；空串表示没什么要说。 */
 const focusNote = ref('')
+let mapReadySent = false
+const overviewMonitor = computed(() => props.snapshot?.monitor.data)
+const overviewWarningRows = computed(() => props.snapshot?.warnings.data?.items)
+const overviewRiskRows = computed(() => props.snapshot?.risk.data?.items)
+const overviewFeatures = computed(() => props.snapshot?.map?.data?.features)
+
+const overviewRisks = computed<Record<string, RegionRisk>>(() =>
+  Object.fromEntries((overviewRiskRows.value ?? []).map((risk) => [risk.region_code, {
+    regionCode: risk.region_code,
+    riskLevel: risk.risk_level,
+    hazardType: risk.hazard_type,
+    confidence: risk.confidence,
+    rationale: risk.disclaimer ?? '',
+    source: 'chain',
+    at: risk.assessed_at ?? null,
+  }])),
+)
 
 /** 纯逻辑装配：一处产出全部图层数据，页面其余部分只读它。 */
 const layers = computed<MapLayers>(() =>
   buildLayers({
-    readings: readings.value,
-    stations: stations.value,
-    warnings: warnings.value,
+    readings: overviewEmbedded.value
+      ? overviewMonitor.value?.readings.filter((row): row is OverviewReading & { value: number } => typeof row.value === 'number' && Number.isFinite(row.value)) ?? []
+      : readings.value,
+    stations: overviewEmbedded.value ? overviewMonitor.value?.stations ?? [] : stations.value,
+    warnings: overviewEmbedded.value ? overviewWarningRows.value ?? [] : warnings.value,
     chains: chains.value,
     anchors: anchors.value,
     hazardZones: hazardDocument.value,
+    regionRisks: overviewEmbedded.value ? overviewRisks.value : undefined,
+    verifiedStationLocations: overviewEmbedded.value,
   }),
 )
 
@@ -346,7 +456,19 @@ const layers = computed<MapLayers>(() =>
  * 只在这一个地方落地：`viewLayers` 是唯一被送去渲染与计数的图层集，`layers` 保持全量给图例读数用。
  */
 const riskFilter = ref<RiskLevel[]>([])
-const viewLayers = computed(() => filterLayersByRisk(layers.value, riskFilter.value))
+const viewLayers = computed(() => {
+  const visible = filterLayersByRisk(layers.value, riskFilter.value)
+  if (!overviewEmbedded.value || !overviewFeatures.value) return visible
+  const stations = new Set(overviewFeatures.value.filter((feature) => feature.kind === 'station').map((feature) => feature.id))
+  const warnings = new Set(overviewFeatures.value.filter((feature) => feature.kind === 'warning')
+    .map((feature) => `${feature.id}@${feature.region_code ?? ''}`))
+  return {
+    ...visible,
+    stations: visible.stations.filter((station) => stations.has(station.stationId)),
+    warnings: visible.warnings.filter((warning) => warnings.has(`${warning.warningId}@${warning.regionCode}`)),
+    reach: visible.reach.filter((item) => warnings.has(`${item.warningId}@${item.regionCode}`)),
+  }
+})
 
 /** 面板里的图层计数是**筛后**的，全量另给一份用于"2 / 6"这种写法。 */
 const plan = computed(() => {
@@ -372,7 +494,10 @@ const plottedTotal = computed(() =>
   plottedCount(filterLayersByViewport({ bbox: bbox.value, layers: viewLayers.value }), visibility.value),
 )
 const regionOptions = computed(() =>
-  [...new Set([...anchors.value.map((anchor) => anchor.code), ...observedRegionCodes.value, regionCode.value])]
+  [...new Set([
+    ...anchors.value.map((anchor) => anchor.code), ...observedRegionCodes.value,
+    ...Object.keys(overviewRisks.value), regionCode.value,
+  ])]
     .filter(Boolean)
     .sort(),
 )
@@ -456,10 +581,10 @@ async function load(): Promise<void> {
   const collected: string[] = []
   if (isMissingResource(rejectedReason(stationList))) collected.push('暂无站点坐标。缺少坐标的站点可在未定位清单查看。')
   if (isMissingResource(rejectedReason(anchorFile))) {
-    collected.push('区域定位资料缺失。只有已知坐标的业务记录可以落点。')
+    collected.push('区域定位点未配置。已有坐标的站点和预警仍可显示。')
   }
   if (isMissingResource(rejectedReason(zoneFile))) {
-    collected.push('灾害分区边界资料缺失，当前无法显示分区面。')
+    collected.push('灾害分区面未配置。')
   }
   for (const result of [telemetry, warningList, eventList]) {
     const reason = rejectedReason(result)
@@ -469,12 +594,25 @@ async function load(): Promise<void> {
   loading.value = false
 }
 
+async function loadOverviewGeography(): Promise<void> {
+  const seq = ++loadSeq
+  const [anchorFile, zoneFile] = await Promise.allSettled([mapApi.regionAnchors(), mapApi.hazardZones()])
+  if (seq !== loadSeq) return
+  anchors.value = normalizeAnchors(settled(anchorFile))
+  hazardDocument.value = settled(zoneFile)
+}
+
 function refreshMap(): void {
-  void load()
+  if (overviewEmbedded.value) emit('refresh')
+  else void load()
   void probeNetwork()
 }
 
 function changeRegion(): void {
+  if (overviewEmbedded.value) {
+    emit('select', regionCode.value ? { kind: 'region', regionCode: regionCode.value } : null)
+    return
+  }
   readings.value = []
   warnings.value = []
   stations.value = []
@@ -537,7 +675,7 @@ async function initScene(): Promise<void> {
         if (seq === sceneSeq) updateMapView(next, nextZoom)
       },
       onSelect: (featureId) => {
-        if (seq === sceneSeq) showFeature(featureId)
+        if (seq === sceneSeq) selectFeature(featureId)
       },
       themeMode: themeMode.value,
     })
@@ -566,10 +704,16 @@ async function initScene(): Promise<void> {
   }
 }
 
-function updateMapView(next: BBox | null, nextZoom: number): void {
+function updateMapView(next: BBox | null, nextZoom: number, nextScale?: MapScale | null): void {
   weatherViewport.value = next
   bbox.value = next ? expandBBox(next) : null
   zoom.value = nextZoom
+  if (nextScale !== undefined) scale.value = nextScale
+  if (nextScale !== undefined) fitMobileWeatherOnce()
+  if (next && !mapReadySent) {
+    mapReadySent = true
+    emit('ready')
+  }
 }
 
 function onToggle(layer: PlanLayer, visible: boolean): void {
@@ -587,7 +731,7 @@ function onToggleRisk(level: RiskLevel): void {
 
 function showFeature(id: string | null): void {
   if (id === 'atlas-gyirong' && !isCase.value) {
-    selectPreset('gyirong')
+    choosePreset('gyirong')
     return
   }
   if (id?.startsWith('atlas-') && !isCase.value) {
@@ -607,25 +751,34 @@ function showFeature(id: string | null): void {
   }
   const site = isCase.value && GYIRONG_CASE.sites.find((item) => item.id === id)
   if (site) {
+    if (compact.value && weatherOpen.value) closeWeatherPanel()
     selectedId.value = null
     activeCaseSite.value = site
     explorerOpen.value = true
     caseExpanded.value = true
     panelsCollapsed.value = true
     mobilePane.value = null
-    settingsOpen.value = false
+    closeSettings()
     return
   }
   selectedId.value = id
   if (!id) return
-  closeWeather()
+  if (weatherOpen.value) closeWeatherPanel()
   if (compact.value) mobilePane.value = 'layers'
   else panelsCollapsed.value = false
 }
 
 function selectFeature(id: string | null): void {
-  showFeature(id)
   const feature = detailOf(layers.value, id)
+  if (overviewEmbedded.value && !id) return
+  if (overviewEmbedded.value && feature) {
+    if (feature.kind === 'station') emit('select', { kind: 'station', stationId: feature.stationId, regionCode: feature.regionCode })
+    else if (feature.kind === 'warning' || feature.kind === 'reach') {
+      emit('select', { kind: 'warning', warningId: feature.warningId, regionCode: feature.regionCode })
+    } else if (feature.regionCode) emit('select', { kind: 'region', regionCode: feature.regionCode })
+    return
+  }
+  showFeature(id)
   if (feature && 'lonlat' in feature && feature.lonlat) focusBusinessPoint(feature.lonlat)
 }
 
@@ -644,6 +797,50 @@ function moveCamera(bounds: BBox, mainlandChina = !isCase.value, fit = false): v
   if (basemapMode.value === 'offline') scene.value?.fitBBox(bounds, flightDuration.value)
 }
 
+const selectionTarget = computed(() => {
+  const selection = businessSelection.value
+  if (!selection) return null
+  let featureId: string | null = null
+  let selectionRegion = selection.regionCode
+  if (selection.kind === 'station') featureId = `station:${selection.stationId}`
+  if (selection.kind === 'warning') {
+    if (!selectionRegion) {
+      const warningList = overviewEmbedded.value ? overviewWarningRows.value : warnings.value
+      selectionRegion = warningList?.find((warning) => warning.warning_id === selection.warningId)?.region_codes[0] ?? ''
+    }
+    featureId = `warning:${selection.warningId}@${selectionRegion}`
+  }
+  const feature = detailOf(layers.value, featureId)
+  const regionAnchor = selectionRegion ? anchors.value.find((anchor) => anchor.code === selectionRegion) : undefined
+  const matchingRegion = !selectionRegion || feature?.regionCode === selectionRegion
+  const exactPoint = feature && matchingRegion && 'lonlat' in feature ? feature.lonlat : null
+  const regionPoints = !exactPoint && selectionRegion
+    ? layers.value.stations.filter((station) => station.regionCode === selectionRegion).map((station) => station.lonlat)
+    : []
+  const point = exactPoint ?? (selection.kind === 'region' ? regionAnchor : null)
+  const extent = point ? bboxOfPoints([point]) : bboxOfPoints(regionPoints)
+  return {
+    featureId,
+    selectionRegion,
+    extent,
+    note: !extent ? '当前对象暂无可核验的地图坐标。'
+      : !point && selection.kind !== 'region' ? '当前对象暂无精确坐标，地图定位到该区划已登记的站点。' : '',
+  }
+})
+
+// Compare the target, rather than the snapshot identity, so refreshes never steal the user's camera.
+watch(() => JSON.stringify(selectionTarget.value), () => {
+  const target = selectionTarget.value
+  selectedId.value = target?.featureId ?? null
+  if (overviewEmbedded.value) regionCode.value = target?.selectionRegion ?? ''
+  focusNote.value = target?.note ?? ''
+  if (!target?.extent) return
+  const { west, south, east, north } = target.extent
+  const margin = overviewEmbedded.value ? 0.10 : 0.045
+  stopTour()
+  moveCamera({ west: west - margin, south: south - margin, east: east + margin, north: north + margin }, true, true)
+}, { immediate: true, flush: 'post' })
+
 function selectPreset(next: MapPreset): void {
   stopTour()
   const mode = weatherMode.value
@@ -651,10 +848,9 @@ function selectPreset(next: MapPreset): void {
   if (preset.value !== next) {
     reconnectBasemap = canReconnect() && navigator.onLine === false
     preset.value = next
+    if (returningFromAmapGlobe) basemapMode.value = resolveBasemap()
     returningFromAmapGlobe = false
-    basemapMode.value = resolveBasemap()
     explorerOpen.value = basemapMode.value === 'offline'
-    basemapWarning.value = ''
   }
   selectedId.value = null
   weatherPicked.value = null
@@ -667,6 +863,15 @@ function selectPreset(next: MapPreset): void {
   profileOpen.value = false
   if (basemapMode.value === 'offline') scene.value?.setHistoryVisible(isCase.value)
   visitChapter(0)
+}
+
+function choosePreset(next: MapPreset): void {
+  selectPreset(next)
+  saveMapQuery({
+    view: next,
+    mode: weatherMode.value ?? undefined,
+    ...(!weatherOpen.value ? { at: undefined, compare: undefined } : {}),
+  })
 }
 
 function visitChapter(index: number): void {
@@ -687,9 +892,12 @@ function visitChapter(index: number): void {
   }
   const { target: { lon, lat }, rangeM } = next.view
   const halfSpan = rangeM / 165_000
-  cameraBounds.value = { west: lon - halfSpan, east: lon + halfSpan, south: lat - halfSpan * 0.64, north: lat + halfSpan * 0.64 }
+  const caseOverview = isCase.value && index === 0
+  cameraBounds.value = caseOverview
+    ? { ...GYIRONG_CASE.bounds }
+    : { west: lon - halfSpan, east: lon + halfSpan, south: lat - halfSpan * 0.64, north: lat + halfSpan * 0.64 }
   cameraInMainland.value = next.site?.mainlandChina ?? !isCase.value
-  fitCurrentViewport.value = true
+  fitCurrentViewport.value = !caseOverview
   cameraShot.value = next.view
   chapterZoomLocked.value = !!next.site
   overhead.value = false
@@ -840,11 +1048,16 @@ let dataTimer: number | undefined
 let probeTimer: number | undefined
 
 onMounted(() => {
-  refreshMap()
+  if (overviewEmbedded.value) {
+    void loadOverviewGeography()
+    void probeNetwork()
+  } else refreshMap()
   void initScene()
-  dataTimer = window.setInterval(() => {
-    if (autoRefresh.value && !loading.value && mapActive.value) void load()
-  }, DATA_REFRESH_MS)
+  if (!overviewEmbedded.value) {
+    dataTimer = window.setInterval(() => {
+      if (autoRefresh.value && !loading.value && mapActive.value) void load()
+    }, DATA_REFRESH_MS)
+  }
   probeTimer = window.setInterval(() => {
     if (mapActive.value) void probeNetwork()
   }, PROBE_REFRESH_MS)
@@ -883,7 +1096,10 @@ watch(sceneError, (error) => {
 watch([scene, profileOpen, profile, profileIndex], ([map, open, samples, index]) => {
   map?.showProfile(open ? samples : EMPTY_PROFILE, index)
 })
-watch(() => route.query.view, (view) => selectPreset(view === 'tibet' ? 'tibet' : 'gyirong'))
+watch(() => route.query.view, (view) => {
+  const next = routePreset(view)
+  if (next !== preset.value) selectPreset(next)
+})
 watch(() => route.query.mode, () => {
   const mode = linkedWeather()
   if (mode) changeWeatherMode(mode)
@@ -896,6 +1112,7 @@ watch(() => route.query.basemap, () => {
 watch(() => route.query.style, (style) => { amapStyle.value = style === 'road' ? 'road' : 'satellite' })
 
 function chooseBasemap(mode: BasemapMode): void {
+  if (mode === basemapMode.value) return
   stopTour()
   reconnectBasemap = false
   pendingGlobe = false
@@ -916,9 +1133,14 @@ function chooseBasemap(mode: BasemapMode): void {
       cameraBounds.value = view
       fitCurrentViewport.value = true
     }
-    settingsOpen.value = false
   }
   basemapMode.value = mode
+  saveMapQuery({ basemap: mode })
+}
+
+function chooseAmapStyle(style: AmapStyle): void {
+  amapStyle.value = style
+  saveMapQuery({ style: style === 'road' ? 'road' : undefined })
 }
 
 function onAmapFailure(): void {
@@ -977,8 +1199,12 @@ watch(visibility, (value) => {
   <div
     ref="shellRef"
     class="map-shell"
-    :class="{ 'is-embedded': embedded, 'is-panels-collapsed': panelsCollapsed, 'is-compact': compact, 'is-amap': basemapMode === 'amap', 'is-exploring': showExplorer, 'is-weather-open': weatherOpen, 'is-rain-replay': rainReplay }"
+    :class="{ 'is-embedded': embedded, 'is-overview-map': summaryTools, 'is-gyirong': isCase,
+      'is-panels-collapsed': panelsCollapsed, 'is-compact': compact, 'is-amap': basemapMode === 'amap',
+      'is-exploring': showExplorer, 'is-weather-open': weatherOpen, 'is-rain-replay': rainReplay,
+      'is-settings-open': settingsOpen, 'is-pane-open': compact && mobilePane !== null }"
     :style="{ '--map-bar-end': toolbarHeight > 0 ? `${toolbarHeight + 24}px` : '78px' }"
+    @keydown.esc="onEscape"
   >
     <!-- 顶部悬浮工具条：标题 + 底图/区域/刷新/定位/自动刷新，半透明压在图上 -->
     <div ref="toolbarRef" class="map-floatbar">
@@ -986,7 +1212,7 @@ watch(visibility, (value) => {
         v-if="!embedded"
         class="map-floatbar__hero"
         hide-ridge
-        title="区域风险地图"
+        :title="isCase ? '吉隆口岸地图' : '区域风险地图'"
         :badge="basemapSummary"
         caption="查看吉隆案例地形、卫星影像和全域监测图层。"
       />
@@ -996,12 +1222,12 @@ watch(visibility, (value) => {
         :aria-expanded="settingsOpen"
         aria-controls="map-tools"
         data-testid="map-settings"
-        @click="stopTour(); settingsOpen = !settingsOpen"
+        @click="toggleSettings"
       >
         <template #icon><SettingOutlined aria-hidden="true" /></template>
         <span class="map-settings-label">地图设置</span>
       </a-button>
-      <div class="map-weather-controls" role="group" aria-label="天气图层">
+      <div v-if="!summaryTools" class="map-weather-controls" role="group" aria-label="天气图层">
         <template v-if="isCase">
           <button type="button" aria-controls="map-weather" :aria-pressed="weatherMode === 'case'" @click="toggleWeather('case')">案例同期</button>
           <button type="button" aria-controls="map-weather" :aria-pressed="weatherMode === 'daily'" @click="toggleWeather('daily')">历史对照</button>
@@ -1013,33 +1239,37 @@ watch(visibility, (value) => {
           <BarChartOutlined aria-hidden="true" /> 县域小时降水
         </button>
       </div>
-      <div class="map-preset" role="group" aria-label="地图视野">
-        <button type="button" :aria-pressed="isCase" @click="selectPreset('gyirong')">吉隆案例</button>
-        <button type="button" :aria-pressed="!isCase" @click="selectPreset('tibet')">西藏全域</button>
+      <div v-if="!summaryTools" class="map-preset" role="group" aria-label="地图视野">
+        <button type="button" :aria-pressed="isCase" @click="choosePreset('gyirong')">吉隆案例</button>
+        <button type="button" :aria-pressed="!isCase" @click="choosePreset('tibet')">西藏全域</button>
       </div>
-      <button type="button" class="map-explorer-toggle" aria-controls="map-explorer" :aria-expanded="showExplorer" @click="toggleExplorer">
+      <button v-if="!summaryTools" type="button" class="map-explorer-toggle" aria-controls="map-explorer" :aria-expanded="showExplorer" @click="toggleExplorer">
         <CompassOutlined aria-hidden="true" /> {{ isCase ? '案例视角' : '全域视角' }}
       </button>
       <a-button
-        v-if="panelsCollapsed && !compact && !weatherOpen"
+        v-if="!summaryTools && panelsCollapsed && !compact && !weatherOpen"
         class="map-expand-btn"
         aria-controls="map-layers"
         data-testid="toggle-panels-expand"
-        @click="stopTour(); settingsOpen = false; panelsCollapsed = false"
+        @click="stopTour(); closeSettings(); panelsCollapsed = false"
       >
         <template #icon><AppstoreOutlined aria-hidden="true" /></template>
         图层与状态
       </a-button>
-      <div v-show="settingsOpen" id="map-tools" class="map-floatbar__tools">
-        <a-radio-group :value="basemapMode" size="small" button-style="solid" aria-label="底图来源" data-testid="basemap-mode" @update:value="chooseBasemap">
+      <div v-show="settingsOpen" id="map-tools" class="map-floatbar__tools" role="region" aria-label="地图设置">
+        <header v-if="isCase && !embedded" class="map-tools-head">
+          <strong>地图设置</strong>
+          <button type="button" aria-label="关闭地图设置" @click="closeSettings(true)"><CloseOutlined /></button>
+        </header>
+        <a-radio-group :value="basemapMode" class="map-engine-choice" size="small" button-style="solid" aria-label="底图来源" data-testid="basemap-mode" @update:value="chooseBasemap">
           <a-radio-button value="amap">高德地图</a-radio-button>
           <a-radio-button value="offline">本地地形</a-radio-button>
         </a-radio-group>
-        <a-radio-group v-if="basemapMode === 'amap'" v-model:value="amapStyle" size="small" button-style="solid" aria-label="高德底图样式">
+        <a-radio-group v-if="basemapMode === 'amap'" :value="amapStyle" class="map-engine-choice" size="small" button-style="solid" aria-label="高德底图样式" @update:value="chooseAmapStyle">
           <a-radio-button value="satellite">卫星影像</a-radio-button>
           <a-radio-button value="road">道路地图</a-radio-button>
         </a-radio-group>
-        <a-select v-model:value="regionCode" class="map-region" show-search option-filter-prop="label" placeholder="全部区域" aria-label="区域" @change="changeRegion">
+        <a-select v-if="!isCase || embedded" v-model:value="regionCode" class="map-region" show-search option-filter-prop="label" placeholder="全部区域" aria-label="区域" @change="changeRegion">
           <a-select-option value="" label="全部区域">全部区域</a-select-option>
           <a-select-option v-for="code in regionOptions" :key="code" :value="code" :label="regionLabel(code)">{{ regionLabel(code) }}</a-select-option>
         </a-select>
@@ -1053,11 +1283,11 @@ watch(visibility, (value) => {
           <template #icon><ReloadOutlined aria-hidden="true" /></template>
           刷新
         </a-button>
-        <a-button v-if="basemapMode === 'offline'" @click="focusAll">
+        <a-button v-if="basemapMode === 'offline' && (!isCase || embedded)" @click="focusAll">
           <template #icon><AimOutlined aria-hidden="true" /></template>
           定位站点
         </a-button>
-        <div class="map-auto-refresh">
+        <div v-if="!overviewEmbedded" class="map-auto-refresh">
           <a-switch v-model:checked="autoRefresh" aria-label="自动刷新" />
           <span class="muted">30 秒自动刷新</span>
         </div>
@@ -1074,16 +1304,18 @@ watch(visibility, (value) => {
     </div>
 
     <!-- 地图铺满整块，左右列与顶部条都是悬浮层 -->
-    <div class="map-frame" @pointerdown.capture="interruptTour" @wheel.capture="interruptTour">
+    <div class="map-frame" @pointerdown.capture="onMapPointer" @wheel.capture="interruptTour">
       <!-- 高德 JS API 是另一套渲染引擎，与 Cesium 不叠在同一块画布上：整块换表面 -->
       <AmapMap
         v-if="basemapMode === 'amap'"
         :key="preset"
         ref="amapPanel"
         :plan="plan"
+        :selected-id="selectedId"
         :visibility="visibility"
         :camera="amapCamera"
         :basemap-style="amapStyle"
+        :compact="compact"
         :historical-sites="isCase ? GYIRONG_CASE.sites : undefined"
         :weather="visibleWeather"
         :profile="isCase && profileOpen ? profile : EMPTY_PROFILE"
@@ -1114,7 +1346,7 @@ watch(visibility, (value) => {
       </template>
     </div>
 
-    <div v-if="!settingsOpen && (weatherOpen || (compact ? mobilePane === null : panelsCollapsed))" class="map-camera-controls" role="group" aria-label="地图视角">
+    <div v-if="(!settingsOpen || (isCase && !compact)) && (weatherOpen || (compact ? mobilePane === null : panelsCollapsed))" class="map-camera-controls" role="group" aria-label="地图视角">
       <button type="button" :aria-label="overhead ? '切换倾斜视角' : '切换俯视视角'" :title="overhead ? '切换倾斜视角' : '切换俯视视角'" @click="changePerspective">
         <CompassOutlined aria-hidden="true" />
       </button>
@@ -1131,19 +1363,19 @@ watch(visibility, (value) => {
     <MapWeatherPanel
       class="map-weather-position" :mode="weatherMode" :picked="weatherPicked" :compact="compact" :warnings-visible="visibility.warnings"
       :split-comparison="basemapMode === 'offline'" :split="rainSplit / 100"
-      @close="closeWeatherPanel" @layer="weatherLayer = $event" @mode="changeWeatherMode"
+      @close="closeWeatherPanel" @layer="weatherLayer = $event" @mode="chooseWeatherMode"
       @profile="toggleProfile" @position="weatherPosition = $event"
       @fit="fitWeather" @toggle-risk="onToggle('warnings', !visibility.warnings)"
     />
 
-    <aside v-if="showExplorer" id="map-explorer" class="map-case" :class="{ 'is-profile-only': weatherOpen }" aria-labelledby="map-case-title" data-testid="map-explorer">
+    <aside v-if="showExplorer" id="map-explorer" class="map-case" :class="{ 'is-profile-only': profileOnly }" aria-labelledby="map-case-title" data-testid="map-explorer">
       <header class="map-case__heading">
         <div>
           <div class="map-case__meta">
             <template v-if="isCase">历史案例 <time :datetime="GYIRONG_CASE.date">{{ GYIRONG_CASE.date }}</time></template>
             <template v-else>全域地形</template>
           </div>
-          <h2 :id="weatherOpen ? undefined : 'map-case-title'">{{ isCase ? '吉隆口岸冰岩崩–泥石流' : '西藏全域探索' }}</h2>
+          <h2 :id="profileOnly ? undefined : 'map-case-title'">{{ isCase ? '吉隆口岸冰岩崩–泥石流' : '西藏全域探索' }}</h2>
         </div>
         <button type="button" class="map-case__play" :aria-pressed="touring" @click="toggleTour">
           <PauseOutlined v-if="touring" aria-hidden="true" /><PlayCircleOutlined v-else aria-hidden="true" />
@@ -1164,13 +1396,13 @@ watch(visibility, (value) => {
         <button v-if="isCase" type="button" :aria-expanded="caseExpanded" aria-controls="map-case-details" @click="caseExpanded = !caseExpanded">
           <DownOutlined aria-hidden="true" /> 案例资料
         </button>
-        <button v-else type="button" @click="changeWeatherMode('hourly')"><CloudOutlined aria-hidden="true" /> 小时雨量回放</button>
+        <button v-else type="button" @click="chooseWeatherMode('hourly')"><CloudOutlined aria-hidden="true" /> 小时雨量回放</button>
         <button v-if="!isCase" type="button" @click="focusAll"><AimOutlined aria-hidden="true" /> 定位站点</button>
         <button v-if="!isCase" type="button" @click="focusGlobe"><CompassOutlined aria-hidden="true" /> 地球视图</button>
       </div>
       <section v-if="profileOpen" id="map-profile" class="map-profile" aria-label="上游至口岸高程剖面" data-testid="map-profile">
-        <div class="map-profile__head"><strong :id="weatherOpen ? 'map-case-title' : undefined">上游至口岸直线测线</strong>
-          <button v-if="weatherOpen" type="button" class="map-case__play" @click="toggleProfile">收起</button>
+        <div class="map-profile__head"><strong :id="profileOnly ? 'map-case-title' : undefined">上游至口岸直线测线</strong>
+          <button v-if="profileOnly" type="button" class="map-case__play" @click="toggleProfile">收起</button>
         </div>
         <template v-if="profilePoint">
           <div class="map-profile__bars" aria-hidden="true">
@@ -1200,7 +1432,7 @@ watch(visibility, (value) => {
     </aside>
 
     <div v-if="isCase && (!compact || (!settingsOpen && mobilePane === null && !weatherOpen)) && (scale || outsideDetailedTerrain || (basemapMode === 'amap' && zoom >= 13 && chapterIndex !== 2))" class="map-reference">
-      <div v-if="scale" class="map-reference__scale" :aria-label="`地图比例尺 ${scaleText}`">
+      <div v-if="scale" class="map-reference__scale" :aria-label="`地图中心比例尺 ${scaleText}`" title="以地图中心的横向距离计算">
         <span>{{ scaleText }}</span>
         <i :style="{ width: `${scale.width}px` }" />
       </div>
@@ -1237,14 +1469,14 @@ watch(visibility, (value) => {
     >
       <a-alert v-if="basemapWarning" type="warning" show-icon :message="basemapWarning" />
       <details v-if="notes.length" class="map-data-issues">
-        <summary>地图数据缺少 {{ notes.length }} 项</summary>
+        <summary>区域资料与数据状态</summary>
         <ul class="map-diagnostic"><li v-for="note in notes" :key="note">{{ note }}</li></ul>
       </details>
       <MapStatusPanel
         :status="machine.status"
         :status-reason="machine.reason"
-        :basemap-message="basemapMode === 'amap' ? '高德官方卫星底图' : sceneInfo?.basemapMessage ?? '尚未建场（状态见上方标签）'"
-        :terrain-message="basemapMode === 'amap' ? '高德在线 3D 地形' : sceneInfo?.terrainMessage ?? '尚未建场'"
+        :basemap-message="basemapMode === 'amap' ? basemapSummary : sceneInfo?.basemapMessage ?? '等待地图加载'"
+        :terrain-message="basemapMode === 'amap' ? (amapStyle === 'satellite' ? '高德在线地形' : '路网视图 · 地形未开启') : sceneInfo?.terrainMessage ?? '等待地图加载'"
         :unlocated="unlocated"
         :rejected="layers.rejected"
         :zoom="zoom"
@@ -1291,7 +1523,7 @@ watch(visibility, (value) => {
       </MapLayersPanel>
     </div>
 
-    <div v-if="compact && !weatherOpen" class="map-pane-switch" role="group" aria-label="地图面板">
+    <div v-if="!summaryTools && compact && !weatherOpen" class="map-pane-switch" role="group" aria-label="地图面板">
       <a-button :aria-pressed="mobilePane === 'layers'" aria-controls="map-layers" @click="toggleMobilePane('layers')">
         <template #icon><AppstoreOutlined aria-hidden="true" /></template>
         图层与详情
@@ -1302,7 +1534,7 @@ watch(visibility, (value) => {
       </a-button>
     </div>
 
-    <div class="scene-bar" :class="{ 'is-compact': compact }" v-show="!compact || (mobilePane === null && !weatherOpen)">
+    <div v-if="!isCase || embedded || tilesLoading" class="scene-bar" :class="{ 'is-compact': compact }" v-show="!compact || (mobilePane === null && !weatherOpen)">
       <!-- 视野与缩放是 Cesium 相机的量，高德档下没有这两个数，别摆一个假"未就绪" -->
       <span v-if="!compact && !isCase && basemapMode === 'offline'">
         视野：{{
@@ -1311,7 +1543,7 @@ watch(visibility, (value) => {
             : '未就绪'
         }}
       </span>
-      <span>业务上图 {{ plottedTotal }} · 未定位 {{ unlocated.length }}</span>
+      <span v-if="!isCase || embedded">业务上图 {{ plottedTotal }} · 未定位 {{ unlocated.length }}</span>
       <span v-if="!compact && !isCase && basemapMode === 'offline'">· 缩放 {{ zoom }}</span>
       <span v-if="!compact && plan.clustered" class="hint">· 已按网格聚合（圆点上的数字=该格要素数）</span>
       <!-- 底图来源与坐标系要说在画面上：只写在代码注释里，看图的人无从知道落点被纠过偏 -->
@@ -1333,6 +1565,12 @@ watch(visibility, (value) => {
   overflow: hidden;
 }
 .map-shell.is-embedded { isolation: isolate; }
+.is-overview-map .map-floatbar { justify-content: space-between; }
+.is-overview-map.is-compact .map-basemap-badge { display: inline-flex; }
+.map-shell.is-overview-map.is-compact .map-camera-controls { bottom: 56px; }
+.is-overview-map .map-camera-controls { inset-inline-end: var(--aeg-space-s3); }
+.is-overview-map .map-floatnotes { left: var(--aeg-space-s3); right: var(--aeg-space-s3); }
+.is-overview-map .scene-bar.is-compact { bottom: 30px; }
 
 /* 顶部悬浮条（对应参考图地图内的「运维区域」横条） */
 .map-floatbar {
@@ -1414,6 +1652,64 @@ watch(visibility, (value) => {
   border: 1px solid var(--map-panel-line);
   border-radius: var(--aeg-radius-lg);
   background: var(--map-toolbar-face);
+}
+.map-tools-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  color: var(--aeg-color-map-floatbar-text);
+  font-size: var(--aeg-font-md);
+}
+.map-tools-head button {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  border: 1px solid var(--map-panel-line);
+  border-radius: var(--aeg-radius-md);
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+.map-tools-head button:hover { background: var(--aeg-color-sunken); }
+.map-shell.is-gyirong:not(.is-embedded, .is-compact) .map-floatbar {
+  gap: var(--aeg-space-s2);
+  flex-wrap: wrap;
+  min-height: 50px;
+  padding: 5px 7px;
+  border: 1px solid var(--map-panel-line);
+  border-radius: var(--aeg-radius-xl);
+  background: var(--map-toolbar-face);
+  box-shadow: var(--aeg-shadow-md);
+}
+.map-shell.is-gyirong:not(.is-embedded, .is-compact) .map-floatbar__hero {
+  flex: 0 0 auto;
+  padding-inline-end: var(--aeg-space-s3);
+  border: 0;
+  border-inline-end: 1px solid var(--map-panel-line);
+  border-radius: 0;
+  background: transparent;
+}
+.map-shell.is-gyirong:not(.is-embedded, .is-compact) .map-floatbar__tools {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  width: min(340px, 100%);
+  gap: 8px;
+  padding: 12px;
+  box-shadow: var(--aeg-shadow-lg);
+}
+.map-shell.is-gyirong:not(.is-embedded, .is-compact) .map-engine-choice { width: 100%; }
+.map-shell.is-gyirong:not(.is-embedded, .is-compact) .map-engine-choice :deep(.ant-radio-button-wrapper) {
+  min-width: 50%;
+  min-height: 34px;
+  line-height: 32px;
+  text-align: center;
+}
+.map-shell.is-gyirong.is-settings-open:not(.is-embedded) :is(.map-weather-position, .map-float-col) { visibility: hidden; }
+.map-shell.is-gyirong.is-rain-replay:not(.is-compact) .map-case {
+  max-height: calc(100% - var(--map-bar-end) - 208px);
 }
 .map-weather-controls {
   order: 3;
@@ -2239,6 +2535,199 @@ watch(visibility, (value) => {
   .scene-bar {
     left: 274px;
     right: 292px;
+  }
+}
+
+/* 吉隆手机端的工具与底部浮层各留出独立的地图操作区。 */
+.map-shell.is-compact.is-gyirong:not(.is-embedded) {
+  --gyirong-map-inset: 12px;
+  --gyirong-weather-bottom: 26px;
+  --gyirong-timeline-slot: 118px;
+}
+.map-shell.is-compact.is-gyirong:not(.is-embedded) .map-floatbar {
+  inset-inline: var(--gyirong-map-inset);
+}
+.map-shell.is-compact.is-gyirong:not(.is-embedded) .map-preset,
+.map-shell.is-compact.is-gyirong:not(.is-embedded) .map-weather-controls {
+  padding: 2px;
+  border-radius: var(--aeg-radius-lg);
+}
+.map-shell.is-compact.is-gyirong:not(.is-embedded) .map-preset button {
+  min-height: 38px;
+}
+.map-shell.is-compact.is-gyirong:not(.is-embedded) .map-explorer-toggle,
+.map-shell.is-compact.is-gyirong:not(.is-embedded) .map-weather-controls button {
+  min-height: 42px;
+  padding-inline: 7px;
+}
+.map-shell.is-compact.is-gyirong:not(.is-embedded) .map-settings-toggle.ant-btn-default {
+  width: 44px;
+  min-width: 44px;
+  min-height: 44px;
+  padding-inline: 0;
+}
+.map-shell.is-compact.is-gyirong:not(.is-embedded) .map-floatbar__tools {
+  max-height: min(410px, 54dvh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+.map-shell.is-compact.is-gyirong:not(.is-embedded) .map-tools-head button {
+  width: 44px;
+  min-height: 44px;
+}
+.map-shell.is-compact.is-gyirong:not(.is-embedded) .map-floatbar__tools :deep(.ant-btn),
+.map-shell.is-compact.is-gyirong:not(.is-embedded) .map-floatbar__tools :deep(.ant-radio-button-wrapper) {
+  min-height: 42px;
+}
+.map-shell.is-compact.is-gyirong:not(.is-embedded) .map-floatbar__tools :deep(.ant-radio-button-wrapper) {
+  line-height: 40px;
+}
+.map-shell.is-compact.is-gyirong:not(.is-embedded) .map-reference {
+  bottom: 100px;
+  max-width: calc(100% - 80px);
+  padding: 6px 8px;
+}
+.map-shell.is-compact.is-gyirong:not(.is-embedded).is-exploring .map-reference {
+  display: none;
+}
+.map-shell.is-compact.is-gyirong:not(.is-embedded) .map-camera-controls {
+  right: var(--gyirong-map-inset);
+  bottom: 156px;
+  grid-template-columns: 1fr;
+  padding: 2px;
+  border-radius: var(--aeg-radius-lg);
+}
+.map-shell.is-compact.is-gyirong:not(.is-embedded) .map-camera-controls button {
+  width: 44px;
+  height: 44px;
+}
+.map-shell.is-compact.is-gyirong:not(.is-embedded):is(.is-exploring, .is-weather-open) .map-camera-controls {
+  top: var(--map-bar-end);
+  bottom: auto;
+}
+.map-shell.is-compact.is-gyirong:not(.is-embedded) .map-case:not(.is-profile-only),
+.map-shell.is-compact.is-gyirong:not(.is-embedded) .map-float-col {
+  top: auto;
+  bottom: 104px;
+  max-height: min(43%, calc(100% - var(--map-bar-end) - 112px));
+}
+.map-shell.is-compact.is-gyirong:not(.is-embedded) .map-case {
+  border-radius: var(--aeg-radius-lg);
+}
+.map-shell.is-compact.is-gyirong:not(.is-embedded) .map-case.is-profile-only {
+  inset-inline-end: calc(var(--gyirong-map-inset) + 56px);
+  max-height: 166px;
+}
+.map-shell.is-compact.is-gyirong:not(.is-embedded) .map-chapters button,
+.map-shell.is-compact.is-gyirong:not(.is-embedded) .map-case__play,
+.map-shell.is-compact.is-gyirong:not(.is-embedded) .map-case__actions button {
+  min-height: 42px;
+}
+.map-shell.is-compact.is-gyirong:not(.is-embedded) .map-float-col :deep(.ant-card) {
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+}
+.map-shell.is-compact.is-gyirong:not(.is-embedded) .map-float-col :deep(.ant-card + .ant-card) {
+  border-top: 1px solid var(--map-panel-line);
+  border-radius: 0;
+}
+.map-shell.is-compact.is-gyirong:not(.is-embedded) .map-pane-switch :deep(.ant-btn) {
+  min-height: 44px;
+}
+.map-shell.is-compact.is-gyirong:not(.is-embedded) .map-weather-position {
+  bottom: var(--gyirong-weather-bottom);
+  max-height: min(39%, calc(100% - var(--map-bar-end) - 88px));
+  border-radius: var(--aeg-radius-lg);
+}
+.map-shell.is-compact.is-gyirong:not(.is-embedded).is-rain-replay:has(.map-rain-dock > .rain-timeline) .map-weather-position {
+  bottom: calc(var(--gyirong-weather-bottom) + var(--gyirong-timeline-slot));
+  max-height: min(36%, calc(100% - var(--map-bar-end) - var(--gyirong-timeline-slot) - 54px));
+}
+.map-shell.is-compact.is-gyirong:not(.is-embedded) .map-weather-position :deep(.weather-header-actions button) {
+  min-height: 42px;
+}
+.map-shell.is-compact.is-gyirong:not(.is-embedded) .map-weather-position :deep(.weather-header-actions .weather-icon-button) {
+  width: 42px;
+  flex-basis: 42px;
+}
+.map-shell.is-compact.is-gyirong:not(.is-embedded) .map-weather-position.is-summary {
+  padding: 9px 11px;
+}
+.map-shell.is-compact.is-gyirong:not(.is-embedded) .map-weather-position.is-summary :deep(.weather-panel__header) {
+  grid-template-columns: 34px minmax(0, 1fr) auto;
+  gap: 6px;
+  margin-bottom: 5px;
+}
+.map-shell.is-compact.is-gyirong:not(.is-embedded) .map-weather-position.is-summary :deep(.weather-panel__emblem) {
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  font-size: 17px;
+}
+.map-shell.is-compact.is-gyirong:not(.is-embedded).is-rain-replay .map-rain-dock {
+  bottom: var(--gyirong-weather-bottom);
+}
+.map-shell.is-compact.is-gyirong:not(.is-embedded) .map-rain-dock :deep(.rain-timeline__actions button) {
+  min-height: 42px;
+}
+.map-shell.is-compact.is-gyirong:not(.is-embedded) .map-rain-dock :deep(.rain-timeline__actions .weather-icon-button) {
+  width: 42px;
+  flex-basis: 42px;
+}
+.map-shell.is-compact.is-gyirong:not(.is-embedded) .map-rain-dock :deep(.rain-timeline__caption) {
+  display: block;
+  overflow: hidden;
+  line-height: 18px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.map-shell.is-compact.is-gyirong:not(.is-embedded) .map-rain-dock :deep(.rain-timeline input[type='range']) {
+  height: 28px;
+}
+.map-shell.is-compact.is-gyirong:not(.is-embedded):has(.map-split-slider) {
+  --gyirong-timeline-slot: 154px;
+}
+.map-shell.is-compact.is-gyirong:not(.is-embedded):has(.map-split-slider) .map-rain-dock :deep(.rain-timeline) {
+  padding-bottom: 44px;
+}
+.map-shell.is-compact.is-gyirong:not(.is-embedded) .map-split-slider {
+  z-index: 7;
+  inset-inline: calc(var(--gyirong-map-inset) + 10px);
+  bottom: calc(var(--gyirong-weather-bottom) + 7px);
+  padding: 2px 0 0;
+  border: 0;
+  border-top: 1px solid var(--map-panel-line);
+  border-radius: 0;
+  background: transparent;
+  transform: none;
+}
+.map-shell.is-compact.is-gyirong:not(.is-embedded) .map-split-slider input {
+  flex: 1;
+  width: auto;
+  min-width: 0;
+  height: 28px;
+  margin: 0;
+  accent-color: var(--map-accent);
+}
+:global(.app-shell:has(.map-shell.is-compact.is-gyirong:not(.is-embedded):is(.is-pane-open, .is-exploring, .is-settings-open)) .assistant-dock:not(.is-open)) {
+  visibility: hidden;
+}
+@media (max-width: 360px) {
+  .map-shell.is-compact.is-gyirong:not(.is-embedded) .map-weather-position.is-summary :deep(.weather-panel__header) {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .map-shell.is-compact.is-gyirong:not(.is-embedded) .map-weather-position.is-summary :deep(.weather-panel__emblem) {
+    display: none;
+  }
+}
+@media (max-height: 720px) {
+  .map-shell.is-compact.is-gyirong:not(.is-embedded):is(.is-exploring, .is-weather-open) .map-camera-controls {
+    grid-template-columns: repeat(2, 44px);
+  }
+  .map-shell.is-compact.is-gyirong:not(.is-embedded) .map-case.is-profile-only {
+    inset-inline-end: calc(var(--gyirong-map-inset) + 100px);
   }
 }
 </style>

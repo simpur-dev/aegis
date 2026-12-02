@@ -686,6 +686,16 @@ ${r.navTruncated.join('\n')}`,
 test.describe('空数据态不变量 @1440', () => {
   test.beforeEach(async ({ page }) => {
     await page.setViewportSize({ width: 1440, height: 900 })
+    await page.route('**/api/v1/overview', (route) => {
+      const asOf = '2026-11-30T10:00:00Z'
+      const empty = <T,>(data: T) => ({ status: 'empty', as_of: asOf, data })
+      return route.fulfill({ json: {
+        scope: { region_code: null, metric: null, risk_window: 20 }, generated_at: asOf,
+        alerts: empty({ urgent_count: 0, urgent_drill_count: 0 }), workflows: empty({ waiting_count: 0 }),
+        risk: empty({ items: [] }), warnings: empty({ items: [] }),
+        monitor: empty({ stations: [], readings: [], metrics: [], unlocated_count: 0 }),
+      } })
+    })
     await page.route('**/api/v1/warnings*', (route) => route.fulfill({ json: { items: [], total: 0, count: 0 } }))
     await page.route('**/api/v1/events*', (route) => route.fulfill({ json: { items: [], count: 0 } }))
     await page.route('**/api/v1/telemetry*', (route) => route.fulfill({ json: { items: [], count: 0 } }))
@@ -722,14 +732,14 @@ test.describe('空数据态不变量 @1440', () => {
           const d = (el.querySelector('.ant-empty-description')?.textContent ?? '').trim()
           return d !== '' && d !== '暂无数据'
         }).length
-        return { heroes, bare, custom, inCard: document.querySelectorAll('.ant-card .ant-empty').length }
+        return { heroes, bare, custom, overviewEmpty: document.querySelectorAll('.overview-empty').length, inCard: document.querySelectorAll('.ant-card .ant-empty').length }
       })
       console.log(
         `EMPTY ${name} leaves=${r.leafCount} overlap=${r.overlapCount} clipped=${r.clippedCount} folded=${r.foldedCount} lowContrast=${r.lowContrastCount} heroes=${empty.heroes.length} withAction=${empty.heroes.filter((h) => h.action).length} bare=${empty.bare} custom=${empty.custom} inCard=${empty.inCard}`,
       )
       await page.screenshot({ path: `test-results/ui-audit/empty-${name}.png` })
       expect(
-        empty.heroes.length + empty.bare + empty.custom,
+        empty.heroes.length + empty.bare + empty.custom + empty.overviewEmpty,
         `${name} 一个空态都没渲染出来——这项目判据就没了对象`,
       ).toBeGreaterThan(0)
       expect(empty.bare, `${name} 还有 ${empty.bare} 处 antd 默认"暂无数据"（不说为什么没有、也不说下一步去哪）`).toBe(
@@ -746,7 +756,8 @@ test.describe('空数据态不变量 @1440', () => {
         expect(empty.inCard, `${name} 同一屏并排着两种空态习语（芯片块 + ${empty.inCard} 处 antd 居中空态）`).toBe(0)
       }
       if (name === 'dashboard') {
-        await expect(page.getByTestId('dashboard-terrain').getByRole('link', { name: '区域风险地图' })).toHaveAttribute('href', '/dashboard#risk-map')
+        await expect(page.locator('#risk-map').getByRole('link', { name: '全屏查看' })).toHaveAttribute('href', '/map?view=tibet')
+        await page.getByRole('button', { name: '展开监测' }).click()
         await expect(page.locator('#monitor').getByRole('link', { name: '查看数据摄取批次' })).toBeVisible()
       }
       expect(r.overlapCount, `${name} 空态重叠：\n${r.overlap.join('\n')}`).toBe(0)

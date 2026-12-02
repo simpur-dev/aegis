@@ -1,12 +1,11 @@
 <script setup lang="ts">
-import { ArrowDownOutlined, EnvironmentOutlined } from '@ant-design/icons-vue'
+import { EnvironmentOutlined } from '@ant-design/icons-vue'
 import { computed } from 'vue'
-import type { RouteLocationRaw } from 'vue-router'
 
 import { RISK_COLORS, RISK_LABELS } from '@/api/types'
 import type { RiskCell } from './RiskWall.vue'
 
-const props = defineProps<{ cells: RiskCell[]; hasSnapshot: boolean; selectedId: string | null; mapTo: RouteLocationRaw }>()
+const props = defineProps<{ cells: RiskCell[]; hasSnapshot: boolean; selectedId: string | null }>()
 const emit = defineEmits<{ select: [region: string] }>()
 
 const riskRegions = computed(() => props.cells.filter((cell) => cell.level < 5 && cell.region !== '未标注区域'))
@@ -28,6 +27,7 @@ const legend = computed(() => levels.map((level) => ({
     <header class="terrain-preview__head">
       <span class="terrain-preview__pill"><EnvironmentOutlined aria-hidden="true" /> 风险区域 <strong>{{ hasSnapshot ? riskRegions.length : '—' }}</strong></span>
       <small class="terrain-preview__credit">地形示意</small>
+      <slot name="action" />
     </header>
     <ul v-if="riskRegions.length" class="terrain-preview__regions" aria-label="优先关注的区域">
       <li v-for="region in featuredRegions" :key="region.region">
@@ -53,9 +53,6 @@ const legend = computed(() => levels.map((level) => ({
           <span v-if="entry.level < 5" class="terrain-preview__count">{{ hasSnapshot ? entry.count : '—' }}</span>
         </li>
       </ul>
-      <router-link class="terrain-preview__pill terrain-preview__link" :to="mapTo">
-        区域风险地图 <ArrowDownOutlined aria-hidden="true" />
-      </router-link>
     </aside>
   </section>
 </template>
@@ -151,18 +148,6 @@ html[data-theme='dark'] .terrain-preview__key {
   font-size: var(--aeg-font-sm);
   line-height: var(--aeg-lh-snug);
 }
-.terrain-preview__link {
-  justify-content: space-between;
-  padding-inline: var(--aeg-space-s2);
-  min-height: 32px;
-  font-weight: var(--aeg-weight-semibold);
-  text-decoration: none;
-}
-.terrain-preview__link:hover,
-.terrain-preview__link:focus-visible {
-  color: var(--aeg-color-terrain-accent);
-  border-color: currentColor;
-}
 .terrain-preview__regions {
   grid-area: regions;
   display: flex;
@@ -231,8 +216,6 @@ html[data-theme='dark'] .terrain-preview__key {
     align-self: end;
   }
   .terrain-preview__key {
-    grid-template-columns: minmax(0, 1fr) auto;
-    align-items: center;
     width: auto;
   }
   .terrain-preview__legend {

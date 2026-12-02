@@ -198,13 +198,15 @@ export function useAlerts() {
    * 挂到共享事件流上（App.vue 调用一次；幂等）。恢复连接时自动对账一次：
    * 断流期间的告警不靠本地缓存脑补，以台账为准。
    */
-  function attachStream(handle: { events: Ref<StreamEvent[]>; connected: Ref<boolean> }): void {
+  function attachStream(handle: { events: Ref<StreamEvent[]>; connected: Ref<boolean>; active?: Ref<boolean> }): void {
     if (attached === handle.events) return
     attached = handle.events
     // immediate：挂上时流里已有的历史告警也要出卡（seen 集合保证重复广播不出第二张）
-    watch(handle.events, onEvents, { immediate: true })
+    watch(handle.events, (events) => {
+      if (handle.active?.value !== false) onEvents(events)
+    }, { immediate: true })
     watch(handle.connected, (now, prev) => {
-      if (now && !prev) {
+      if (now && !prev && handle.active?.value !== false) {
         scheduleSync()
         void syncNotices()
       }

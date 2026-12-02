@@ -202,7 +202,7 @@ class Asset:
         }
 
     def operations(self, research: bool) -> list[str]:
-        if not self.files or self.kind == "case-rain" or (self.research_only and not research):
+        if not self.files or self.kind in {"case-rain", "case-scene"} or (self.research_only and not research):
             return []
         return (
             ["validate", "import"]
@@ -339,6 +339,22 @@ def catalog(root: Path = ROOT) -> dict[str, Asset]:
             (_file(root, f"{PRECIP}/map_rain/case/gyirong-era5.json"),),
             "scripts.derive_gyirong_case_rain.era5_points",
             notes=("ERA5 0.25° 再分析。格点位置和请求的参考点坐标同时保留，读数为过去一小时累计。",),
+        ),
+        Asset(
+            "atami-izusan-scene",
+            "热海伊豆山三维地形重建",
+            "降水与空间",
+            "日本静冈县热海市 · 2019 与 2021 年 7 月测量",
+            "case-scene",
+            {
+                "name": "静冈县与日本 G 空间信息中心",
+                "landing_url": "https://www.geospatial.jp/ckan/dataset/atami-3d",
+                "citation": "静冈县 Virtual Shizuoka 航空激光与株式会社东日航空测量，静冈县发布。",
+            },
+            ccby,
+            (_file(root, "backend/data/cases/atami-izusan/current.json", "reference"),),
+            "scripts.derive_atami_scene",
+            notes=("两期测绘与高程差。每个场景版本独立记录输入、基准、处理步骤和校验和。",),
         ),
         Asset(
             "stations",

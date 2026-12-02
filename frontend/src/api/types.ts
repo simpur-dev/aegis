@@ -116,6 +116,16 @@ export interface DeliveryAttempt {
   provider_msg_id?: string | null
 }
 
+export interface WarningReachSummary {
+  attempts: number
+  delivered: number
+  failed: number
+  pending: number
+  audienceCount: number
+  deliveredChannels: string[]
+  degraded: boolean
+}
+
 export interface WarningRecord {
   warning_id: string
   event_id: string
@@ -132,6 +142,7 @@ export interface WarningRecord {
   generated_at: string
   released_at?: string | null
   deliveries: DeliveryAttempt[]
+  reach_summary?: WarningReachSummary
 }
 
 export interface TaskUnit {

@@ -208,6 +208,7 @@ services:
     volumes:
       # 检索权重只读挂载（~1.1GB，不烧进镜像）：由仓库根 scripts/fetch_retrieval_models.py 预置
       - ../backend/data/models:/models:ro
+      - ../backend/data/cases:/app/backend/data/cases:ro
     depends_on:
       nats:
         condition: service_healthy

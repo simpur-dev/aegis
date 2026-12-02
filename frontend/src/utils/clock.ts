@@ -13,13 +13,13 @@
 
 export const OPERATING_OFFSET_HOURS = 8
 
-const ISO_SHAPE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,3}))?\d*Z$/
+const ZONED_ISO_SHAPE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/
 
 const pad = (value: number, width = 2): string => String(value).padStart(width, '0')
 
-/** 解析后端那个形状的 UTC ISO。解析不了就返回 null，由调用方决定显示什么——不猜。 */
-function parseUtc(iso: string): Date | null {
-  if (!ISO_SHAPE.test(iso)) return null
+/** 只解析明确给出时区的时间戳。 */
+function parseZonedTime(iso: string): Date | null {
+  if (!ZONED_ISO_SHAPE.test(iso)) return null
   const moment = new Date(iso)
   return Number.isNaN(moment.getTime()) ? null : moment
 }
@@ -27,7 +27,7 @@ function parseUtc(iso: string): Date | null {
 /** `2026-10-03T16:45:13.840Z` → `2026-10-04 00:45:13`（东八区，含跨日）。 */
 export function formatOperatingTime(iso: string | null | undefined): string {
   if (!iso) return '—'
-  const moment = parseUtc(iso)
+  const moment = parseZonedTime(iso)
   if (!moment) return iso
   const shifted = new Date(moment.getTime() + OPERATING_OFFSET_HOURS * 3_600_000)
   return (

@@ -255,6 +255,16 @@ class TestAlertPersistence:
         # 再扫一遍：状态已 escalated，不在 _ESCALATABLE 里，0 行命中
         assert await store.escalate_due(after_minutes=5) == []
 
+    async def test_urgent_counts_include_drills_and_exclude_active_snooze(self, store: PostgresStore) -> None:
+        real, _ = await self._raise(store, "wrn_" + "4" * 20, drill=False)
+        snoozed, _ = await self._raise(store, "wrn_" + "5" * 20, drill=False)
+        await self._raise(store, "wrn_" + "6" * 20, drill=True)
+        await store.snooze_alert(snoozed["alert_id"], minutes=15)
+        await self._seed_operator(store, "op-count")
+        await store.ack_alert(real["alert_id"], "op-count")
+        assert await store.urgent_alert_counts(as_of=utc_now()) == (1, 1)
+        assert await store.urgent_alert_counts(as_of=utc_now() + timedelta(minutes=20)) == (2, 1)
+
     async def test_transfer_only_moves_assignee(self, store: PostgresStore) -> None:
         record, _ = await self._raise(store, "wrn_" + "3" * 20, drill=False)
         assert record is not None
@@ -580,6 +590,9 @@ class TestStationInventory:
 
         assert [row["station_id"] for row in await store.list_stations(region_code="540121")] == ["PG-S2", "PG-S3"]
         assert len(await store.list_stations(limit=1)) == 1
+        assert [row["station_id"] for row in await store.list_stations(station_id="PG-S2", limit=1)] == ["PG-S2"]
+        assert [row["station_id"] for row in await store.list_stations(station_id="PG-S3", limit=1)] == ["PG-S3"]
+        assert await store.list_stations(region_code="540102", station_id="PG-S2", limit=1) == []
         with pytest.raises(QueryFailedError):
             await store.list_stations(limit=0)
 

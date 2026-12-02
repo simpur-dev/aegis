@@ -20,6 +20,7 @@ from aegis.persistence.geo import (
     MAX_LIMIT,
     MAX_RADIUS_M,
     build_stations_in_polygon,
+    build_stations_list,
     build_stations_within,
     build_trace_reading_count,
     build_trace_warning_count,
@@ -203,6 +204,14 @@ class TestStationsInPolygonSql:
     def test_rejects_non_areal_geometry(self) -> None:
         with pytest.raises(GeoArgumentError, match="POLYGON"):
             build_stations_in_polygon(polygon_wkt="POINT(91 29)")
+
+
+def test_station_inventory_binds_exact_station_and_region_before_limit() -> None:
+    sql, args = build_stations_list(region_code="540121", station_id="z-remote", limit=1)
+    assert "WHERE region_code = $1 AND station_id = $2" in sql
+    assert "LIMIT $3" in sql
+    assert args == ["540121", "z-remote", 1]
+    assert_well_formed(sql, args)
 
 
 class TestTraceCountSql:

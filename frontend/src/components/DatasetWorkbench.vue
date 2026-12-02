@@ -53,7 +53,8 @@ const sampleIndex = ref(0)
 const activeId = computed(() => typeof route.query.dataset === 'string'
   ? route.query.dataset : lineage.value[0]?.dataset_id ?? catalog.value?.items[0]?.id ?? '')
 const current = computed(() => catalog.value?.items.find((asset) => asset.id === activeId.value))
-const displayedVersion = computed(() => history.value?.file_receipt?.version ?? current.value?.version ?? '')
+const requestedVersion = computed(() => typeof route.query.version === 'string' && current.value?.kind === 'case-scene' ? route.query.version : undefined)
+const displayedVersion = computed(() => history.value?.scene_receipt?.version ?? history.value?.file_receipt?.version ?? current.value?.version ?? '')
 const previewFiles = computed(() => current.value?.files.filter((file) => file.role === 'normalized' && file.present) ?? [])
 const tools = computed(() => current.value?.tools ?? [])
 const canRunTool = computed(() => tools.value.length > 0 && previewFiles.value.length > 0
@@ -172,7 +173,7 @@ function inspect(item: { id: string }, focus?: string): void {
 
 function goToPanel(panel?: string): void {
   showMobileCatalog.value = false
-  void router.push(target(activeId.value, panel))
+  void router.push({ query: { ...target(activeId.value, panel).query, version: requestedVersion.value } })
 }
 
 function url(raw?: string): string | undefined {
@@ -256,7 +257,7 @@ async function refreshDetail(append = false): Promise<void> {
   const request = new AbortController()
   detailRequest = request
   try {
-    const page = await datasetApi.detail(id, request.signal, append ? history.value?.next_before : undefined)
+    const page = await datasetApi.detail(id, request.signal, append ? history.value?.next_before : undefined, requestedVersion.value)
     if (!request.signal.aborted) history.value = {
       ...page, jobs: append ? [...history.value?.jobs ?? [], ...page.jobs] : page.jobs,
     }
@@ -394,7 +395,7 @@ function refreshAll(): void {
   if (section.value === 'storage') void refreshUsage()
 }
 
-watch(activeId, () => {
+watch([activeId, requestedVersion], () => {
   detailRequest?.abort()
   usageRequest?.abort()
   error.value = ''
@@ -495,8 +496,8 @@ onBeforeUnmount(() => {
         </header>
         <nav class="asset-tabs" aria-label="数据集明细">
           <button v-if="tools.length" type="button" :aria-current="section === 'tools' ? 'page' : undefined" @click="goToPanel('tools')"><ExperimentOutlined aria-hidden="true" /> 处理工具</button>
-          <button type="button" :aria-current="section === 'source' ? 'page' : undefined" @click="goToPanel('source')"><FileTextOutlined aria-hidden="true" /> {{ current.kind === 'case-rain' ? '来源与回执' : '来源' }}</button>
-          <button v-if="current.kind !== 'case-rain'" type="button" :aria-current="section === 'runs' ? 'page' : undefined" @click="goToPanel('runs')"><ApartmentOutlined aria-hidden="true" /> 批次与步骤</button>
+          <button type="button" :aria-current="section === 'source' ? 'page' : undefined" @click="goToPanel('source')"><FileTextOutlined aria-hidden="true" /> {{ ['case-rain', 'case-scene'].includes(current.kind) ? '来源与回执' : '来源' }}</button>
+          <button v-if="!['case-rain', 'case-scene'].includes(current.kind)" type="button" :aria-current="section === 'runs' ? 'page' : undefined" @click="goToPanel('runs')"><ApartmentOutlined aria-hidden="true" /> 批次与步骤</button>
           <button type="button" :aria-current="section === 'storage' ? 'page' : undefined" @click="goToPanel('storage')"><DatabaseOutlined aria-hidden="true" /> 存储与使用</button>
         </nav>
         <div class="asset-body">
@@ -633,9 +634,45 @@ onBeforeUnmount(() => {
               <div><span>发布方</span><strong>{{ current.source.name }}</strong></div>
               <div><span>许可</span><a v-if="url(current.license.url)" :href="url(current.license.url)" target="_blank" rel="noopener">{{ current.license.id }} <LinkOutlined /></a><strong v-else>{{ current.license.id || '待核对' }}</strong></div>
               <div v-if="current.kind === 'case-rain'"><span>地图回放</span><strong :class="{ good: history?.file_receipt }">{{ history?.file_receipt ? '本地归档已发布' : '归档暂未就绪' }}</strong></div>
+              <div v-else-if="current.kind === 'case-scene'"><span>场景</span><strong :class="{ good: history?.scene_receipt }">{{ history?.scene_receipt ? '三维产物已发布' : '等待三维产物' }}</strong></div>
               <div v-else><span>数据库</span><strong :class="{ good: current.active }">{{ current.active ? '已提交 · ' + current.active.rows_count.toLocaleString() + ' 条' : current.kind === 'runtime' ? '运行时数据' : '尚未导入' }}</strong></div>
             </div>
-            <section v-if="history?.file_receipt" class="subpanel" data-testid="file-receipt">
+            <section v-if="history?.scene_receipt" class="subpanel" data-testid="scene-receipt">
+              <h3>三维重建处理回执</h3>
+              <p>版本 <code>{{ history.scene_receipt.version }}</code> · {{ formatOperatingTime(history.scene_receipt.executed_at) }}（UTC+8）</p>
+              <RouterLink :to="{ name: 'atami-case', query: { version: history.scene_receipt.version } }">查看这个版本的三维场景 →</RouterLink>
+              <ol class="tool-run-steps">
+                <li v-for="item in history.scene_receipt.steps" :key="item.label">
+                  <strong>{{ item.label }}</strong>
+                  <details>
+                    <summary>{{ item.tools.join(' · ') }}</summary>
+                    <div class="payloads">
+                      <div v-if="item.input_sample"><h4>输入</h4><pre>{{ json(item.input_sample) }}</pre></div>
+                      <div v-if="item.output_sample"><h4>输出</h4><pre>{{ json(item.output_sample) }}</pre></div>
+                    </div>
+                  </details>
+                  <span class="step-duration">{{ item.duration_ms }} ms</span>
+                </li>
+              </ol>
+              <details>
+                <summary>原件与校验和 · {{ history.scene_receipt.originals.length }} 项</summary>
+                <div v-for="item in history.scene_receipt.originals" :key="item.file" class="file-row source-box">
+                  <a v-if="url(item.source)" :href="url(item.source)" target="_blank" rel="noopener noreferrer">{{ item.file }} <LinkOutlined /></a>
+                  <span v-else>{{ item.file }}</span>
+                  <p>{{ item.license ?? '许可见上游目录' }}<template v-if="item.bytes"> · {{ item.bytes.toLocaleString() }} 字节</template>
+                    <template v-if="url(item.catalog)"> · <a :href="url(item.catalog)" target="_blank" rel="noopener noreferrer">上游目录 <LinkOutlined /></a></template>
+                  </p>
+                  <code>{{ item.sha256 }}</code>
+                </div>
+              </details>
+              <details v-if="history.scene_receipt.artifacts?.length">
+                <summary>发布产物与校验和 · {{ history.scene_receipt.artifacts.length }} 项</summary>
+                <div v-for="item in history.scene_receipt.artifacts" :key="item.path" class="file-row source-box">
+                  <p>{{ item.path }} · {{ item.bytes.toLocaleString() }} 字节</p><code>{{ item.sha256 }}</code>
+                </div>
+              </details>
+            </section>
+            <section v-else-if="history?.file_receipt" class="subpanel" data-testid="file-receipt">
               <h3>同期降水处理回执</h3>
               <p>版本 <code>{{ history.file_receipt.version }}</code> · {{ formatOperatingTime(history.file_receipt.executed_at) }}（UTC+8）</p>
               <p>发布 {{ history.file_receipt.actual_frames }}/{{ history.file_receipt.expected_frames }} 帧 · 缺测 {{ history.file_receipt.missing }} · 无效读数 {{ history.file_receipt.rejected }}</p>

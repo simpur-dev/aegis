@@ -84,6 +84,12 @@ const routes: RouteRecordRaw[] = [
     meta: { title: '区域风险地图', workspace: 'duty' },
   },
   {
+    path: '/map/cases/atami-izusan',
+    name: 'atami-case',
+    component: () => import('./views/AtamiCaseView.vue'),
+    meta: { title: '热海伊豆山泥石流 · 三维复原', workspace: 'duty' },
+  },
+  {
     path: '/workflow',
     name: 'workflow',
     component: () => import('./views/WorkflowView.vue'),

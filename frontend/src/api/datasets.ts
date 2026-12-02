@@ -114,6 +114,13 @@ export interface Detail {
   versions: { version: string; created_by: string; rows_count: number }[]
   next_before?: string
   file_reason?: string | null
+  scene_receipt?: {
+    version: string
+    executed_at: string
+    originals: { file: string; sha256: string; source: string; catalog?: string; license?: string; bytes?: number }[]
+    steps: { label: string; tools: string[]; duration_ms: number; input_sample?: unknown; output_sample?: unknown }[]
+    artifacts?: { path: string; bytes: number; sha256: string }[]
+  } | null
   file_receipt?: {
     version: string
     executed_at: string
@@ -142,8 +149,8 @@ export const datasetApi = {
   catalog: async (signal?: AbortSignal) => (await http.get<Catalog>('', { signal })).data,
   lineage: async (params: { trace_id?: string; warning_id?: string; task_id?: string }, signal?: AbortSignal) =>
     (await http.get<{ items: Usage[] }>('/lineage', { params, signal })).data,
-  detail: async (id: string, signal?: AbortSignal, before?: string) =>
-    (await http.get<Detail>(datasetPath(id), { signal, params: { before } })).data,
+  detail: async (id: string, signal?: AbortSignal, before?: string, version?: string) =>
+    (await http.get<Detail>(datasetPath(id), { signal, params: { before, version } })).data,
   runTool: async (id: string, parameters: ToolParameters, signal: AbortSignal) =>
     (await http.post<ToolResult>(datasetPath(id) + '/tools', parameters, { signal, timeout: 30_000 })).data,
   exportTool: async (id: string, parameters: ToolParameters, signal: AbortSignal) =>

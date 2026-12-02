@@ -19,6 +19,7 @@ import type {
   HazardType,
   RiskLevel,
   TelemetryReading,
+  WarningReachSummary,
   WarningRecord,
 } from '@/api/types'
 import { HAZARD_LABELS, RISK_COLORS, RISK_LABELS } from '@/api/types'
@@ -249,16 +250,7 @@ export interface StationFeature extends PointFeature {
   samples: TelemetrySample[]
 }
 
-export interface ReachSummary {
-  attempts: number
-  delivered: number
-  failed: number
-  pending: number
-  audienceCount: number
-  deliveredChannels: string[]
-  /** 有通道失败或一条都没送达 → 触达劣化，需要图上标红提示。 */
-  degraded: boolean
-}
+export type ReachSummary = WarningReachSummary
 
 export interface WarningFeature extends PointFeature {
   kind: 'warning'
@@ -471,8 +463,10 @@ export function riskByRegion(
 // ---------- 图层 1：监测站点 ----------
 
 /** 同一站点多条读数：按 metric 只留最新一条（图上一个点无法表达时序）。 */
-export function latestSamples(readings: readonly TelemetryReading[]): { samples: TelemetrySample[]; suspectCount: number } {
-  const newest: Record<string, TelemetryReading> = {}
+type StationLayerReading = Pick<TelemetryReading, 'station_id' | 'region_code' | 'metric' | 'value' | 'unit' | 'observed_at' | 'quality_flag'>
+
+export function latestSamples(readings: readonly StationLayerReading[]): { samples: TelemetrySample[]; suspectCount: number } {
+  const newest: Record<string, StationLayerReading> = {}
   for (const reading of readings) {
     const holder = newest[reading.metric]
     if (!holder || isoAt(reading.observed_at) >= isoAt(holder.observed_at)) newest[reading.metric] = reading
@@ -494,7 +488,7 @@ export function latestSamples(readings: readonly TelemetryReading[]): { samples:
 }
 
 export interface StationLayerInput {
-  readings: readonly TelemetryReading[]
+  readings: readonly StationLayerReading[]
   stations: readonly StationDto[]
   anchors: Record<string, RegionAnchorDto>
   risks: Record<string, RegionRisk>
@@ -512,7 +506,7 @@ export interface PointLayerResult<T extends PointFeature> {
  * 台账为空（后端 404，当前实况）时仍能出图层，只是坐标全部依赖锚点，落不到锚点的进未定位清单。
  */
 export function buildStationLayer(input: StationLayerInput): PointLayerResult<StationFeature> {
-  const readingsByStation: Record<string, TelemetryReading[]> = {}
+  const readingsByStation: Record<string, StationLayerReading[]> = {}
   const regionOfStation: Record<string, string> = {}
   for (const reading of input.readings) {
     const bucket = readingsByStation[reading.station_id]
@@ -595,7 +589,7 @@ export interface WarningLayerInput {
 export function buildWarningLayer(input: WarningLayerInput): PointLayerResult<WarningFeature> {
   const features: WarningFeature[] = []
   for (const warning of input.warnings) {
-    const reach = summarizeReach(warning.deliveries ?? [])
+    const reach = warning.reach_summary ?? summarizeReach(warning.deliveries ?? [])
     const codes = warning.region_codes?.length ? warning.region_codes : ['']
     for (const code of codes) {
       features.push({
@@ -633,7 +627,7 @@ export const REACH_OK_COLOR = '#1677ff'
 export function buildReachLayer(input: WarningLayerInput): PointLayerResult<ReachFeature> {
   const features: ReachFeature[] = []
   for (const warning of input.warnings) {
-    const reach = summarizeReach(warning.deliveries ?? [])
+    const reach = warning.reach_summary ?? summarizeReach(warning.deliveries ?? [])
     if (reach.attempts === 0) continue
     for (const code of warning.region_codes?.length ? warning.region_codes : ['']) {
       features.push({
@@ -925,19 +919,26 @@ export function clusterPoints<T extends PointFeature>(
 // ---------- 组装 / 索引 ----------
 
 export interface BuildLayersInput {
-  readings: readonly TelemetryReading[]
+  readings: readonly StationLayerReading[]
   stations: readonly StationDto[]
   warnings: readonly WarningRecord[]
   chains: readonly ChainSummary[]
   anchors: readonly RegionAnchorDto[]
   hazardZones: unknown
+  regionRisks?: Readonly<Record<string, RegionRisk>>
+  verifiedStationLocations?: boolean
 }
 
 /** 单一入口：视图只调这一个函数拿到全部图层数据，装配顺序集中在此，避免各页各拼一套。 */
 export function buildLayers(input: BuildLayersInput): MapLayers {
   const anchors = indexAnchors(input.anchors)
-  const risks = riskByRegion(input.chains, input.warnings)
-  const stationLayer = buildStationLayer({ readings: input.readings, stations: input.stations, anchors, risks })
+  const risks = { ...riskByRegion(input.chains, input.warnings), ...input.regionRisks }
+  const stationLayer = buildStationLayer({
+    readings: input.readings,
+    stations: input.stations,
+    anchors: input.verifiedStationLocations ? {} : anchors,
+    risks,
+  })
   const warningLayer = buildWarningLayer({ warnings: input.warnings, anchors })
   const reachLayer = buildReachLayer({ warnings: input.warnings, anchors })
   const zones = buildHazardZoneLayer(input.hazardZones, { risks })

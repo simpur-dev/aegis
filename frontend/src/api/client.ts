@@ -125,9 +125,9 @@ export function createApiClient(instance: AxiosInstance) {
     events: (limit = 20) =>
       request<{ items: DrillResponse['chains'] }>({ url: '/api/v1/events', params: { limit } }),
 
-    agents: () =>
+    agents: (signal?: AbortSignal) =>
       request<{ online: number; items: AgentInfo[]; gateway_counters: Record<string, number> }>({
-        url: '/api/v1/agents',
+        url: '/api/v1/agents', signal,
       }),
 
     collaboration: () =>

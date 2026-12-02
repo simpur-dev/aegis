@@ -18,6 +18,7 @@ export interface AMapNamespace {
   CircleMarker: new (options: Record<string, unknown>) => AMapCircleMarker
   Polygon: new (options: Record<string, unknown>) => AMapOverlay
   Polyline: new (options: Record<string, unknown>) => AMapOverlay
+  Pixel?: new (x: number, y: number) => object
   Bounds?: new (southwest: [number, number], northeast: [number, number]) => object
   ImageLayer?: new (options: Record<string, unknown>) => AMapImageLayer
   TileLayer?: { Satellite?: new () => unknown; RoadNet?: new () => unknown }
@@ -29,6 +30,7 @@ export interface AMapMapInstance {
   add(overlays: AMapOverlay | AMapOverlay[]): void
   remove(overlays: AMapOverlay | AMapOverlay[]): void
   setZoomAndCenter(zoom: number, center: [number, number], immediately?: boolean): void
+  setBounds?(bounds: object, immediately?: boolean, padding?: number[]): void
   zoomIn(): void
   zoomOut(): void
   setZoom(zoom: number, immediately?: boolean): void
@@ -38,7 +40,8 @@ export interface AMapMapInstance {
   getPitch(): number
   getRotation(): number
   getBounds(): { getSouthWest?(): AMapLngLat; getNorthEast?(): AMapLngLat } | null
-  on(name: 'complete' | 'moveend' | 'zoomend', listener: () => void): void
+  containerToLngLat?(pixel: object): AMapLngLat | null
+  on(name: 'complete' | 'moveend' | 'zoomend' | 'rotateend' | 'resize', listener: () => void): void
   on(name: 'click', listener: (event: { lnglat?: AMapLngLat }) => void): void
   setPitch(pitch: number, immediately?: boolean): void
   setRotation(rotation: number, immediately?: boolean): void

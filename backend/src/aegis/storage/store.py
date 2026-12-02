@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 from collections import deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -123,8 +124,11 @@ class TelemetryStore:
             self._stations.setdefault(reading.station_id, reading.region_code or "")
         self._by_region.setdefault(reading.region_code or "", deque()).append(reading)
 
-    def observed_stations(self) -> list[tuple[str, str]]:
+    def observed_stations(self, station_id: str | None = None) -> list[tuple[str, str]]:
         """报过数的站点，按 station_id 升序：这是"清单"的唯一稳定顺序口径。"""
+        if station_id is not None:
+            region_code = self._stations.get(station_id)
+            return [(station_id, region_code)] if region_code is not None else []
         return sorted(self._stations.items())
 
     def query(
@@ -160,6 +164,38 @@ class TelemetryStore:
                 continue
             rows.append(reading)
         return rows[-limit:]
+
+    def overview_readings(
+        self, *, region_code: str | None, station_id: str | None, metric: str | None, limit: int
+    ) -> tuple[list[TelemetryReading], list[str]]:
+        """Latest observation per station for one metric in the retained read view."""
+        candidates = self._by_region.get(region_code, ()) if region_code else self._collection.snapshot()
+        latest: dict[tuple[str, str], tuple[tuple[datetime, datetime], TelemetryReading]] = {}
+        metrics: set[str] = set()
+        for reading in candidates:
+            if station_id and reading.station_id != station_id:
+                continue
+            if reading.quality_flag != "missing" and not math.isfinite(reading.value):
+                continue
+            observed = self._moment_of(reading.observed_at)
+            if observed == self._UNPARSEABLE:
+                continue
+            metrics.add(reading.metric)
+            if metric is not None and reading.metric != metric:
+                continue
+            key = (reading.metric, reading.station_id)
+            order = (observed, self._moment_of(reading.ingested_at))
+            previous = latest.get(key)
+            if previous is None or order >= previous[0]:
+                latest[key] = (order, reading)
+        if metric is None and latest:
+            metric = "rain_10min" if "rain_10min" in metrics else max(latest.values(), key=lambda item: item[0])[1].metric
+
+        ranked = sorted(
+            (item for (reading_metric, _), item in latest.items() if reading_metric == metric), key=lambda item: item[1].station_id
+        )
+        ranked.sort(key=lambda item: item[0], reverse=True)
+        return [reading for _, reading in ranked[:limit]], sorted(metrics)
 
     _UNPARSEABLE = datetime.min.replace(tzinfo=UTC)
 
@@ -646,6 +682,18 @@ class AlertStore:
         rows.sort(key=lambda row: (row["level"], row["created_at"]), reverse=False)
         return [self._public(row) for row in rows[:capped]]
 
+    async def urgent_alert_counts(self, *, as_of: datetime) -> tuple[int, int]:
+        urgent = 0
+        drill = 0
+        for row in self._rows.values():
+            if row["level"] > 2 or row["status"] not in ACTIONABLE_STATUSES:
+                continue
+            if row["snooze_until"] is not None and row["snooze_until"] > as_of:
+                continue
+            urgent += 1
+            drill += row["drill"]
+        return urgent, drill
+
     async def ack_alert(self, alert_id: str, operator_id: str) -> dict[str, Any] | None:
         row = self._rows.get(alert_id)
         if row is None or row["status"] not in ACTIONABLE_STATUSES:
@@ -1030,7 +1078,9 @@ class PlatformStore:
             "geom": geom,
         }
 
-    async def list_stations(self, *, region_code: str | None = None, limit: int = 500) -> list[dict[str, object]]:
+    async def list_stations(
+        self, *, region_code: str | None = None, station_id: str | None = None, limit: int = 500
+    ) -> list[dict[str, object]]:
         """站点清单（内存视图）：维表行优先，再用"报过数但没登记"的站点补齐。
 
         维表没有的字段就留 None/空表——绝不拿遥字段拼一个看似完整的站点出来。
@@ -1040,17 +1090,26 @@ class PlatformStore:
             raise ValueError("limit 必须为正")
         rows: list[dict[str, object]] = []
         seen: set[str] = set()
-        for station_id, dim in sorted(self._station_dim.items()):
+        if station_id is None:
+            dim_rows = sorted(self._station_dim.items())
+        else:
+            selected = self._station_dim.get(station_id)
+            dim_rows = [(station_id, selected)] if selected is not None else []
+        for row_id, dim in dim_rows:
             if region_code and dim["region_code"] != region_code:
                 continue
-            seen.add(station_id)
+            seen.add(row_id)
             fields = {key: value for key, value in dim.items() if key != "region_code"}
-            rows.append(station_ledger_row(station_id, str(dim["region_code"]), **fields))  # type: ignore[arg-type]
-        for station_id, region in self.telemetry.observed_stations():
-            if station_id in seen or (region_code and region != region_code):
+            rows.append(station_ledger_row(row_id, str(dim["region_code"]), **fields))  # type: ignore[arg-type]
+            if len(rows) == limit:
+                return rows
+        for row_id, region in self.telemetry.observed_stations(station_id):
+            if row_id in seen or (region_code and region != region_code):
                 continue
-            rows.append(station_ledger_row(station_id, region))
-        return rows[:limit]
+            rows.append(station_ledger_row(row_id, region))
+            if len(rows) == limit:
+                break
+        return rows
 
     async def upsert_site_profile(self, profile: SiteProfile) -> None:
         self.site_profiles.upsert(profile)
@@ -1149,6 +1208,9 @@ class PlatformStore:
 
     async def list_alerts(self, **kwargs: Any) -> list[dict[str, Any]]:
         return await self.alerts.list_alerts(**kwargs)
+
+    async def urgent_alert_counts(self, *, as_of: datetime) -> tuple[int, int]:
+        return await self.alerts.urgent_alert_counts(as_of=as_of)
 
     async def ack_alert(self, alert_id: str, operator_id: str) -> dict[str, Any] | None:
         return await self.alerts.ack_alert(alert_id, operator_id)
@@ -1256,6 +1318,10 @@ class TelemetryPort(Protocol):
         limit: int = 500,
     ) -> list[TelemetryReading]: ...
 
+    def overview_readings(
+        self, *, region_code: str | None, station_id: str | None, metric: str | None, limit: int
+    ) -> tuple[list[TelemetryReading], list[str]]: ...
+
     @property
     def size(self) -> int: ...
 
@@ -1313,7 +1379,9 @@ class StoreProtocol(Protocol):
 
     async def record_chain(self, result: ChainResult) -> None: ...
 
-    async def list_stations(self, *, region_code: str | None = None, limit: int = 500) -> list[dict[str, object]]: ...
+    async def list_stations(
+        self, *, region_code: str | None = None, station_id: str | None = None, limit: int = 500
+    ) -> list[dict[str, object]]: ...
 
     async def upsert_station(
         self,
@@ -1683,6 +1751,8 @@ class SupportsAlerts(Protocol):
         drill: bool | None = None,
         limit: int = 50,
     ) -> list[dict[str, Any]]: ...
+
+    async def urgent_alert_counts(self, *, as_of: datetime) -> tuple[int, int]: ...
 
     async def ack_alert(self, alert_id: str, operator_id: str) -> dict[str, Any] | None: ...
 
