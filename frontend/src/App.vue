@@ -309,7 +309,7 @@ const statusTitle = computed<string>(() =>
               {{ page.label }}
             </RouterLink>
           </nav>
-          <div v-else-if="route.name !== 'map' && !dataWorkspace" class="workspace-nav workspace-nav--spacer" aria-hidden="true"></div>
+          <div v-else-if="route.name !== 'map'" class="workspace-nav workspace-nav--spacer" aria-hidden="true"></div>
         </header>
 
         <main
@@ -619,10 +619,15 @@ html[data-theme='dark'] .topbrand__mark img {
   box-shadow: var(--nav-selected-shadow);
 }
 html[data-theme='dark'] .topbar {
-  --nav-selected-edge: color-mix(in srgb, var(--aeg-color-brand) 43%, var(--aeg-color-border));
-  --nav-selected-face: color-mix(in srgb, var(--aeg-color-brand) 17%, var(--aeg-color-masthead-bg));
-  --nav-selected-shadow: inset 0 1px 0 var(--aeg-color-glass-border);
+  --nav-selected-edge: color-mix(in srgb, var(--workspace-sky) 70%, transparent);
+  --nav-selected-face: radial-gradient(ellipse at 50% 110%, color-mix(in srgb, var(--workspace-sky) 53%, transparent), transparent 85%),
+    linear-gradient(180deg, color-mix(in srgb, var(--workspace-sky) 32%, var(--aeg-color-command-deep)), var(--aeg-color-command-deep) 73%);
+  --nav-selected-shadow: inset 0 1px 5px color-mix(in srgb, var(--workspace-sky) 53%, transparent),
+    0 0 15px color-mix(in srgb, var(--workspace-sky) 26%, transparent);
+  background: linear-gradient(180deg, color-mix(in srgb, var(--aeg-color-masthead-bg) 48%, transparent), transparent);
+  border-bottom-color: color-mix(in srgb, var(--workspace-sky) 12%, transparent);
 }
+html[data-theme='dark'] .workspace-nav { border-top-color: transparent; }
 /* 页头与沉浸式工具栏共用下层山脊，各自控制取景位置。 */
 html[data-theme='dark'] .aegis-heading-ridge {
   isolation: isolate;
@@ -1097,6 +1102,8 @@ html.assistant-resizing .main-content {
    模糊走背景图自身的 filter（一次性栅格化），不用 backdrop-filter——后者每帧重采样。 */
 .app-shell {
   --aeg-header-ridge: url('/backgrounds/aegis-metrics-ridge.jpg');
+  --workspace-masthead-height: 115px;
+  --workspace-sky: var(--aeg-color-overview-accent);
   --workspace-wave-height: clamp(44px, 5.15vw, 92px);
   background: transparent;
 }
@@ -1136,14 +1143,22 @@ html.assistant-resizing .main-content {
   opacity: 0.55;
 }
 html[data-theme='dark'] .app-backdrop::before {
-  filter: blur(46px) brightness(0.4) saturate(1.35);
-  opacity: 0.22;
+  inset: 0 0 auto;
+  height: calc(var(--workspace-masthead-height) + 92px);
+  background: var(--aeg-header-ridge) center calc(41% - 49px) / max(100%, 725px) auto no-repeat;
+  mask-image: linear-gradient(90deg, transparent 4%, black 22% 89%, transparent),
+    linear-gradient(180deg, black 45%, color-mix(in srgb, black 70%, transparent) 63%, transparent);
+  mask-composite: intersect;
+  filter: brightness(1.18) saturate(1.08);
+  transform: none;
+  opacity: 1;
 }
 html[data-theme='dark'] .app-backdrop::after {
   background:
-    radial-gradient(ellipse at 54% 75%, var(--aeg-color-canvas-glow), transparent 55%),
-    radial-gradient(ellipse at 92% 41%, var(--aeg-color-brand-soft), transparent 52%);
-  opacity: 0.8;
+    radial-gradient(ellipse 55% 109px at 47% var(--workspace-masthead-height),
+      color-mix(in srgb, var(--workspace-sky) 24%, transparent), transparent),
+    var(--workspace-ambient, none);
+  opacity: 1;
 }
 .workspace-footer-mesh {
   position: absolute;
@@ -1163,79 +1178,60 @@ html[data-theme='dark'] .workspace-footer-mesh {
   opacity: .96;
 }
 
-html[data-theme='dark'] :is(.is-assistant, .is-immersive, .has-map) > .app-backdrop::before {
-  display: none;
-}
-html[data-theme='dark'] :is(.is-immersive, .has-map) > .app-backdrop {
+html[data-theme='dark'] :is(.is-command, .is-data-workspace, .is-assistant, .is-immersive, .has-map) > .app-backdrop {
   background: var(--aeg-color-command-deep);
 }
-html[data-theme='dark'] :is(.is-immersive, .has-map) > .app-backdrop::after {
-  display: none;
-}
-html[data-theme='dark'] .is-assistant > .app-backdrop::after {
-  background:
-    radial-gradient(ellipse at 57% 65%, var(--aeg-color-command-panel), transparent 68%),
-    var(--aeg-color-command-deep);
-  opacity: 1;
-}
-
-html[data-theme='dark'] :is(.is-command, .is-data-workspace) > .app-backdrop::before {
-  inset: 0;
-  background: var(--aeg-color-command-deep);
-  filter: none;
-  transform: none;
-  opacity: 1;
-}
-html[data-theme='dark'] .is-command > .app-backdrop::after {
-  background: linear-gradient(180deg, var(--aeg-color-command-deep), transparent 75%);
-  opacity: 0.42;
+html[data-theme='dark'] .is-assistant {
+  --workspace-ambient: radial-gradient(ellipse at 57% 65%, var(--aeg-color-command-panel), transparent 68%);
 }
 html[data-theme='dark'] .is-dashboard {
-  --overview-masthead-height: 115px;
-  --overview-sky: var(--aeg-color-overview-accent);
+  --workspace-ambient: radial-gradient(ellipse 65% 44% at 54% 26%,
+      color-mix(in srgb, var(--aeg-color-brand-alt) 17%, transparent), transparent),
+    radial-gradient(ellipse 56% 130px at 66% 100%,
+      color-mix(in srgb, var(--workspace-sky) 13%, transparent), transparent);
 }
 html[data-theme='dark'] .is-dashboard > .app-backdrop {
-  background: linear-gradient(165deg, var(--aeg-color-command-panel), var(--aeg-color-command-deep) 67%);
+  background: linear-gradient(171deg, var(--aeg-color-command-panel), var(--aeg-color-command-deep) 73%);
 }
-html[data-theme='dark'] .is-dashboard > .app-backdrop::before {
-  inset: 0 0 auto;
-  height: calc(var(--overview-masthead-height) + 70px);
-  background: var(--aeg-header-ridge) center calc(41% - 41px) / max(100%, 725px) auto no-repeat;
-  mask-image: linear-gradient(90deg, transparent 4%, black 22% 89%, transparent),
-    linear-gradient(180deg, black 45%, transparent 96%);
-  mask-composite: intersect;
-  filter: brightness(1.12);
-}
-html[data-theme='dark'] .is-dashboard > .app-backdrop::after {
-  background:
-    radial-gradient(ellipse 55% 175px at 53% var(--overview-masthead-height), color-mix(in srgb, var(--overview-sky) 10%, transparent), transparent 100%),
-    radial-gradient(ellipse at 24% 48%, color-mix(in srgb, var(--overview-sky) 8%, transparent), transparent 69%);
-  opacity: 1;
-}
-html[data-theme='dark'] .is-dashboard .topbar {
-  --nav-selected-edge: color-mix(in srgb, var(--overview-sky) 70%, transparent);
-  --nav-selected-face: radial-gradient(ellipse at 50% 110%, color-mix(in srgb, var(--overview-sky) 53%, transparent), transparent 85%),
-    linear-gradient(180deg, color-mix(in srgb, var(--overview-sky) 32%, var(--aeg-color-command-deep)), var(--aeg-color-command-deep) 73%);
-  --nav-selected-shadow: inset 0 1px 5px color-mix(in srgb, var(--overview-sky) 53%, transparent),
-    0 0 15px color-mix(in srgb, var(--overview-sky) 26%, transparent);
-  background: linear-gradient(180deg, color-mix(in srgb, var(--aeg-color-masthead-bg) 72%, transparent),
-    color-mix(in srgb, var(--aeg-color-command-deep) 46%, transparent));
-  border-bottom-color: color-mix(in srgb, var(--overview-sky) 35%, var(--aeg-color-border));
+html[data-theme='dark'] .is-dashboard .workspace-footer-mesh {
+  mask-image: linear-gradient(180deg, transparent, black 44%, black 62%, transparent);
+  opacity: .64;
 }
 @media (max-width: 1219px) {
-  html[data-theme='dark'] .is-dashboard { --overview-masthead-height: 151px; }
+  .app-shell { --workspace-masthead-height: 151px; }
 }
 @media (max-width: 640px) {
-  html[data-theme='dark'] .is-dashboard { --overview-masthead-height: 101px; }
+  .app-shell { --workspace-masthead-height: 101px; }
 }
 .main-content.is-overview {
   padding-top: var(--aeg-space-s4);
 }
-
-html[data-theme='dark'] .is-data-workspace > .app-backdrop::after {
-  background: linear-gradient(var(--aeg-color-command-deep), transparent 75%);
-  opacity: .32;
+@media (min-width: 1220px) {
+  .app-shell {
+    --workspace-header-gutter: clamp(24px, 1.93vw, 36px);
+    --workspace-masthead-height: 132px;
+  }
+  html[data-theme='dark'] .app-backdrop::before {
+    background-position: calc(50% - 43px) calc(41% - 31px);
+    background-size: 104% auto;
+  }
+  html[data-theme='dark'] .topnav { background: color-mix(in srgb, var(--aeg-color-command-deep) 80%, transparent); }
+  .topbar { --workspace-nav-height: 51px; }
+  .topbar-main {
+    grid-template: 'brand nav facts' 80px / minmax(0, 1fr) clamp(470px, 40vw, 684px) minmax(0, 1fr);
+    padding-inline: var(--workspace-header-gutter) 22px;
+  }
+  .topbrand__mark { width: 108px; height: 21px; }
+  .topbrand__name { font-size: clamp(17px, 1.3vw, 22px); }
+  .topnav { width: 100%; }
+  .topnav__item { height: 44px; gap: 11px; font-size: clamp(14px, 1.02vw, 17px); }
+  .topnav__number { flex-basis: 30px; height: 30px; font-size: 12px; }
+  .nav-status { font-size: clamp(12px, .88vw, 15px); }
+  .workspace-nav { padding-inline: var(--workspace-header-gutter); }
+  .workspace-nav__item { inline-size: 128px; height: 39px; font-size: 15px; }
+  .main-content.is-overview { padding: 9px var(--workspace-header-gutter) var(--aeg-space-s5); }
 }
+
 html[data-theme='dark'] .is-data-workspace .assistant-dock {
   outline: 2px solid var(--aeg-color-terrain-accent);
   box-shadow: 0 4px 15px var(--aeg-color-command-glow);

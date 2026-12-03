@@ -443,15 +443,15 @@ onBeforeUnmount(() => {
         </div>
 
         <section class="overview-objects" aria-labelledby="overview-objects-title">
-          <header class="overview-card__head">
+          <header class="overview-objects__bar">
             <h3 id="overview-objects-title">地图对象</h3>
+            <div class="overview-tabs" role="group" aria-label="地图对象类型">
+              <button v-for="item in PANELS" :key="item.id" type="button" :aria-pressed="panel === item.id" @click="panel = item.id">
+                {{ item.label }}<span v-if="item.id === 'region' && risk?.data" class="overview-tab-count"> {{ regions.length }}</span>
+              </button>
+            </div>
             <span v-if="risk?.as_of" class="overview-muted" data-testid="dashboard-updated">研判 {{ statusText(risk) }} · UTC+8</span>
           </header>
-          <div class="overview-tabs" role="group" aria-label="地图对象类型">
-            <button v-for="item in PANELS" :key="item.id" type="button" :aria-pressed="panel === item.id" @click="panel = item.id">
-              {{ item.label }}<span v-if="item.id === 'region' && risk?.data" class="overview-tab-count"> {{ regions.length }}</span>
-            </button>
-          </div>
 
           <ul v-if="panel === 'region' && regions.length" class="overview-list" aria-label="区域风险">
             <li v-for="row in regions" :key="row.region_code">
@@ -482,7 +482,9 @@ onBeforeUnmount(() => {
               </button>
             </li>
           </ul>
-          <p v-else class="overview-empty" :data-testid="panel === 'region' && (risk?.status === 'unavailable' || requestFailed) ? 'dashboard-error' : undefined">
+          <p v-else class="overview-empty"
+            :class="{ 'overview-empty--region-count': panel === 'region' && risk?.data && risk.status !== 'unavailable' && !requestFailed }"
+            :data-testid="panel === 'region' && (risk?.status === 'unavailable' || requestFailed) ? 'dashboard-error' : undefined">
             {{ panel === 'region'
               ? (risk?.data ? '近期尚无风险区划' : statusText(risk))
               : panel === 'station'
@@ -574,11 +576,12 @@ onBeforeUnmount(() => {
   --overview-hover: color-mix(in srgb, var(--aeg-color-brand) 7%, var(--overview-face));
 }
 html[data-theme='dark'] .dashboard {
-  --overview-face: color-mix(in srgb, var(--aeg-color-command-deep) 80%, var(--aeg-color-overview-panel));
+  --overview-face: color-mix(in srgb, var(--aeg-color-command-deep) 69%, var(--aeg-color-command-panel));
   --overview-border: color-mix(in srgb, var(--dash-sky-light) 31%, var(--aeg-color-border-surface));
   --dash-detail-face: var(--overview-face);
   --dash-detail-rim: var(--overview-border);
   --dash-sky-light: var(--aeg-color-overview-accent);
+  --overview-blue: var(--aeg-color-brand-alt);
 }
 .overview-heading { margin: 0; padding: 8px 2px 3px 13px; position: relative; }
 .overview-heading::before {
@@ -644,22 +647,30 @@ html[data-theme='dark'] .overview-heading::before {
 .overview-card { overflow: hidden; }
 html[data-theme='dark'] .overview-card,
 html[data-theme='dark'] .overview-counter {
-  --overview-light: var(--dash-sky-light);
+  --overview-wash: var(--dash-sky-light);
+  --overview-reflection: var(--overview-blue);
   border-color: transparent;
   background:
-    radial-gradient(ellipse 55% 122px at 8% -8px, color-mix(in srgb, var(--overview-light) 24%, transparent), transparent) padding-box,
-    linear-gradient(146deg, color-mix(in srgb, var(--overview-light) 8%, var(--overview-face)), var(--overview-face) 54%,
-      color-mix(in srgb, var(--overview-light) 7%, var(--overview-face))) padding-box,
-    linear-gradient(128deg, color-mix(in srgb, var(--overview-light) 77%, transparent), var(--overview-border) 32% 76%,
-      color-mix(in srgb, var(--overview-light) 58%, transparent)) border-box;
-  box-shadow: inset 0 1px 10px color-mix(in srgb, var(--overview-light) 14%, transparent),
-    0 7px 18px -11px color-mix(in srgb, var(--overview-light) 34%, var(--aeg-color-command-deep));
+    radial-gradient(ellipse 49% 88px at 1% -5%, color-mix(in srgb, var(--overview-wash) 36%, transparent), transparent) padding-box,
+    radial-gradient(ellipse 32% 49px at 67% -4%, color-mix(in srgb, var(--dash-sky-light) 27%, transparent), transparent) padding-box,
+    radial-gradient(ellipse 59% 43px at 74% 108%, color-mix(in srgb, var(--overview-reflection) 56%, transparent), transparent) padding-box,
+    linear-gradient(153deg, color-mix(in srgb, var(--overview-blue) 16%, var(--overview-face)), var(--overview-face) 68%) padding-box,
+    linear-gradient(126deg, color-mix(in srgb, var(--overview-wash) 72%, var(--overview-border)), var(--overview-border) 32% 78%,
+      color-mix(in srgb, var(--overview-blue) 41%, var(--overview-border))) border-box;
+  box-shadow: 0 8px 24px -12px color-mix(in srgb, var(--overview-blue) 29%, var(--aeg-color-command-deep));
 }
 .overview-card__head > div { min-width: 0; }
 .overview-card__head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 14px; padding: 14px 18px; }
 .overview-card__head h2 { display: flex; align-items: center; gap: 8px; margin: 0; color: var(--aeg-color-text); font-size: 17px; font-weight: 650; }
 .overview-card__head h3 { margin: 0; color: var(--aeg-color-text); font-size: 14px; }
 .overview-card__head h2 :deep(.anticon) { color: var(--aeg-color-brand); }
+html[data-theme='dark'] .overview-map > .overview-card__head h2 :deep(.anticon),
+html[data-theme='dark'] .overview-monitor > .overview-card__head h2 :deep(.anticon),
+html[data-theme='dark'] .overview-agents :deep(.agent-panel__title h2 .anticon) {
+  color: color-mix(in srgb, var(--dash-sky-light) 48%, var(--aeg-color-text));
+  filter: drop-shadow(0 0 1px var(--dash-sky-light))
+    drop-shadow(0 0 4px color-mix(in srgb, var(--dash-sky-light) 76%, transparent));
+}
 .overview-card__head p { margin: 3px 0 0; font-size: 12px; }
 .overview-card__head p, .overview-muted { color: var(--aeg-color-text-secondary); }
 .overview-muted { font-size: 11px; }
@@ -715,7 +726,22 @@ html[data-theme='dark'] .overview-map__viewport {
   --aeg-color-map-floatbar-bg: color-mix(in srgb, var(--overview-face) 87%, transparent);
   --aeg-color-map-panel-border: var(--overview-border);
 }
-.overview-objects > .overview-card__head { padding-block: 9px 6px; }
+html[data-theme='dark'] .overview-readings {
+  padding: 0;
+  border-radius: 10px;
+  background: linear-gradient(160deg, color-mix(in srgb, var(--dash-sky-light) 11%, var(--aeg-color-command-panel)), var(--overview-face));
+}
+html[data-theme='dark'] .overview-readings li:first-child { border-top-color: transparent; }
+.overview-objects__bar {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr) max-content;
+  align-items: center;
+  gap: 12px;
+  min-height: 51px;
+  padding-inline: 24px 18px;
+}
+.overview-objects__bar h3 { margin: 0; color: var(--aeg-color-text); font-size: 15px; }
+.overview-objects__bar > .overview-muted { justify-self: end; white-space: nowrap; }
 .overview-map__preview {
   position: absolute;
   inset: 0;
@@ -756,9 +782,20 @@ html[data-theme='dark'] .overview-map__viewport {
 }
 .overview-counter--alerts { --counter-accent: var(--aeg-color-status-warning); }
 .overview-counter.has-alerts { --counter-accent: var(--aeg-color-status-danger); }
-html[data-theme='dark'] .overview-counter { --overview-light: var(--counter-accent); }
+html[data-theme='dark'] .overview-counter {
+  --counter-glow: var(--dash-sky-light);
+  --counter-core: color-mix(in srgb, var(--counter-glow) 28%, var(--aeg-color-text));
+}
+html[data-theme='dark'] .overview-counter--alerts {
+  --counter-glow: var(--counter-accent);
+  --overview-wash: var(--counter-accent);
+  --overview-reflection: color-mix(in srgb, var(--counter-accent) 65%, var(--overview-blue));
+}
+html[data-theme='dark'] .overview-counter.has-alerts {
+  --counter-core: color-mix(in srgb, var(--aeg-color-status-warning) 32%, var(--aeg-color-text));
+}
 html[data-theme='dark'] .overview-counter:is(:hover, [aria-expanded='true']) {
-  border-color: color-mix(in srgb, var(--counter-accent) 66%, transparent);
+  border-color: color-mix(in srgb, var(--counter-glow) 50%, transparent);
 }
 .overview-counter__icon {
   grid-area: icon;
@@ -773,8 +810,18 @@ html[data-theme='dark'] .overview-counter:is(:hover, [aria-expanded='true']) {
   font-size: 18px;
 }
 html[data-theme='dark'] .overview-counter__icon {
-  box-shadow: inset 0 1px 6px color-mix(in srgb, var(--counter-accent) 24%, transparent),
-    0 3px 16px color-mix(in srgb, var(--counter-accent) 23%, transparent);
+  border-color: color-mix(in srgb, var(--aeg-color-text) 8%, transparent);
+  background: color-mix(in srgb, var(--aeg-color-command-deep) 18%, transparent);
+  color: var(--counter-core);
+}
+html[data-theme='dark'] .overview-counter__icon :deep(svg) {
+  stroke: currentColor;
+  stroke-width: 14px;
+  stroke-linejoin: round;
+  paint-order: stroke fill;
+  filter: drop-shadow(0 0 1px var(--counter-glow))
+    drop-shadow(0 0 3px var(--counter-glow))
+    drop-shadow(0 0 7px color-mix(in srgb, var(--counter-glow) 68%, transparent));
 }
 .overview-counter__label { grid-area: label; min-width: 0; font-size: 14px; font-weight: 650; }
 .overview-counter small { grid-area: note; color: var(--aeg-color-text-secondary); font-size: 12px; }
@@ -837,8 +884,7 @@ html[data-theme='dark'] .overview-counter__icon {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 8px;
-  margin: 0 18px 6px;
-  border-bottom: 1px solid var(--overview-rule);
+  margin: 0;
 }
 .overview-tabs button, .overview-list button, .overview-icon, button.overview-follow {
   border: 0;
@@ -848,16 +894,23 @@ html[data-theme='dark'] .overview-counter__icon {
   cursor: pointer;
 }
 .overview-tabs button {
+  position: relative;
   min-height: 36px;
-  border-bottom: 2px solid transparent;
   color: var(--aeg-color-text-secondary);
   font-size: 13px;
 }
+.overview-tabs button + button::before {
+  position: absolute;
+  inset: 25% auto 25% 0;
+  border-inline-start: 1px solid var(--overview-rule);
+  content: '';
+}
 .overview-tabs button[aria-pressed='true'] {
   color: var(--aeg-color-text);
-  border-bottom-color: var(--aeg-color-brand);
   font-weight: 650;
 }
+.overview-tabs button:is(:hover, :focus-visible) { color: var(--aeg-color-text); background: var(--overview-hover); }
+.overview-tabs button:focus-visible { outline: 2px solid var(--aeg-color-brand); outline-offset: -2px; }
 .overview-tab-count { margin-inline-start: 4px; color: var(--aeg-color-text-secondary); font-variant-numeric: tabular-nums; }
 .overview-list { display: grid; max-height: 250px; margin: 0; padding: 0 18px 10px; overflow: auto; list-style: none; }
 .overview-list li + li { border-top: 1px solid var(--overview-rule); }
@@ -939,6 +992,86 @@ html[data-theme='dark'] .overview-case-links a::before {
   content: '';
   pointer-events: none;
 }
+@container dashboard (min-width: 1100px) {
+  .overview-heading { padding: 8px 7px 0 26px; }
+  .overview-heading::before { inset: 12px auto auto 2px; inline-size: 6px; block-size: 36px; }
+  html[data-theme='dark'] .overview-heading { isolation: isolate; }
+  html[data-theme='dark'] .overview-heading::after {
+    position: absolute;
+    z-index: -1;
+    inset: -10px 12% -20px auto;
+    width: 37%;
+    background: color-mix(in srgb, var(--dash-sky-light) 22%, transparent);
+    mask: url('/backgrounds/aegis-overview-contours.svg') center / 100% 100% no-repeat;
+    content: '';
+    pointer-events: none;
+  }
+  .overview-heading :deep(.page-head__row) { gap: 24px; }
+  .overview-heading :deep(.page-head__title) { font-size: clamp(32px, 2.4cqi, 39px); line-height: 1.18; }
+  .overview-heading :deep(.page-head__status), .overview-heading :deep(.page-head__caption) { font-size: 16px; }
+  .overview-heading :deep(.page-head__caption) { line-height: 1.38; }
+  .overview-heading :deep(.page-head__status-dot) { width: 9px; height: 9px; }
+  .overview-heading :deep(.page-head__actions) { gap: 16px; }
+  .overview-heading .overview-action { min-width: 104px; transform: translateY(6px); }
+  .overview-heading .overview-action.ant-btn { min-height: 44px; }
+  .overview-heading .overview-action--primary { min-width: 122px; }
+  .overview-action { min-height: 44px; padding-inline: 13px; border-radius: 12px; font-size: 16px; }
+  .overview-inbox { gap: 20px; }
+  .overview-counter {
+    grid-template-columns: clamp(56px, 4.8cqi, 79px) auto minmax(0, 1fr) auto;
+    min-height: 83px;
+    column-gap: clamp(11px, 1.35cqi, 24px);
+    padding: 8px 22px 8px 26px;
+  }
+  .overview-counter__value { font-size: clamp(38px, 3.1cqi, 51px); }
+  .overview-counter__icon { inline-size: 62px; block-size: 62px; border-radius: 12px; font-size: 30px; }
+  .overview-counter__label { font-size: 20px; }
+  .overview-counter:not(.overview-counter--alerts) { grid-template-columns: clamp(48px, 3.8cqi, 64px) auto minmax(0, 1fr) auto; }
+  .overview-counter:not(:has(small)) .overview-counter__label { grid-row: 1 / -1; }
+  .overview-counter small, .overview-counter__link { font-size: 16px; }
+  .overview-summary {
+    grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr);
+    gap: 13px 19px;
+    margin-top: 4px;
+  }
+  .overview-map > .overview-card__head, .overview-monitor > .overview-card__head {
+    min-height: 75px;
+    padding: 12px 18px 13px 27px;
+  }
+  .overview-map > .overview-card__head { min-height: 83px; }
+  .overview-card__head h2, .overview-agents :deep(.agent-panel__head h2) { gap: 13px; font-size: 22px; font-weight: 700; }
+  .overview-agents :deep(.agent-panel__title h2 .anticon) { font-size: 20px; }
+  .overview-card__head p, .overview-agents :deep(.agent-panel__head p) { font-size: 16px; }
+  .overview-map__viewport { height: clamp(310px, 40.4svh, 510px); margin-inline: 15px 11px; border-radius: 12px; }
+  .overview-map__viewport :deep(.map-camera-controls button) { width: 46px; height: 43px; }
+  .overview-map__viewport :deep(.map-floatbar .map-settings-toggle.ant-btn-default) { width: 44px; height: 44px; }
+  .overview-objects__bar { min-height: 52px; padding-inline: 25px 18px; gap: 20px; }
+  .overview-objects__bar h3 { font-size: 17px; }
+  .overview-objects__bar .overview-muted, .overview-tabs button { font-size: 16px; }
+  .overview-empty--region-count { display: none; }
+  .overview-readings, html[data-theme='dark'] .overview-readings { margin: 0 16px 13px; }
+  .overview-readings { padding: 0; }
+  .overview-readings button { min-height: 52px; padding: 3px 15px 3px 17px; }
+  .overview-readings__name { font-size: 16px; }
+  .overview-readings strong { font-size: 20px; }
+  .overview-readings small, .overview-readings button > :deep(.anticon) { font-size: 14px; }
+  .overview-agents :deep(.agent-panel__head) { min-height: 72px; padding: 10px 17px 9px 26px; }
+  .overview-agents :deep(.agent-panel__summary) { font-size: 15px; }
+  .overview-agents :deep(.agent-panel__toggle) { width: 41px; height: 40px; border-radius: 11px; }
+  .overview-agents :deep(.agent-board) {
+    --agent-grid: minmax(0, 1.15fr) minmax(52px, .85fr) 58px 100px 14px;
+    max-height: 180px;
+    margin: 0 15px 28px;
+    padding: 0;
+    border-top: 0;
+  }
+  .overview-agents :deep(.agent-board__labels) { min-height: 34px; }
+  .overview-agents :deep(.agent) { min-height: 36px; }
+  .overview-agents :deep(.agent-board__labels), .overview-agents :deep(.agent) { padding-inline: 13px; font-size: 14px; }
+  .overview-agents :deep(.agent__id), .overview-agents :deep(.agent__type),
+  .overview-agents :deep(.agent__load), .overview-agents :deep(.agent__served) { font-size: 14px; }
+  .overview-secondary { margin-block-start: clamp(32px, 6.4svh, 63px); }
+}
 @container dashboard (max-width: 790px) {
   .overview-summary { grid-template: 'monitor' 'risk' 'agents' / minmax(0, 1fr); gap: 10px; }
   .overview-map__viewport { height: clamp(200px, 29svh, 260px); }
@@ -971,7 +1104,9 @@ html[data-theme='dark'] .overview-case-links a::before {
   .overview-counter__link { align-self: end; gap: 4px; font-size: 11px; }
   .overview-inbox-message, .overview-inbox-rows { padding-inline: 12px; }
   .overview-readings, .overview-list, .overview-empty { padding-inline: 12px; }
-  .overview-tabs { margin-inline: 12px; }
+  .overview-objects__bar { grid-template-columns: 1fr auto; gap: 0 6px; padding: 8px 12px 4px; }
+  .overview-objects__bar .overview-muted { grid-area: 1 / 2; }
+  .overview-tabs { grid-column: 1 / -1; }
   .overview-case-links { padding-inline: 12px; }
   .overview-map__open { padding-inline: 7px; font-size: 12px; }
 }
