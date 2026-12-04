@@ -11,6 +11,7 @@ import type { ProcessingDetail, ProcessingList, ProcessingStageKey, ProcessingSt
 import DataWorkspaceHeader from '@/components/DataWorkspaceHeader.vue'
 import DatasetWorkbench from '@/components/DatasetWorkbench.vue'
 import ProcessingPayload from '@/components/ProcessingPayload.vue'
+import { isLiveProcessingView } from '@/router'
 import { formatOperatingTime, operatingClock } from '@/utils/clock'
 
 const stageInfo = {
@@ -30,7 +31,7 @@ const sourceLabels: Record<string, string> = {
 }
 
 const route = useRoute()
-const liveView = computed(() => route.query.view === 'live')
+const liveView = computed(() => isLiveProcessingView(route.query))
 const history = ref<ProcessingList | null>(null)
 const detail = ref<ProcessingDetail | null>(null)
 const selectedId = ref('')
@@ -145,10 +146,6 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="processing data-workspace-content">
-    <nav class="processing-modes" aria-label="数据处理视图">
-      <RouterLink :to="{ query: {} }" :aria-current="!liveView ? 'page' : undefined"><DatabaseOutlined />离线处理</RouterLink>
-      <RouterLink :to="{ query: { view: 'live' } }" :aria-current="liveView ? 'page' : undefined"><ApartmentOutlined />实时摄取批次</RouterLink>
-    </nav>
     <DatasetWorkbench v-if="!liveView" />
     <template v-else>
     <DataWorkspaceHeader
@@ -314,30 +311,6 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.processing-modes {
-  display: flex;
-  align-self: flex-start;
-  inline-size: fit-content;
-  gap: 4px;
-  padding: 4px;
-  border: 1px solid var(--data-edge);
-  border-radius: 14px;
-  background: var(--aeg-color-command-panel);
-}
-.processing-modes a {
-  display: flex;
-  min-height: 39px;
-  align-items: center;
-  gap: 8px;
-  padding: 0 15px;
-  border-radius: 10px;
-  color: var(--aeg-color-text-secondary);
-  font-weight: 650;
-}
-.processing-modes a[aria-current='page'] {
-  color: var(--aeg-color-text);
-  background: color-mix(in srgb, var(--aeg-color-brand) 20%, var(--aeg-color-command-raised));
-}
 .processing {
   container-type: inline-size;
   display: grid;

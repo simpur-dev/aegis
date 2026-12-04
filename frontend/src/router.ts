@@ -1,4 +1,4 @@
-import { createRouter, createWebHistory, type RouteRecordRaw } from 'vue-router'
+import { createRouter, createWebHistory, type LocationQuery, type RouteRecordRaw } from 'vue-router'
 
 export type WorkspaceKey = 'duty' | 'research' | 'data' | 'assistant'
 
@@ -13,10 +13,18 @@ interface WorkspaceLink {
   label: string
 }
 
+interface WorkspacePage extends WorkspaceLink {
+  matchesQuery?: (query: LocationQuery) => boolean
+}
+
 interface Workspace extends WorkspaceLink {
   key: WorkspaceKey
   short: string
-  pages?: readonly WorkspaceLink[]
+  pages?: readonly WorkspacePage[]
+}
+
+export function isLiveProcessingView(query: LocationQuery): boolean {
+  return query.view === 'live'
 }
 
 export const WORKSPACES = [
@@ -42,6 +50,10 @@ export const WORKSPACES = [
     label: '数据处理',
     short: '数据',
     to: '/data-processing',
+    pages: [
+      { to: '/data-processing', label: '离线处理', matchesQuery: (query) => !isLiveProcessingView(query) },
+      { to: '/data-processing?view=live', label: '实时摄取批次', matchesQuery: isLiveProcessingView },
+    ],
   },
   { key: 'assistant', label: '助手', short: '助手', to: '/assistant' },
 ] as const satisfies readonly Workspace[]

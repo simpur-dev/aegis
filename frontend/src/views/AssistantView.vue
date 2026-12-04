@@ -42,7 +42,7 @@ defineExpose({ showPendingAlerts })
   min-width: 0;
 }
 .assistant-heading {
-  padding: 6px 2px;
+  padding: 2px 2px 6px;
   margin-bottom: 0;
 }
 .assistant-heading :deep(.page-head__actions) {
@@ -68,6 +68,11 @@ defineExpose({ showPendingAlerts })
   background: var(--aeg-color-brand-soft);
   color: var(--aeg-color-overview-accent);
   font-size: 20px;
+}
+html[data-theme='dark'] .assistant-heading__icon {
+  color: color-mix(in srgb, var(--aeg-color-overview-accent) 76%, var(--aeg-color-text));
+  text-shadow: 0 0 2px color-mix(in srgb, var(--aeg-color-overview-accent) 60%, transparent),
+    0 0 7px color-mix(in srgb, var(--aeg-color-overview-accent) 32%, transparent);
 }
 .assistant-heading__status {
   display: inline-flex;

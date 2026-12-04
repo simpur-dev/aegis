@@ -117,7 +117,15 @@ describe('UI 基座', () => {
     expect(workspaceFor(router.resolve('/simulation')).key).toBe('research')
     expect(workspaceFor(router.resolve('/monitor')).key).toBe('duty')
     expect(workspaceFor(router.resolve('/metrics')).key).toBe('research')
-    expect(WORKSPACES[2]).not.toHaveProperty('pages')
+    for (const [to, label] of [
+      ['/data-processing', '离线处理'],
+      ['/data-processing?warning=wrn_sample', '离线处理'],
+      ['/data-processing?view=live&batch=batch-a', '实时摄取批次'],
+    ]) {
+      const { query } = router.resolve(to)
+      const active = WORKSPACES[2].pages.filter((page) => page.matchesQuery(query))
+      expect(active.map((page) => page.label), to).toEqual([label])
+    }
     expect(workspaceFor(router.resolve('/monitor#drill')).key).toBe('duty')
   })
 

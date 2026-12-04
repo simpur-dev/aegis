@@ -300,13 +300,15 @@ const statusTitle = computed<string>(() =>
             </div>
           </div>
           <nav v-if="workspace.pages && route.name !== 'map'" class="workspace-nav" :aria-label="workspace.label">
-            <RouterLink
-              v-for="page in workspace.pages"
-              :key="page.to"
-              :to="page.to"
-              class="workspace-nav__item"
-            >
-              {{ page.label }}
+            <RouterLink v-for="page in workspace.pages" :key="page.to" :to="page.to" custom v-slot="{ href, navigate, isExactActive }">
+              <a
+                :href="href"
+                class="workspace-nav__item"
+                :aria-current="isExactActive && (page.matchesQuery?.(route.query) ?? true) ? 'page' : undefined"
+                @click="navigate"
+              >
+                {{ page.label }}
+              </a>
             </RouterLink>
           </nav>
           <div v-else-if="route.name !== 'map'" class="workspace-nav workspace-nav--spacer" aria-hidden="true"></div>
@@ -856,6 +858,9 @@ html.assistant-resizing .main-content {
 .main-content.is-desk {
   display: flex;
   flex-direction: column;
+}
+@media (min-width: 721px) {
+  .main-content.is-desk { padding-block-start: 0; }
 }
 .main-content.is-desk > :first-child {
   /* auto 基线 + 不压缩：零基线(flex:1)会把外壳压到视口高，
