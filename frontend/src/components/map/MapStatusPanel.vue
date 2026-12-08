@@ -7,6 +7,7 @@
  */
 
 import { computed } from 'vue'
+import { LeftOutlined, ReloadOutlined } from '@ant-design/icons-vue'
 
 import type { RejectedGeometry, UnlocatedItem, UnlocatedReason } from '@/components/map/entities'
 import { groupUnlocatedByReason, UNLOCATED_LABELS } from '@/components/map/entities'
@@ -15,6 +16,9 @@ import { NETWORK_LABELS, NETWORK_TAG_COLORS } from '@/components/map/offline'
 
 const props = defineProps<{
   status: NetworkStatus
+  plotted?: number
+  display?: boolean
+  collapsible?: boolean
   statusReason: string
   basemapMessage: string
   terrainMessage: string
@@ -29,14 +33,57 @@ const props = defineProps<{
 const emit = defineEmits<{
   (event: 'select', featureId: string): void
   (event: 'refresh'): void
+  (event: 'collapse'): void
 }>()
 
 // 分组规则本身在 entities.ts（本组件不判断），这里只是把那份结果摆出来
 const unlocatedGroups = computed(() => groupUnlocatedByReason(props.unlocated))
+const shortReason: Record<UnlocatedReason, string> = {
+  'station-without-coord': '站点缺少坐标',
+  'region-without-anchor': '区域缺少锚点',
+  'no-anchor': '要素缺少位置',
+}
 </script>
 
 <template>
-  <div class="panel">
+  <a-card v-if="props.display" size="small" title="数据状态" class="display-status">
+    <template #extra>
+      <a-button type="text" size="small" :loading="props.loading" @click="emit('refresh')">
+        <template #icon><ReloadOutlined /></template>刷新
+      </a-button>
+      <a-button v-if="props.collapsible" type="text" size="small" aria-label="收起数据状态" @click="emit('collapse')"><LeftOutlined /></a-button>
+    </template>
+    <div class="display-status__totals">
+      <div>业务上图<strong>{{ props.plotted ?? 0 }}</strong></div>
+      <div class="display-status__pending">未定位<strong>{{ props.unlocated.length }}</strong></div>
+    </div>
+    <a-tag :color="NETWORK_TAG_COLORS[props.status]" :title="props.statusReason">
+      {{ NETWORK_LABELS[props.status] }} · 缩放 {{ props.zoom }}
+    </a-tag>
+    <dl class="display-status__sources">
+      <div><dt>底图</dt><dd>{{ props.basemapMessage }}</dd></div>
+      <div><dt>地形</dt><dd>{{ props.terrainMessage }}</dd></div>
+    </dl>
+    <details class="display-status__section" open>
+      <summary>未定位清单</summary>
+      <p v-if="!unlocatedGroups.length" class="note">暂无未定位要素</p>
+      <details v-for="group in unlocatedGroups" :key="group.reason" class="display-status__group">
+        <summary :title="group.label">{{ shortReason[group.reason] }} <b>{{ group.count }}</b></summary>
+        <div class="display-status__items">
+          <button v-for="item in props.unlocated.filter((item) => item.reason === group.reason)" :key="item.id"
+            type="button" @click="emit('select', item.id)">{{ item.title }}</button>
+        </div>
+      </details>
+    </details>
+    <details v-if="props.rejected.length || props.sceneError || $slots.diagnostics" class="display-status__section">
+      <summary>诊断详情<span v-if="props.rejected.length">（{{ props.rejected.length }} 条）</span></summary>
+      <p class="note">{{ props.statusReason }}</p>
+      <p v-if="props.sceneError" class="note">{{ props.sceneError }}</p>
+      <p v-for="item in props.rejected" :key="item.index" class="note">{{ item.id }} · {{ item.detail }}</p>
+      <slot name="diagnostics" />
+    </details>
+  </a-card>
+  <div v-else class="panel">
     <a-card size="small" title="离线状态">
       <template #extra>
         <a-button size="small" :loading="props.loading" @click="emit('refresh')">刷新</a-button>
@@ -138,4 +185,71 @@ const unlocatedGroups = computed(() => groupUnlocatedByReason(props.unlocated))
 .unlocated-title {
   font-size: 13px;
 }
+.display-status :deep(.ant-card-extra) { display: flex; gap: 3px; }
+.display-status :deep(.ant-card-extra .ant-btn) { color: inherit; }
+.display-status__totals {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  margin: 2px 0 18px;
+  font-size: 13px;
+}
+.display-status__totals > div + div {
+  border-inline-start: 1px solid var(--map-panel-line);
+  padding-inline-start: 16px;
+}
+.display-status__totals strong {
+  display: block;
+  font-variant-numeric: tabular-nums;
+  font-size: 28px;
+  line-height: 1.2;
+  margin-top: 5px;
+}
+.display-status__pending { color: var(--aeg-tag-orange-text); }
+.display-status__sources { margin: 14px 0; }
+.display-status__sources > div {
+  display: grid;
+  grid-template-columns: 36px 1fr;
+  gap: 8px;
+  border-top: 1px solid var(--map-panel-line);
+  padding: 6px 0;
+}
+.display-status__sources dd { margin: 0; }
+.display-status__section { border-top: 1px solid var(--map-panel-line); padding-block: 10px 4px; }
+.display-status__section > summary { font-weight: 650; }
+.display-status__section summary { cursor: pointer; }
+.display-status__group { border-bottom: 1px solid var(--map-panel-line); }
+.display-status__group summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-block: 8px;
+  padding-inline-start: 6px;
+  font-size: 13px;
+}
+.display-status__group summary::-webkit-details-marker { display: none; }
+.display-status__group summary::before {
+  content: '';
+  width: 2px;
+  height: 16px;
+  background: var(--aeg-color-status-warning);
+  border-radius: 2px;
+}
+.display-status__group b { margin-inline-start: auto; font-variant-numeric: tabular-nums; }
+.display-status__group summary::after { content: '›'; font-size: 16px; }
+.display-status__group[open] summary::after { transform: rotate(90deg); }
+.display-status__items {
+  display: grid;
+  max-height: 128px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.display-status__items button {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-align: start;
+  padding: 5px 12px;
+  cursor: pointer;
+}
+.display-status__items button:hover { background: var(--aeg-color-brand-soft); }
 </style>

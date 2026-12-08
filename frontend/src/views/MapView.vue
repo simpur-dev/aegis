@@ -12,7 +12,7 @@
  */
 
 import { message } from 'ant-design-vue'
-import { AimOutlined, AppstoreOutlined, BarChartOutlined, CloseOutlined, CloudOutlined, CompassOutlined, DownOutlined, InfoCircleOutlined, LinkOutlined, MinusOutlined, PauseOutlined, PlayCircleOutlined, PlusOutlined, ReloadOutlined, SettingOutlined } from '@ant-design/icons-vue'
+import { AimOutlined, AppstoreOutlined, BarChartOutlined, CloseOutlined, CloudOutlined, CompassOutlined, DownOutlined, EnvironmentOutlined, InfoCircleOutlined, LinkOutlined, MinusOutlined, PauseOutlined, PlayCircleOutlined, PlusOutlined, ReloadOutlined, RightOutlined, SettingOutlined } from '@ant-design/icons-vue'
 import { useDocumentVisibility, useElementSize, useIntersectionObserver, usePreferredReducedMotion } from '@vueuse/core'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { useRoute, useRouter, type LocationQueryRaw } from 'vue-router'
@@ -56,6 +56,8 @@ import gyirongRelief from '@/components/map/gyirong-relief.json'
 import gyirongGeography from '@/components/map/gyirong-geography.json'
 import { terrainProbeUrl, type MapScale } from '@/components/map/terrain'
 import type { HistoricalReliefStatus, LayerName, MapCameraView, MapScene, MapSceneInfo, TerrainProfilePoint } from '@/components/map/viewer'
+import { TIBET_DISPLAY_VIEW, TIBET_PLACES } from '@/components/map/tibetDisplay'
+import type { MapDragMode } from '@/components/map/tibetDisplayScene'
 import { useTheme } from '@/theme/useTheme'
 import { preferredBasemapMode, type AmapStyle, type BasemapMode, type MapPreset } from '@/components/map/external'
 import { amapConfigured } from '@/components/map/amap'
@@ -90,18 +92,24 @@ const route = useRoute()
 const router = useRouter()
 const overviewEmbedded = computed(() => !!props.embedded && props.snapshot !== undefined)
 const summaryTools = computed(() => overviewEmbedded.value && !('mapDebug' in route.query))
-const routePreset = (view: unknown): MapPreset => view === 'gyirong' || (view !== 'tibet' && !summaryTools.value) ? 'gyirong' : 'tibet'
+const standaloneMap = computed(() => !props.embedded && !('mapDebug' in route.query))
+const routePreset = (view: unknown): MapPreset =>
+  view === 'gyirong' || (view !== 'tibet' && !summaryTools.value && !standaloneMap.value) ? 'gyirong' : 'tibet'
 const preset = ref<MapPreset>(routePreset(route.query.view))
+const wideWorkspace = computed(() => standaloneMap.value && preset.value === 'tibet')
 const businessSelection = computed(() => overviewEmbedded.value ? props.selection ?? null : overviewSelection(route.query))
 const hasAmap = amapConfigured()
-const resolveBasemap = () => preferredBasemapMode(hasAmap && globalThis.navigator?.onLine !== false, route.query.basemap)
+const resolveBasemap = () => preferredBasemapMode(
+  hasAmap && globalThis.navigator?.onLine !== false,
+  route.query.basemap ?? (wideWorkspace.value ? 'offline' : undefined),
+)
 const basemapMode = ref<BasemapMode>(resolveBasemap())
 const amapStyle = ref<AmapStyle>(route.query.style === 'road' ? 'road' : 'satellite')
 const basemapWarning = ref('')
 const globeView: MapCameraView = { target: { lon: 88, lat: 31 }, heading: 0, pitch: -90, rangeM: 21_000_000 }
 let pendingGlobe = false
 let returningFromAmapGlobe = false
-const canReconnect = () => hasAmap && route.query.basemap !== 'offline'
+const canReconnect = () => hasAmap && route.query.basemap !== 'offline' && (!wideWorkspace.value || route.query.basemap === 'amap')
 let reconnectBasemap = canReconnect() && navigator.onLine === false
 
 const readings = ref<TelemetryReading[]>([])
@@ -170,8 +178,10 @@ const basemapSummary = computed(() => {
   if (isCase.value && reliefStatus.value === 'surroundings') return '周边地形'
   return outsideDetailedTerrain.value || !isCase.value ? '全域地形' : '离线地形'
 })
-const panelsCollapsed = ref(true)
-const explorerOpen = ref(basemapMode.value === 'offline')
+const panelsCollapsed = ref(!wideWorkspace.value)
+const statusCollapsed = ref(false)
+const layersCollapsed = ref(false)
+const explorerOpen = ref(basemapMode.value === 'offline' && !wideWorkspace.value)
 const caseExpanded = ref(false)
 const activeCaseSite = shallowRef<HistoricalSite | null>(null)
 const shellRef = ref<HTMLElement | null>(null)
@@ -194,6 +204,14 @@ function linkedWeather(): WeatherMode | null {
 }
 const weatherMode = ref<WeatherMode | null>(linkedWeather())
 const weatherOpen = computed(() => weatherMode.value !== null)
+const exploringGlobe = ref(false)
+const localSatellite = computed(() => wideWorkspace.value && basemapMode.value === 'offline' && route.query.style === 'satellite'
+  && !weatherOpen.value && !exploringGlobe.value)
+const tibetDisplay = computed(() => wideWorkspace.value && basemapMode.value === 'offline'
+  && !localSatellite.value && !weatherOpen.value && !exploringGlobe.value)
+const selectedPlace = shallowRef<(typeof TIBET_PLACES)[number] | null>(TIBET_PLACES[0])
+const dragMode = ref<MapDragMode>('pan')
+const compassHeading = ref(0)
 const weatherPicked = ref<string | null>(null)
 const weatherLayer = shallowRef<WeatherMapLayer>(EMPTY_WEATHER_LAYER)
 const weatherPosition = ref<{ at?: string; compare?: string }>({})
@@ -205,7 +223,7 @@ const shareHref = computed(() => new URL(router.resolve({
   query: {
     view: preset.value,
     basemap: basemapMode.value,
-    style: amapStyle.value === 'road' && basemapMode.value === 'amap' ? 'road' : undefined,
+    style: localSatellite.value ? 'satellite' : amapStyle.value === 'road' && basemapMode.value === 'amap' ? 'road' : undefined,
     mode: weatherMode.value ?? undefined,
     ...selectionQuery(businessSelection.value),
     ...weatherPosition.value,
@@ -234,7 +252,7 @@ const visibleWeather = computed(() => {
 })
 const rainReplay = computed(() => weatherMode.value !== null && !isLiveWeather(weatherMode.value))
 const showExplorer = computed(() =>
-  !summaryTools.value && !settingsOpen.value && (profileOpen.value || (explorerOpen.value && (!weatherOpen.value || !compact.value)))
+  !summaryTools.value && !tibetDisplay.value && !settingsOpen.value && (profileOpen.value || (explorerOpen.value && (!weatherOpen.value || !compact.value)))
     && (compact.value ? mobilePane.value === null : panelsCollapsed.value),
 )
 const profileOnly = computed(() => weatherOpen.value && (compact.value || !explorerOpen.value))
@@ -304,6 +322,7 @@ function toggleSettings(): void {
 
 function onMapPointer(): void {
   interruptTour()
+  if (tibetDisplay.value) scene.value?.cancelFlight()
   if (isCase.value && !props.embedded && settingsOpen.value) closeSettings()
 }
 
@@ -311,6 +330,7 @@ function onEscape(event: KeyboardEvent): void {
   if (event.defaultPrevented) return
   if (settingsOpen.value) closeSettings(true)
   else if (weatherOpen.value) closeWeatherPanel()
+  else if (compact.value && mobilePane.value) mobilePane.value = null
   else if (showExplorer.value) {
     toggleExplorer()
     toolbarRef.value?.querySelector<HTMLButtonElement>('.map-explorer-toggle')?.focus()
@@ -677,6 +697,7 @@ async function initScene(): Promise<void> {
       onSelect: (featureId) => {
         if (seq === sceneSeq) selectFeature(featureId)
       },
+      onDisplayHeading: standaloneMap.value ? (heading) => { compassHeading.value = heading } : undefined,
       themeMode: themeMode.value,
     })
     if (seq !== sceneSeq || target !== host.value) {
@@ -686,10 +707,16 @@ async function initScene(): Promise<void> {
     scene.value = created
     sceneInfo.value = created.info
     created.setHistoryVisible(isCase.value)
+    created.setTibetDisplay(tibetDisplay.value)
+    created.setDisplaySatellite(localSatellite.value)
+    created.setDragMode(dragMode.value)
+    created.setDisplayPlace(selectedPlace.value)
     if (pendingGlobe) {
       pendingGlobe = false
       created.flyView(globeView, 0)
-    } else if (cameraShot.value && !overhead.value) created.flyView(cameraShot.value, 0)
+    } else if (tibetDisplay.value && !businessSelection.value) resetDisplayView(0)
+    else if (localSatellite.value && !businessSelection.value) created.fitBBox(TIBET_RECTANGLE, 0)
+    else if (cameraShot.value && !overhead.value) created.flyView(cameraShot.value, 0)
     else if (cameraBounds.value !== initialRectangle) created.fitBBox(cameraBounds.value, 0)
     for (const layer of Object.keys(visibility.value) as PlanLayer[]) created.setLayerVisible(layer, visibility.value[layer])
     created.render(plan.value)
@@ -730,6 +757,19 @@ function onToggleRisk(level: RiskLevel): void {
 }
 
 function showFeature(id: string | null): void {
+  if (tibetDisplay.value) {
+    const place = TIBET_PLACES.find((entry) => id === entry.id)
+    if (place) {
+      const reveal = place === selectedPlace.value
+      selectedId.value = null
+      selectedPlace.value = place
+      layersCollapsed.value = false
+      panelsCollapsed.value = false
+      if (compact.value && reveal) mobilePane.value = 'layers'
+      return
+    }
+    if (id) selectedPlace.value = null
+  }
   if (id === 'atlas-gyirong' && !isCase.value) {
     choosePreset('gyirong')
     return
@@ -765,7 +805,10 @@ function showFeature(id: string | null): void {
   if (!id) return
   if (weatherOpen.value) closeWeatherPanel()
   if (compact.value) mobilePane.value = 'layers'
-  else panelsCollapsed.value = false
+  else {
+    panelsCollapsed.value = false
+    layersCollapsed.value = false
+  }
 }
 
 function selectFeature(id: string | null): void {
@@ -783,7 +826,8 @@ function selectFeature(id: string | null): void {
 }
 
 function focusBusinessPoint(point: { lon: number; lat: number }): void {
-  if (scene.value) scene.value.focusAt(point)
+  if (tibetDisplay.value) scene.value?.flyView({ target: point, heading: compassHeading.value, pitch: -60, rangeM: 85_000 }, flightDuration.value)
+  else if (scene.value) scene.value.focusAt(point)
   else amapPanel.value?.focusAt(point)
 }
 
@@ -850,13 +894,15 @@ function selectPreset(next: MapPreset): void {
     preset.value = next
     if (returningFromAmapGlobe) basemapMode.value = resolveBasemap()
     returningFromAmapGlobe = false
-    explorerOpen.value = basemapMode.value === 'offline'
+    explorerOpen.value = basemapMode.value === 'offline' && !wideWorkspace.value
   }
   selectedId.value = null
   weatherPicked.value = null
   activeCaseSite.value = null
   focusNote.value = ''
-  panelsCollapsed.value = true
+  panelsCollapsed.value = !wideWorkspace.value
+  statusCollapsed.value = false
+  layersCollapsed.value = false
   mobilePane.value = null
   settingsOpen.value = false
   caseExpanded.value = false
@@ -883,10 +929,15 @@ function visitChapter(index: number): void {
     basemapMode.value = resolveBasemap()
   }
   chapterIndex.value = index
+  exploringGlobe.value = false
   activeCaseSite.value = next.site ?? null
   focusNote.value = ''
   selectedId.value = null
   if (!next.view) {
+    if (tibetDisplay.value) {
+      resetDisplayView(flightDuration.value)
+      return
+    }
     moveCamera(isCase.value ? GYIRONG_CASE.bounds : TIBET_RECTANGLE, !isCase.value, !isCase.value)
     return
   }
@@ -944,10 +995,25 @@ function changePerspective(): void {
   scene.value?.orientView(overhead.value, flightDuration.value)
 }
 
+function resetDisplayView(duration = flightDuration.value): void {
+  stopTour()
+  chapterZoomLocked.value = false
+  overhead.value = false
+  cameraBounds.value = { ...TIBET_RECTANGLE }
+  const aspect = (mapWidth.value || 1500) / (mapHeight.value || 820)
+  const rangeM = TIBET_DISPLAY_VIEW.rangeM * (aspect < 1 ? 1.52 : aspect > 1.65 ? 1 : 1.13)
+  scene.value?.flyView({ ...TIBET_DISPLAY_VIEW, rangeM }, duration)
+}
+
+function focusDisplayPlace(): void {
+  if (selectedPlace.value) focusBusinessPoint(selectedPlace.value.lonlat)
+}
+
 function focusGlobe(): void {
   stopTour()
   chapterZoomLocked.value = false
   overhead.value = true
+  exploringGlobe.value = true
   if (basemapMode.value === 'offline' && scene.value) {
     scene.value.flyView(globeView, flightDuration.value)
     return
@@ -1100,6 +1166,15 @@ watch(() => route.query.view, (view) => {
   const next = routePreset(view)
   if (next !== preset.value) selectPreset(next)
 })
+watch(selectedPlace, (place) => scene.value?.setDisplayPlace(place))
+watch(dragMode, (mode) => scene.value?.setDragMode(mode))
+watch([tibetDisplay, localSatellite], ([terrain, satellite]) => {
+  scene.value?.setTibetDisplay(terrain)
+  scene.value?.setDisplaySatellite(satellite)
+  if (businessSelection.value) return
+  if (terrain) resetDisplayView()
+  if (satellite) moveCamera(TIBET_RECTANGLE, true, true)
+})
 watch(() => route.query.mode, () => {
   const mode = linkedWeather()
   if (mode) changeWeatherMode(mode)
@@ -1111,12 +1186,16 @@ watch(() => route.query.basemap, () => {
 })
 watch(() => route.query.style, (style) => { amapStyle.value = style === 'road' ? 'road' : 'satellite' })
 
-function chooseBasemap(mode: BasemapMode): void {
-  if (mode === basemapMode.value) return
+function chooseBasemap(mode: BasemapMode, query?: LocationQueryRaw): void {
+  if (mode === basemapMode.value) {
+    if (query) saveMapQuery({ basemap: mode, ...query })
+    return
+  }
   stopTour()
   reconnectBasemap = false
   pendingGlobe = false
   returningFromAmapGlobe = false
+  exploringGlobe.value = false
   profileOpen.value = false
   if (profileStatus.value === 'loading') {
     profileRequest++
@@ -1135,7 +1214,7 @@ function chooseBasemap(mode: BasemapMode): void {
     }
   }
   basemapMode.value = mode
-  saveMapQuery({ basemap: mode })
+  saveMapQuery({ basemap: mode, ...query })
 }
 
 function chooseAmapStyle(style: AmapStyle): void {
@@ -1143,9 +1222,31 @@ function chooseAmapStyle(style: AmapStyle): void {
   saveMapQuery({ style: style === 'road' ? 'road' : undefined })
 }
 
+function chooseSatelliteDisplay(): void {
+  closeWeather()
+  const query = { mode: undefined, at: undefined, compare: undefined }
+  if (hasAmap && navigator.onLine) {
+    amapStyle.value = 'satellite'
+    chooseBasemap('amap', { ...query, style: 'satellite' })
+    return
+  }
+  exploringGlobe.value = false
+  overhead.value = true
+  chooseBasemap('offline', { ...query, style: 'satellite' })
+}
+
+function chooseTerrainDisplay(): void {
+  if (tibetDisplay.value) return
+  closeWeather()
+  exploringGlobe.value = false
+  chooseBasemap('offline', { style: undefined, mode: undefined, at: undefined, compare: undefined })
+}
+
 function onAmapFailure(): void {
-  basemapWarning.value = '高德地图暂不可用，已切换到离线地形。'
+  const useLocalSatellite = wideWorkspace.value && route.query.style === 'satellite'
+  basemapWarning.value = useLocalSatellite ? '高德地图暂不可用，已切换到本地卫星影像。' : '高德地图暂不可用，已切换到离线地形。'
   basemapMode.value = 'offline'
+  if (useLocalSatellite) saveMapQuery({ basemap: 'offline', style: 'satellite' })
 }
 
 watch(
@@ -1201,6 +1302,9 @@ watch(visibility, (value) => {
     class="map-shell"
     :class="{ 'is-embedded': embedded, 'is-overview-map': summaryTools, 'is-gyirong': isCase,
       'is-panels-collapsed': panelsCollapsed, 'is-compact': compact, 'is-amap': basemapMode === 'amap',
+      'is-atlas-workspace': wideWorkspace, 'is-terrain-display': tibetDisplay,
+      'is-status-collapsed': statusCollapsed, 'is-layers-collapsed': layersCollapsed,
+      'is-rotating': dragMode === 'rotate',
       'is-exploring': showExplorer, 'is-weather-open': weatherOpen, 'is-rain-replay': rainReplay,
       'is-settings-open': settingsOpen, 'is-pane-open': compact && mobilePane !== null }"
     :style="{ '--map-bar-end': toolbarHeight > 0 ? `${toolbarHeight + 24}px` : '78px' }"
@@ -1209,13 +1313,14 @@ watch(visibility, (value) => {
     <!-- 顶部悬浮工具条：标题 + 底图/区域/刷新/定位/自动刷新，半透明压在图上 -->
     <div ref="toolbarRef" class="map-floatbar">
       <PageHero
-        v-if="!embedded"
+        v-if="!embedded && !wideWorkspace"
         class="map-floatbar__hero"
         hide-ridge
         :title="isCase ? '吉隆口岸地图' : '区域风险地图'"
         :badge="basemapSummary"
         caption="查看吉隆案例地形、卫星影像和全域监测图层。"
       />
+      <h1 v-else-if="wideWorkspace" class="map-atlas-title">区域风险地图</h1>
       <span v-else class="map-basemap-badge"><span aria-hidden="true" />{{ basemapSummary }}</span>
       <a-button
         class="map-settings-toggle"
@@ -1243,7 +1348,16 @@ watch(visibility, (value) => {
         <button type="button" :aria-pressed="isCase" @click="choosePreset('gyirong')">吉隆案例</button>
         <button type="button" :aria-pressed="!isCase" @click="choosePreset('tibet')">西藏全域</button>
       </div>
-      <button v-if="!summaryTools" type="button" class="map-explorer-toggle" aria-controls="map-explorer" :aria-expanded="showExplorer" @click="toggleExplorer">
+      <div v-if="wideWorkspace" class="map-preset map-basemap-toggle" role="group" aria-label="地图显示方式">
+        <button type="button" :aria-pressed="basemapMode === 'amap' || localSatellite" @click="chooseSatelliteDisplay">卫星地图</button>
+        <button type="button" :aria-pressed="tibetDisplay" @click="chooseTerrainDisplay">
+          <AppstoreOutlined aria-hidden="true" /> 3D 地形
+        </button>
+      </div>
+      <button v-if="wideWorkspace" type="button" class="map-explorer-toggle" @click="selectPreset('tibet')">
+        <AimOutlined aria-hidden="true" /> 全域视角
+      </button>
+      <button v-else-if="!summaryTools" type="button" class="map-explorer-toggle" aria-controls="map-explorer" :aria-expanded="showExplorer" @click="toggleExplorer">
         <CompassOutlined aria-hidden="true" /> {{ isCase ? '案例视角' : '全域视角' }}
       </button>
       <a-button
@@ -1256,6 +1370,10 @@ watch(visibility, (value) => {
         <template #icon><AppstoreOutlined aria-hidden="true" /></template>
         图层与状态
       </a-button>
+      <div v-if="wideWorkspace && !compact && !panelsCollapsed && (statusCollapsed || layersCollapsed)" class="map-panel-reopen" role="group" aria-label="展开地图面板">
+        <button v-if="statusCollapsed" type="button" aria-controls="map-status" @click="statusCollapsed = false">数据状态</button>
+        <button v-if="layersCollapsed" type="button" aria-controls="map-layers" @click="layersCollapsed = false">要素详情</button>
+      </div>
       <div v-show="settingsOpen" id="map-tools" class="map-floatbar__tools" role="region" aria-label="地图设置">
         <header v-if="isCase && !embedded" class="map-tools-head">
           <strong>地图设置</strong>
@@ -1305,6 +1423,7 @@ watch(visibility, (value) => {
 
     <!-- 地图铺满整块，左右列与顶部条都是悬浮层 -->
     <div class="map-frame" @pointerdown.capture="onMapPointer" @wheel.capture="interruptTour">
+      <div v-if="tibetDisplay" class="map-terrain-backdrop" aria-hidden="true" />
       <!-- 高德 JS API 是另一套渲染引擎，与 Cesium 不叠在同一块画布上：整块换表面 -->
       <AmapMap
         v-if="basemapMode === 'amap'"
@@ -1346,8 +1465,24 @@ watch(visibility, (value) => {
       </template>
     </div>
 
-    <div v-if="(!settingsOpen || (isCase && !compact)) && (weatherOpen || (compact ? mobilePane === null : panelsCollapsed))" class="map-camera-controls" role="group" aria-label="地图视角">
-      <button type="button" :aria-label="overhead ? '切换倾斜视角' : '切换俯视视角'" :title="overhead ? '切换倾斜视角' : '切换俯视视角'" @click="changePerspective">
+    <div v-if="tibetDisplay && (!compact || mobilePane === null)" class="map-atlas-navigation" role="group" aria-label="三维地图操作">
+      <button type="button" :aria-pressed="dragMode === 'rotate'" title="拖动旋转视角" @click="dragMode = 'rotate'"><CompassOutlined /> 旋转</button>
+      <button type="button" :aria-pressed="dragMode === 'pan'" title="拖动平移地图" @click="dragMode = 'pan'"><AimOutlined /> 平移</button>
+      <button type="button" :aria-pressed="overhead" @click="changePerspective"><DownOutlined /> {{ overhead ? '倾斜' : '俯视' }}</button>
+      <button type="button" @click="resetDisplayView()"><ReloadOutlined /> 重置视角</button>
+    </div>
+    <div v-if="tibetDisplay && (!compact || mobilePane === null)" class="map-atlas-zoom" role="group" aria-label="指北针与缩放">
+      <button type="button" class="map-atlas-compass" aria-label="恢复正北" title="恢复正北"
+        @click="scene?.orientView(overhead, flightDuration, 0)">
+        <span :style="{ transform: `rotate(${-compassHeading}deg)` }" aria-hidden="true"><b>N</b><i /></span>
+      </button>
+      <div class="map-atlas-zoom__stepper">
+        <button type="button" aria-label="放大地图" @click="zoomMap(1)"><PlusOutlined /></button>
+        <button type="button" aria-label="缩小地图" @click="zoomMap(-1)"><MinusOutlined /></button>
+      </div>
+    </div>
+    <div v-else-if="!tibetDisplay && (!settingsOpen || (isCase && !compact)) && (weatherOpen || (compact ? mobilePane === null : panelsCollapsed || localSatellite))" class="map-camera-controls" role="group" aria-label="地图视角">
+      <button v-if="!localSatellite" type="button" :aria-label="overhead ? '切换倾斜视角' : '切换俯视视角'" :title="overhead ? '切换倾斜视角' : '切换俯视视角'" @click="changePerspective">
         <CompassOutlined aria-hidden="true" />
       </button>
       <button type="button" aria-label="放大地图" title="放大地图" @click="zoomMap(1)"><PlusOutlined aria-hidden="true" /></button>
@@ -1463,20 +1598,23 @@ watch(visibility, (value) => {
     <!-- 左列：离线状态 + 未定位清单 + 未渲染的几何 -->
     <div
       id="map-status"
-      v-show="!compact || mobilePane === 'status'"
+      v-show="compact ? mobilePane === 'status' : !wideWorkspace || !statusCollapsed"
       class="map-float-col map-float-col--left"
       :inert="!compact && panelsCollapsed"
     >
       <a-alert v-if="basemapWarning" type="warning" show-icon :message="basemapWarning" />
-      <details v-if="notes.length" class="map-data-issues">
+      <details v-if="notes.length && !wideWorkspace" class="map-data-issues">
         <summary>区域资料与数据状态</summary>
         <ul class="map-diagnostic"><li v-for="note in notes" :key="note">{{ note }}</li></ul>
       </details>
       <MapStatusPanel
+        :display="wideWorkspace"
+        :collapsible="!compact"
+        :plotted="plottedTotal"
         :status="machine.status"
         :status-reason="machine.reason"
-        :basemap-message="basemapMode === 'amap' ? basemapSummary : sceneInfo?.basemapMessage ?? '等待地图加载'"
-        :terrain-message="basemapMode === 'amap' ? (amapStyle === 'satellite' ? '高德在线地形' : '路网视图 · 地形未开启') : sceneInfo?.terrainMessage ?? '等待地图加载'"
+        :basemap-message="basemapMode === 'amap' ? basemapSummary : localSatellite ? '本地卫星影像' : wideWorkspace && sceneInfo ? '本地地形影像' : sceneInfo?.basemapMessage ?? '等待地图加载'"
+        :terrain-message="basemapMode === 'amap' ? (amapStyle === 'satellite' ? '高德在线地形' : '路网视图 · 地形未开启') : wideWorkspace && sceneInfo?.terrainMode === 'quantized-mesh' ? 'Mapzen 高程瓦片' : sceneInfo?.terrainMessage ?? '等待地图加载'"
         :unlocated="unlocated"
         :rejected="layers.rejected"
         :zoom="zoom"
@@ -1484,17 +1622,23 @@ watch(visibility, (value) => {
         :scene-error="sceneError"
         @refresh="refreshMap"
         @select="selectFeature"
-      />
+        @collapse="statusCollapsed = true"
+      >
+        <template v-if="notes.length" #diagnostics>
+          <ul class="map-diagnostic"><li v-for="note in notes" :key="note">{{ note }}</li></ul>
+        </template>
+      </MapStatusPanel>
     </div>
 
     <!-- 右列：图层 + 风险筛选 + 要素详情；收起/展开按钮挂在「要素详情」卡右下角 -->
     <div
       id="map-layers"
-      v-show="!compact || mobilePane === 'layers'"
+      v-show="compact ? mobilePane === 'layers' : !wideWorkspace || !layersCollapsed"
       class="map-float-col map-float-col--right"
       :inert="!compact && panelsCollapsed"
     >
       <MapLayersPanel
+        :display="wideWorkspace"
         :counts="counts"
         :visibility="visibility"
         :clustered="plan.clustered"
@@ -1505,11 +1649,27 @@ watch(visibility, (value) => {
         @toggle="onToggle"
         @toggle-risk="onToggleRisk"
       >
+        <template v-if="wideWorkspace" #heading-action>
+          <button type="button" class="map-atlas-close" :aria-label="compact ? '关闭图层与详情' : '收起图层与详情'"
+            @click="compact ? mobilePane = null : layersCollapsed = true"><RightOutlined aria-hidden="true" /></button>
+        </template>
+        <template v-if="tibetDisplay" #display-detail>
+          <div v-if="selectedPlace" class="map-place-summary">
+            <div class="map-place-title"><EnvironmentOutlined aria-hidden="true" /> {{ selectedPlace.label }} · 行政区划</div>
+            <p>{{ selectedPlace.lonlat.lon.toFixed(3) }}°E · {{ selectedPlace.lonlat.lat.toFixed(3) }}°N</p>
+            <button type="button" @click="focusDisplayPlace"><AimOutlined aria-hidden="true" /> 定位到此处</button>
+          </div>
+          <select :value="selectedPlace?.id ?? ''" class="map-place-picker" aria-label="选择行政区划"
+            @change="showFeature(($event.target as HTMLSelectElement).value)">
+            <option value="" disabled>选择行政区划</option>
+            <option v-for="place in TIBET_PLACES" :key="place.id" :value="place.id">{{ place.label }}</option>
+          </select>
+        </template>
         <template #detail-action>
           <RouterLink v-if="detail && 'warningId' in detail" class="map-evidence-link"
             :to="{ path: '/data-processing', query: { warning: detail.warningId } }">数据使用回执 →</RouterLink>
           <a-button
-            v-if="!compact"
+            v-if="!compact && !wideWorkspace"
             class="map-panel-toggle"
             size="small"
             :aria-pressed="panelsCollapsed"
@@ -1536,7 +1696,7 @@ watch(visibility, (value) => {
 
     <div v-if="!isCase || embedded || tilesLoading" class="scene-bar" :class="{ 'is-compact': compact }" v-show="!compact || (mobilePane === null && !weatherOpen)">
       <!-- 视野与缩放是 Cesium 相机的量，高德档下没有这两个数，别摆一个假"未就绪" -->
-      <span v-if="!compact && !isCase && basemapMode === 'offline'">
+      <span v-if="!wideWorkspace && !compact && !isCase && basemapMode === 'offline'">
         视野：{{
           bbox
             ? `${bbox.west.toFixed(2)}, ${bbox.south.toFixed(2)} → ${bbox.east.toFixed(2)}, ${bbox.north.toFixed(2)}`
@@ -1544,7 +1704,7 @@ watch(visibility, (value) => {
         }}
       </span>
       <span v-if="!isCase || embedded">业务上图 {{ plottedTotal }} · 未定位 {{ unlocated.length }}</span>
-      <span v-if="!compact && !isCase && basemapMode === 'offline'">· 缩放 {{ zoom }}</span>
+      <span v-if="!wideWorkspace && !compact && !isCase && basemapMode === 'offline'">· 缩放 {{ zoom }}</span>
       <span v-if="!compact && plan.clustered" class="hint">· 已按网格聚合（圆点上的数字=该格要素数）</span>
       <!-- 底图来源与坐标系要说在画面上：只写在代码注释里，看图的人无从知道落点被纠过偏 -->
       <span v-if="compact" class="hint">· {{ basemapSummary }}</span>
@@ -2731,3 +2891,5 @@ watch(visibility, (value) => {
   }
 }
 </style>
+
+<style scoped src="./MapDisplay.css"></style>

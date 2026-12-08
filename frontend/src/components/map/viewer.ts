@@ -51,6 +51,8 @@ import type { ProbeFetch } from './offline'
 import { collectFacts, tileUrlForTemplate } from './offline'
 import { chooseTerrainMode, createTerrainSetup, DEFAULT_TERRAIN_URL, mapScaleForSpan, terrainProbeUrl, type MapScale } from './terrain'
 import { EMPTY_WEATHER_LAYER, rainCellAt, rainSelectionPoint, weatherMarkerText, type WeatherMapLayer } from './weather'
+import { createTibetDisplay, type MapDragMode } from './tibetDisplayScene'
+import type { TibetPlace } from './tibetDisplay'
 
 /** Cesium 命名空间的类型别名（type-only，不产生运行时导入）。 */
 type CesiumModule = typeof import('cesium')
@@ -122,6 +124,7 @@ export interface MapSceneOptions {
   origin?: string
   onViewChanged?: (bbox: BBox | null, zoom: number) => void
   onSelect?: (featureId: string | null) => void
+  onDisplayHeading?: (heading: number) => void
   /** 建场时所处主题；之后的翻转由 `setTheme` 推进。缺省按浅色。 */
   themeMode?: ThemeMode
 }
@@ -163,8 +166,12 @@ export interface MapScene {
   focusAt(point: LngLat): void
   fitBBox(box: BBox, duration?: number): void
   flyView(view: MapCameraView, duration: number): void
-  orientView(overhead: boolean, duration: number): void
+  orientView(overhead: boolean, duration: number, heading?: number): void
   cancelFlight(): void
+  setTibetDisplay(active: boolean): void
+  setDisplaySatellite(active: boolean): void
+  setDragMode(mode: MapDragMode): void
+  setDisplayPlace(place: TibetPlace | null): void
   sampleProfile(from: LngLat, to: LngLat): Promise<TerrainProfilePoint[]>
   showProfile(points: readonly TerrainProfilePoint[], index: number): void
   zoomBy(direction: 1 | -1, anchor?: MapCameraView): void
@@ -500,12 +507,17 @@ export async function createMapScene(el: HTMLElement, options: MapSceneOptions =
     requestRenderMode: true,
     maximumRenderTimeChange: Number.POSITIVE_INFINITY,
     useBrowserRecommendedResolution: false,
+    contextOptions: { webgl: { alpha: !!options.onDisplayHeading } },
     msaaSamples: options.embedded ? 1 : 2,
     terrainProvider: terrainSetup.provider as TerrainProvider,
   })
   if (worldLayer && basemapSetup.layer) viewer.imageryLayers.add(basemapSetup.layer)
 
   let palette = mapPalette(options.themeMode ?? 'light')
+  let tibetDisplayActive = false
+  const tibetDisplay = options.onDisplayHeading
+    ? createTibetDisplay(cesium, viewer, terrainSetup.mode === 'quantized-mesh', options.onDisplayHeading)
+    : null
   const initialRectangle = options.initialRectangle ?? TIBET_RECTANGLE
   /**
    * 建场那一刻容器若还没有宽度，`setView` 会算出全球视野（真机：宽度 0 时视野 -180..180、缩放 0）；
@@ -555,7 +567,7 @@ export async function createMapScene(el: HTMLElement, options: MapSceneOptions =
   function applyPalette(): void {
     const scene = viewer.scene
     scene.globe.baseColor = cesium.Color.fromCssColorString(palette.globeBase)
-    scene.backgroundColor = cesium.Color.fromCssColorString(palette.spaceBackdrop)
+    scene.backgroundColor = tibetDisplayActive ? cesium.Color.TRANSPARENT : cesium.Color.fromCssColorString(palette.spaceBackdrop)
     if (scene.skyAtmosphere) scene.skyAtmosphere.show = false
     if (scene.sun) scene.sun.show = false
     if (scene.moon) scene.moon.show = false
@@ -568,7 +580,9 @@ export async function createMapScene(el: HTMLElement, options: MapSceneOptions =
     const fine = basemapSetup.layer
     if (fine) {
       const range = WORLD_RELIEF_TRANSITION_END_M - WORLD_RELIEF_TRANSITION_START_M
-      fine.alpha = cesium.Math.clamp((WORLD_RELIEF_TRANSITION_END_M - height) / range, 0, 1)
+      fine.alpha = tibetDisplayActive
+        ? cesium.Math.lerp(0.48, 0.94, cesium.Math.clamp((1_800_000 - height) / 1_800_000, 0, 1))
+        : cesium.Math.clamp((WORLD_RELIEF_TRANSITION_END_M - height) / range, 0, 1)
       fine.show = fine.alpha > 0
     }
     const next = height >= WORLD_RELIEF_TRANSITION_END_M
@@ -652,7 +666,7 @@ export async function createMapScene(el: HTMLElement, options: MapSceneOptions =
   let reliefStatus: HistoricalReliefStatus | null = null
 
   function updateHistoricalView(): void {
-    if (landmarks) landmarks.show = !historicalView && !globalView
+    if (landmarks) landmarks.show = !tibetDisplayActive && !historicalView && !globalView
     if (!history) return
     const top = viewer.imageryLayers.length - 1
     if (referenceRainImagery && viewer.imageryLayers.indexOf(referenceRainImagery) < top - Number(!!rainImagery)) {
@@ -1070,6 +1084,13 @@ export async function createMapScene(el: HTMLElement, options: MapSceneOptions =
     const picked = viewer.scene.pick(event.position) as { id?: unknown } | undefined
     const feature = picked?.id
     const id = typeof feature === 'object' && feature !== null && 'id' in feature ? feature.id : feature
+    if (typeof id === 'string') {
+      const place = tibetDisplay?.pickId(id, feature)
+      if (place !== undefined) {
+        if (place) options.onSelect?.(place)
+        return
+      }
+    }
     const decoration = typeof id === 'string' && [geography, detail, profileSource]
       .some((source) => source?.entities.getById(id) === feature)
     if (typeof id === 'string' && !decoration && !id.startsWith('outline-weather-cell-')) {
@@ -1105,6 +1126,7 @@ export async function createMapScene(el: HTMLElement, options: MapSceneOptions =
     }, 220)
   }
   const trackCameraMotion = (): void => {
+    tibetDisplay?.update()
     if (!cameraMoving) return
     const { positionWC, directionWC } = viewer.camera
     // 地形回填产生的亚厘米位移可以让 Cesium 延后发 moveEnd。
@@ -1234,18 +1256,29 @@ export async function createMapScene(el: HTMLElement, options: MapSceneOptions =
       viewer.camera.flyTo({ destination: cesium.Cartesian3.fromDegrees(point.lon, point.lat, 20_000), duration: 1.2 })
     },
     flyView,
-    orientView: (overhead, duration) => {
+    orientView: (overhead, duration, heading = overhead ? 0 : 24) => {
       const center = viewGround()
       if (!center) return
       const target = viewer.scene.globe.ellipsoid.cartesianToCartographic(center)
       flyView({
         target: { lon: cesium.Math.toDegrees(target.longitude), lat: cesium.Math.toDegrees(target.latitude) },
         rangeM: cesium.Cartesian3.distance(viewer.camera.positionWC, center),
-        heading: overhead ? 0 : 24,
+        heading,
         pitch: overhead ? -90 : -47,
       }, duration)
     },
     cancelFlight: () => viewer.camera.cancelFlight(),
+    setTibetDisplay: (active) => {
+      if (!tibetDisplay || active === tibetDisplayActive) return
+      tibetDisplayActive = active
+      tibetDisplay.setActive(active)
+      applyPalette()
+      updateWorldView()
+      updateHistoricalView()
+    },
+    setDragMode: (mode) => tibetDisplay?.setDragMode(mode),
+    setDisplaySatellite: (active) => tibetDisplay?.setSatelliteOnly(active),
+    setDisplayPlace: (place) => tibetDisplay?.select(place),
     sampleProfile,
     showProfile: (points, index) => {
       if (points !== activeProfile) {

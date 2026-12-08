@@ -27,6 +27,10 @@ Viewer 收到 `baseLayer: false`，地球用深色底色）。任何指向非同
 
 地球视角使用 Cesium 随包提供的 [Natural Earth II](https://www.naturalearthdata.com/downloads/50m-raster-data/50m-natural-earth-2/) 地形影像。该地理坐标瓦片覆盖经度 ±180°、纬度 ±90°。开发和构建时自动拷贝到 `public/cesium`，运行时与区域底图一起从本地服务读取。
 
+西藏全域 3D 视图叠加 `tibet-blue-marble.jpg`，由 [NASA Blue Marble / GIBS](https://science.nasa.gov/earth/earth-observatory/blue-marble-next-generation/base-topography-bathymetry/) 的 `BlueMarble_ShadedRelief_Bathymetry` 地理坐标瓦片（500m 瓦片集，级别 6）拼接并裁切至东经 77.5°–100°、北纬 26.5°–37°。这是展示用的历史合成影像，由本地部署提供。
+
+`src/components/map/tibet-display-boundary.json` 将 [Natural Earth 1:10m Admin 1 v5.1.1](https://www.naturalearthdata.com/downloads/10m-cultural-vectors/10m-admin-1-states-provinces/)（公共领域，`CHN-1662`）与 [geoBoundaries gbOpen CHN ADM2](https://www.geoboundaries.org/api/current/gbOpen/CHN/ADM2/)（2017 年数据，源数据 PDDL 1.0）提取并简化为 3D 展示线条。此文件仅用于几何展示，业务要素定位仍使用区域锚点和站点台账。
+
 ### 吉隆案例地形
 
 `gyirong-relief.png` 由 [Mapzen Terrain Tiles](https://registry.opendata.aws/terrain-tiles/) 的 z12 高程生成，包含 500 米等高线。`gyirong-surroundings.png` 用 z10 高程覆盖口岸周边。全域 `relief.pmtiles` 在西藏区域加密到 z8，高层缺瓦时使用父瓦对应区域。三层使用同一套海拔色阶和光向。范围、分辨率和色阶由 `src/components/map/gyirong-relief.json` 定义。高德卫星影像由网页按需加载。

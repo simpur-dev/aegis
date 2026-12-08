@@ -14,6 +14,7 @@ import type { RiskLevel } from '@/api/types'
 import { chipStyle, countTextOf, LAYER_LABELS, layerRowsOf } from '@/components/map/panelParts'
 
 const props = defineProps<{
+  display?: boolean
   counts: Record<LayerId, number>
   visibility: LayerVisibility
   clustered: boolean
@@ -54,56 +55,13 @@ const detailHazard = computed(() => (props.detail ? hazardLabel(props.detail.haz
 </script>
 
 <template>
-  <div class="panel">
-    <a-card size="small" title="图层">
-      <a-space direction="vertical" size="small" style="width: 100%">
-        <div v-for="entry in layerRows" :key="entry.layer" class="row">
-          <a-switch
-            :checked="props.visibility[entry.layer]"
-            :aria-label="entry.label"
-            @update:checked="(value: boolean) => onToggle(entry.layer, value)"
-          />
-          <span class="label">{{ entry.label }}</span>
-          <span class="count">{{ countText(entry.layer) }}</span>
-        </div>
-        <div class="row">
-          <a-switch
-            :checked="props.visibility.clusters"
-            aria-label="聚合计数"
-            @update:checked="(value: boolean) => onToggle('clusters', value)"
-          />
-          <span class="label">{{ LAYER_LABELS.clusters }}</span>
-          <span class="count">{{ !props.visibility.clusters ? '已关闭' : props.clustered ? '生效' : '未达阈值' }}</span>
-        </div>
-      </a-space>
-      <a-divider style="margin: 8px 0" />
-      <!-- 风险等级：一排芯片兼图例。颜色直接取 riskLegend()（与图上配色同一个 `RISK_COLORS`），
-           未选中也保留该级 35% 描边 ⇒ 不点也能当图例读；点下去才是筛选。 -->
-      <div class="risk-chips" role="group" aria-label="按风险等级筛选（颜色即图上配色）">
-        <button
-          v-for="entry in legend"
-          :key="entry.level"
-          type="button"
-          class="risk-chip"
-          :class="{ 'is-on': props.riskFilter.includes(entry.level) }"
-          :aria-pressed="props.riskFilter.includes(entry.level)"
-          :style="chipStyle(entry.colorCss)"
-          :title="`${entry.label}：${props.riskCounts[entry.level]} 个要素${props.riskFilter.includes(entry.level) ? '（再点一下取消）' : '（点一下只看这一级）'}`"
-          @click="emit('toggleRisk', entry.level)"
-        >
-          <span class="risk-chip__dot" />
-          <span class="risk-chip__label">{{ entry.label }}</span>
-          <span class="risk-chip__count">{{ props.riskCounts[entry.level] }}</span>
-        </button>
-      </div>
-      <p v-if="props.riskFilter.length > 0" class="note">
-        已按风险等级筛选，上面图层里的数字是筛后的（括弧内为全量）；没有评级的要素不受影响。
-      </p>
-      <span class="legend-item legend-item--static"><i style="background: #bfbfbf" /> 等级未知（不参与筛选）</span>
-    </a-card>
-
-    <a-card size="small" title="要素详情（点击图上要素）" class="detail-card">
-      <a-empty v-if="!props.detail" description="未选中要素" />
+  <div class="panel" :class="{ 'panel--display': props.display }">
+    <a-card size="small" :title="props.display ? '要素详情' : '要素详情（点击图上要素）'" class="detail-card">
+      <template v-if="props.display" #extra><slot name="heading-action" /></template>
+      <slot v-if="!props.detail && props.display" name="display-detail">
+        <p class="display-empty">点击地图上的区划或要素查看详情</p>
+      </slot>
+      <a-empty v-else-if="!props.detail" description="未选中要素" />
       <a-descriptions v-else :column="1" bordered size="small" :title="detailTitle">
         <a-descriptions-item label="类型">{{ props.detail.kind }}</a-descriptions-item>
         <a-descriptions-item label="灾种">{{ detailHazard }}</a-descriptions-item>
@@ -156,6 +114,53 @@ const detailHazard = computed(() => (props.detail ? hazardLabel(props.detail.haz
       <!-- 收起/展开入口挂在"要素详情"卡的右下角（由 MapView 传入按钮） -->
       <slot name="detail-action" />
     </a-card>
+
+    <a-card size="small" title="图层" class="layers-card">
+      <a-space direction="vertical" size="small" style="width: 100%">
+        <div v-for="entry in layerRows" :key="entry.layer" class="row">
+          <a-switch
+            :checked="props.visibility[entry.layer]"
+            :aria-label="entry.label"
+            @update:checked="(value: boolean) => onToggle(entry.layer, value)"
+          />
+          <span class="label">{{ entry.label }}</span>
+          <span class="count">{{ countText(entry.layer) }}</span>
+        </div>
+        <div class="row">
+          <a-switch
+            :checked="props.visibility.clusters"
+            aria-label="聚合计数"
+            @update:checked="(value: boolean) => onToggle('clusters', value)"
+          />
+          <span class="label">{{ LAYER_LABELS.clusters }}</span>
+          <span class="count">{{ !props.visibility.clusters ? '已关闭' : props.clustered ? '生效' : '未达阈值' }}</span>
+        </div>
+      </a-space>
+      <a-divider style="margin: 8px 0" />
+      <!-- 风险等级：一排芯片兼图例。颜色直接取 riskLegend()（与图上配色同一个 `RISK_COLORS`），
+           未选中也保留该级 35% 描边 ⇒ 不点也能当图例读；点下去才是筛选。 -->
+      <div class="risk-chips" role="group" aria-label="按风险等级筛选（颜色即图上配色）">
+        <button
+          v-for="entry in legend"
+          :key="entry.level"
+          type="button"
+          class="risk-chip"
+          :class="{ 'is-on': props.riskFilter.includes(entry.level) }"
+          :aria-pressed="props.riskFilter.includes(entry.level)"
+          :style="chipStyle(entry.colorCss)"
+          :title="`${entry.label}：${props.riskCounts[entry.level]} 个要素${props.riskFilter.includes(entry.level) ? '（再点一下取消）' : '（点一下只看这一级）'}`"
+          @click="emit('toggleRisk', entry.level)"
+        >
+          <span class="risk-chip__dot" />
+          <span class="risk-chip__label">{{ entry.label }}</span>
+          <span class="risk-chip__count">{{ props.riskCounts[entry.level] }}</span>
+        </button>
+      </div>
+      <p v-if="props.riskFilter.length > 0" class="note">
+        已按风险等级筛选，上面图层里的数字是筛后的（括弧内为全量）；没有评级的要素不受影响。
+      </p>
+      <span class="legend-item legend-item--static"><i style="background: #bfbfbf" /> 等级未知（不参与筛选）</span>
+    </a-card>
   </div>
 </template>
 
@@ -169,9 +174,24 @@ const detailHazard = computed(() => (props.detail ? hazardLabel(props.detail.haz
 .detail-card {
   position: relative;
 }
+.panel:not(.panel--display) .layers-card { order: -1; }
 .detail-card :deep(.ant-card-body) {
   padding-bottom: 40px;
 }
+.panel--display { gap: 0; }
+.panel--display .detail-card :deep(.ant-card-body) { padding-bottom: 12px; }
+.panel--display .row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) max-content 44px;
+  border-bottom: 1px solid var(--map-panel-line);
+  min-height: 30px;
+}
+.panel--display .row :deep(.ant-switch) { grid-column: 3; grid-row: 1; }
+.panel--display .row .label { grid-column: 1; grid-row: 1; }
+.panel--display .row .count { grid-column: 2; grid-row: 1; }
+.panel--display .layers-card :deep(.ant-space) { gap: 0 !important; }
+.panel--display .risk-chip { gap: 4px; padding-inline: 5px; font-size: 11px; }
+.display-empty { color: var(--aeg-color-text-secondary); margin: 5px 0; text-align: center; }
 .row {
   display: flex;
   align-items: center;
