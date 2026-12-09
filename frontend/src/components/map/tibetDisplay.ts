@@ -2,10 +2,10 @@ import type { LngLat } from './entities'
 import type { MapCameraView } from './viewer'
 
 export const TIBET_DISPLAY_VIEW: MapCameraView = {
-  target: { lon: 89, lat: 30.9 },
+  target: { lon: 89.15, lat: 30.45 },
   heading: 8,
   pitch: -55,
-  rangeM: 2_680_000,
+  rangeM: 2_820_000,
 }
 
 export interface TibetPlace {

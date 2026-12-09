@@ -32,7 +32,7 @@ import type {
 import type { BasemapConfig, BasemapSource } from './basemap'
 import { BASEMAP_ATTRIBUTION, chooseBasemapSource, createBasemapSetup, DEFAULT_BASEMAP_CONFIG } from './basemap'
 import { mapPalette, type MapPalette } from '@/theme/map'
-import type { ThemeMode } from '@/theme/tokens'
+import { colorSlots, type ThemeMode } from '@/theme/tokens'
 import { clearMapDebugHandle, publishMapDebugHandle } from './debugHandle'
 import type {
   BBox,
@@ -566,7 +566,7 @@ export async function createMapScene(el: HTMLElement, options: MapSceneOptions =
 
   function applyPalette(): void {
     const scene = viewer.scene
-    scene.globe.baseColor = cesium.Color.fromCssColorString(palette.globeBase)
+    scene.globe.baseColor = cesium.Color.fromCssColorString(tibetDisplayActive ? colorSlots.dark['map-display-edge'] : palette.globeBase)
     scene.backgroundColor = tibetDisplayActive ? cesium.Color.TRANSPARENT : cesium.Color.fromCssColorString(palette.spaceBackdrop)
     if (scene.skyAtmosphere) scene.skyAtmosphere.show = false
     if (scene.sun) scene.sun.show = false
@@ -590,6 +590,14 @@ export async function createMapScene(el: HTMLElement, options: MapSceneOptions =
     globalView = next
     options.onGlobalViewChanged?.(next)
     viewer.scene.requestRender()
+  }
+
+  function gradeTerrainContext(): void {
+    for (const layer of [worldLayer, basemapSetup.layer]) {
+      if (!layer) continue
+      layer.brightness = tibetDisplayActive ? 0.48 : 1
+      layer.saturation = tibetDisplayActive ? 0.48 : 1
+    }
   }
 
   applyPalette()
@@ -1272,6 +1280,7 @@ export async function createMapScene(el: HTMLElement, options: MapSceneOptions =
       if (!tibetDisplay || active === tibetDisplayActive) return
       tibetDisplayActive = active
       tibetDisplay.setActive(active)
+      gradeTerrainContext()
       applyPalette()
       updateWorldView()
       updateHistoricalView()

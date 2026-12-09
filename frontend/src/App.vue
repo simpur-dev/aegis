@@ -211,6 +211,7 @@ const statusTitle = computed<string>(() =>
     <div class="app-shell" :class="{ 'is-immersive': immersive, 'has-map': route.name === 'map', 'is-processing': route.name === 'data-processing', 'is-command': route.name === 'dashboard' || route.name === 'warnings', 'is-dashboard': route.name === 'dashboard', 'is-data-workspace': dataWorkspace, 'is-assistant': route.name === 'assistant', 'is-drill': route.name === 'monitor' && route.hash === '#drill' }">
       <!-- 全局雾底：所有页面共用（含一张图与流程编排）——浅色/深色各一档，地图画布自己仍是深空底 -->
       <div class="app-backdrop" aria-hidden="true">
+        <div class="workspace-heading-ridge" />
         <div class="workspace-footer-mesh" />
       </div>
       <div class="main-col">
@@ -631,10 +632,10 @@ html[data-theme='dark'] .topbar {
 }
 html[data-theme='dark'] .workspace-nav { border-top-color: transparent; }
 /* 页头与沉浸式工具栏共用下层山脊，各自控制取景位置。 */
-html[data-theme='dark'] .aegis-heading-ridge {
+.aegis-heading-ridge {
   isolation: isolate;
 }
-html[data-theme='dark'] .aegis-heading-ridge::after {
+.aegis-heading-ridge::after {
   position: absolute;
   z-index: -1;
   inset: var(--aeg-heading-ridge-inset, -6px 14% -9px 30%);
@@ -1107,6 +1108,7 @@ html.assistant-resizing .main-content {
    模糊走背景图自身的 filter（一次性栅格化），不用 backdrop-filter——后者每帧重采样。 */
 .app-shell {
   --aeg-header-ridge: url('/backgrounds/aegis-metrics-ridge.jpg');
+  --aeg-ridge-daylight: color-mix(in srgb, var(--aeg-color-command-line) 42%, var(--aeg-color-masthead-tab));
   --workspace-masthead-height: 115px;
   --workspace-sky: var(--aeg-color-overview-accent);
   --workspace-wave-height: clamp(44px, 5.15vw, 92px);
@@ -1147,7 +1149,8 @@ html.assistant-resizing .main-content {
     radial-gradient(circle at 88% 78%, var(--aeg-color-brand-soft), transparent 60%);
   opacity: 0.55;
 }
-html[data-theme='dark'] .app-backdrop::before {
+.workspace-heading-ridge {
+  position: absolute;
   inset: 0 0 auto;
   height: calc(var(--workspace-masthead-height) + 92px);
   background: var(--aeg-header-ridge) center calc(41% - 49px) / max(100%, 725px) auto no-repeat;
@@ -1155,8 +1158,43 @@ html[data-theme='dark'] .app-backdrop::before {
     linear-gradient(180deg, black 45%, color-mix(in srgb, black 70%, transparent) 63%, transparent);
   mask-composite: intersect;
   filter: brightness(1.18) saturate(1.08);
-  transform: none;
-  opacity: 1;
+}
+html[data-theme='light'] .workspace-heading-ridge,
+html[data-theme='light'] .aegis-heading-ridge::after {
+  background-color: var(--aeg-ridge-daylight);
+  background-blend-mode: screen;
+  filter: saturate(.9) contrast(1.08);
+}
+html[data-theme='light'] .aegis-heading-ridge::after {
+  opacity: var(--aeg-heading-ridge-opacity, .9);
+}
+html[data-theme='light'] .workspace-heading-ridge::after {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(180deg,
+    color-mix(in srgb, var(--aeg-color-masthead-bg) 76%, transparent),
+    color-mix(in srgb, var(--aeg-color-masthead-bg) 22%, transparent) 32%, transparent 54%);
+  content: '';
+}
+html[data-theme='light'] .topbar {
+  background: linear-gradient(180deg, color-mix(in srgb, var(--aeg-color-masthead-bg) 56%, transparent), transparent 65%);
+  background-clip: padding-box;
+  border-bottom-color: transparent;
+}
+html[data-theme='light'] .workspace-nav { border-top-color: transparent; }
+html[data-theme='light'] .workspace-nav__item:not([aria-current]) {
+  background-color: color-mix(in srgb, var(--aeg-color-overview-panel) 67%, transparent);
+}
+html[data-theme='light'] .nav-status {
+  background-color: color-mix(in srgb, var(--aeg-color-overview-panel) 85%, transparent);
+}
+@media (forced-colors: active) {
+  html[data-theme='light'] .workspace-heading-ridge,
+  html[data-theme='light'] .aegis-heading-ridge::after { display: none; }
+  html[data-theme='light'] .topbar { background: Canvas; }
+}
+html[data-theme='dark'] .app-backdrop::before {
+  display: none;
 }
 html[data-theme='dark'] .app-backdrop::after {
   background:
@@ -1216,7 +1254,7 @@ html[data-theme='dark'] .is-dashboard .workspace-footer-mesh {
     --workspace-header-gutter: clamp(24px, 1.93vw, 36px);
     --workspace-masthead-height: 132px;
   }
-  html[data-theme='dark'] .app-backdrop::before {
+  .workspace-heading-ridge {
     background-position: calc(50% - 43px) calc(41% - 31px);
     background-size: 104% auto;
   }

@@ -1,9 +1,12 @@
-import type { ImageryLayer, Material, PrimitiveCollection, Viewer } from 'cesium'
+import type { ImageryLayer, SingleTileImageryProvider, Viewer } from 'cesium'
 import { colorSlots } from '@/theme/tokens'
+import { createRegionFocusTexture } from './regionFocusTexture'
 import boundary from './tibet-display-boundary.json'
 import { TIBET_PLACES, type TibetPlace } from './tibetDisplay'
 
 export type MapDragMode = 'pan' | 'rotate'
+
+const satelliteBounds = { west: 77.5, south: 26.5, east: 100, north: 37 }
 
 export function createTibetDisplay(
   cesium: typeof import('cesium'),
@@ -19,27 +22,22 @@ export function createTibetDisplay(
   const decorated = new cesium.CustomDataSource('tibet-display')
   const selected = new cesium.CustomDataSource('tibet-display-selection')
   const colors = colorSlots.dark
-  const cyan = cesium.Color.fromCssColorString(colors['terrain-accent'])
+  const markerColor = cesium.Color.fromCssColorString(colors['map-display-marker'])
   const rimColor = cesium.Color.fromCssColorString(colors['map-display-rim'])
   const ink = cesium.Color.fromCssColorString(colors['map-display-mid'])
-  const supportsCutout = cesium.ClippingPolygonCollection.isSupported(scene)
-  const outline = boundary.outline.slice(0, -1)
-  const groundPositions = cesium.Cartesian3.fromDegreesArray(outline.flat())
   let active = false
   let ready = false
   let satelliteOnly = false
   let detailVisible = false
-  let terrainEdges: ReturnType<typeof cesium.Cartographic.fromDegrees>[] | undefined
-  let reliefEdge: PrimitiveCollection | undefined
-  let rimMaterial: Material | undefined
-  let edge: ReturnType<typeof decorated.entities.add> | undefined
   let countyLines: InstanceType<typeof cesium.GroundPolylinePrimitive> | undefined
-  let clipping: InstanceType<typeof cesium.ClippingPolygonCollection> | undefined
   let placeDisplay: ReturnType<typeof selected.entities.getById>
   let north = -1
   let dragMode: MapDragMode = 'pan'
   let satellite: ImageryLayer | undefined
+  let satelliteProvider: SingleTileImageryProvider | undefined
+  let focusedSatellite: ImageryLayer | undefined
   let satelliteRequested = false
+  let focusRequested = false
   let smallViewport: boolean | undefined
   const geometryCredit = new cesium.Credit('区划示意：Natural Earth、geoBoundaries')
 
@@ -53,11 +51,11 @@ export function createTibetDisplay(
       decorated.entities.add({
         id: place.id,
         position: cesium.Cartesian3.fromDegrees(place.lonlat.lon, place.lonlat.lat),
-        point: { pixelSize: 8, color: cyan, outlineWidth: 2, outlineColor: ink, heightReference: cesium.HeightReference.CLAMP_TO_GROUND },
+        point: { pixelSize: 6, color: rimColor, outlineWidth: 2, outlineColor: ink, heightReference: cesium.HeightReference.CLAMP_TO_GROUND },
         label: {
-          text: place.label, font: '600 15px "Microsoft YaHei", sans-serif', fillColor: cesium.Color.WHITE,
-          style: cesium.LabelStyle.FILL_AND_OUTLINE, outlineColor: ink, outlineWidth: 4,
-          horizontalOrigin: cesium.HorizontalOrigin.LEFT, pixelOffset: new cesium.Cartesian2(9, 0),
+          text: place.label, font: '600 14px "Microsoft YaHei", sans-serif', fillColor: cesium.Color.WHITE,
+          style: cesium.LabelStyle.FILL_AND_OUTLINE, outlineColor: ink, outlineWidth: 3,
+          horizontalOrigin: cesium.HorizontalOrigin.LEFT, pixelOffset: new cesium.Cartesian2(8, 0),
           heightReference: cesium.HeightReference.CLAMP_TO_GROUND,
           disableDepthTestDistance: Number.POSITIVE_INFINITY,
         },
@@ -73,21 +71,61 @@ export function createTibetDisplay(
     return undefined
   }
 
+  function updateImageryVisibility(): void {
+    if (satellite) satellite.show = satelliteOnly || (active && !focusedSatellite)
+    if (focusedSatellite) focusedSatellite.show = active
+    scene.requestRender()
+  }
+
+  async function loadFocusedSatellite(): Promise<void> {
+    if (!satelliteProvider || focusedSatellite || focusRequested) return
+    focusRequested = true
+    try {
+      // fromUrl 已缓存源图，3D 模式复用现有离线影像，不另取一份瓦片。
+      const image = await satelliteProvider.requestImage(0, 0, 0)
+      if (!image || viewer.isDestroyed()) return
+      // Cesium 的位图路径会为 WebGL 翻转 Y 轴，Canvas 合成先恢复为地图的北上方向。
+      const sourceFlipped = typeof ImageBitmap !== 'undefined' && image instanceof ImageBitmap
+      const tile = await createRegionFocusTexture(image, satelliteBounds, boundary.outline, colors['map-display-shade'], sourceFlipped)
+      if (!tile || viewer.isDestroyed()) return
+      const url = URL.createObjectURL(tile)
+      try {
+        const provider = await cesium.SingleTileImageryProvider.fromUrl(url, {
+          rectangle: satelliteProvider.rectangle,
+          credit: satelliteProvider.credit,
+        })
+        if (viewer.isDestroyed()) return
+        focusedSatellite = viewer.imageryLayers.addImageryProvider(provider)
+        updateImageryVisibility()
+      } finally {
+        URL.revokeObjectURL(url)
+      }
+    } catch {
+      // 合成失败时，原图与地形仍可操作。
+    } finally {
+      focusRequested = false
+    }
+  }
+
   async function loadSatellite(): Promise<void> {
+    if (satelliteProvider) {
+      if (active) void loadFocusedSatellite()
+      return
+    }
     if (satelliteRequested) return
     satelliteRequested = true
     try {
       const imagery = await cesium.SingleTileImageryProvider.fromUrl('/basemaps/tibet-blue-marble.jpg', {
-        rectangle: cesium.Rectangle.fromDegrees(77.5, 26.5, 100, 37),
+        rectangle: cesium.Rectangle.fromDegrees(satelliteBounds.west, satelliteBounds.south, satelliteBounds.east, satelliteBounds.north),
         credit: new cesium.Credit('NASA Blue Marble · GIBS'),
       })
       if (viewer.isDestroyed()) return
+      satelliteProvider = imagery
       satellite = viewer.imageryLayers.addImageryProvider(imagery)
-      satellite.show = active || satelliteOnly
       satellite.contrast = 1.13
       satellite.saturation = 1.09
-      viewer.imageryLayers.raiseToTop(satellite)
-      scene.requestRender()
+      updateImageryVisibility()
+      if (active) void loadFocusedSatellite()
     } catch {
       // 若未部署区域影像，继续使用原有同源高程阴影。
       satelliteRequested = false
@@ -95,114 +133,20 @@ export function createTibetDisplay(
   }
 
   function makeOutline(): void {
-    const closed = [...outline, outline[0]]
-    const samples = closed.map(([lon, lat]) => cesium.Cartographic.fromDegrees(lon, lat))
-    const positions = cesium.Cartesian3.fromDegreesArray(closed.flat())
-    edge = decorated.entities.add({
+    decorated.entities.add({
       polyline: {
-        positions, width: 3, clampToGround: true,
-        material: rimColor.withAlpha(0.92),
+        positions: cesium.Cartesian3.fromDegreesArray(boundary.outline.flat()),
+        width: 1.5, clampToGround: true, material: rimColor.withAlpha(0.8),
       },
     })
-    if (!supportsCutout || !hasTerrain) return
-    let retries = 0
-    const load = async () => {
-      const heights = await cesium.sampleTerrain(viewer.terrainProvider, 6, samples)
-      if (viewer.isDestroyed()) return
-      if (!heights.some((point) => Number.isFinite(point.height))) {
-        if (retries++ === 0) void load().catch(() => {})
-        return
-      }
-      terrainEdges = heights
-      drawWall()
-    }
-    void load().catch(() => {})
-  }
-
-  function drawWall(): void {
-    if (!terrainEdges || reliefEdge || !active) return
-    const heights = terrainEdges.map((point) => Number.isFinite(point.height) ? point.height : globe.getHeight(point) ?? 0)
-    const top = terrainEdges.map((point, index) =>
-      cesium.Cartesian3.fromRadians(point.longitude, point.latitude, heights[index] + 900),
-    )
-    const structure = new cesium.PrimitiveCollection()
-    scene.primitives.add(structure)
-    reliefEdge = structure
-    structure.add(new cesium.Primitive({
-      geometryInstances: new cesium.GeometryInstance({
-        geometry: new cesium.WallGeometry({
-          // The source ring is clockwise. Reverse it so only the outside face is lit.
-          positions: [...top].reverse(),
-          minimumHeights: heights.map(() => -60_000),
-          vertexFormat: cesium.MaterialAppearance.MaterialSupport.TEXTURED.vertexFormat,
-        }),
-      }),
-      appearance: new cesium.MaterialAppearance({
-        materialSupport: cesium.MaterialAppearance.MaterialSupport.TEXTURED,
-        flat: true,
-        closed: true,
-        translucent: false,
-        material: new cesium.Material({
-          fabric: {
-            uniforms: {
-              base: ink,
-              wall: cesium.Color.fromCssColorString(colors['map-display-wall']),
-              lit: cesium.Color.fromCssColorString(colors['map-display-wall-light']),
-            },
-            source: `
-              czm_material czm_getMaterial(czm_materialInput surface) {
-                czm_material material = czm_getDefaultMaterial(surface);
-                float height = surface.st.t;
-                float rim = pow(height, 6.5);
-                float angle = 0.74 + 0.26 * abs(surface.normalEC.x);
-                vec3 body = mix(base.rgb, wall.rgb, smoothstep(0.02, 0.72, height));
-                material.diffuse = mix(body, lit.rgb, rim * 0.86) * angle;
-                return material;
-              }
-            `,
-          },
-        }),
-      }),
-      allowPicking: false,
-    }))
-    rimMaterial = new cesium.Material({
-      fabric: {
-        uniforms: { rimColor, coreColor: cyan, haloWidth: scene.canvas.clientWidth < 520 ? 0.65 : 1.0 },
-        source: `
-          czm_material czm_getMaterial(czm_materialInput surface) {
-            czm_material material = czm_getDefaultMaterial(surface);
-            float edge = abs(surface.st.t * 2.0 - 1.0);
-            float core = 1.0 - smoothstep(0.06, 0.19, edge);
-            float halo = pow(1.0 - smoothstep(0.0, haloWidth, edge), 2.3);
-            material.emission = mix(rimColor.rgb, coreColor.rgb, core);
-            material.alpha = max(core, halo * 0.43);
-            return material;
-          }
-        `,
-      },
-    })
-    structure.add(new cesium.Primitive({
-      geometryInstances: new cesium.GeometryInstance({
-        geometry: new cesium.PolylineGeometry({
-          positions: top,
-          width: 17,
-          vertexFormat: cesium.PolylineMaterialAppearance.VERTEX_FORMAT,
-        }),
-      }),
-      appearance: new cesium.PolylineMaterialAppearance({ material: rimMaterial }),
-      allowPicking: false,
-    }))
-    if (edge) decorated.entities.remove(edge)
-    edge = undefined
-    scene.requestRender()
   }
 
   function addCountyLines(): void {
     if (!cesium.GroundPolylinePrimitive.isSupported(scene)) return
     countyLines = scene.groundPrimitives.add(new cesium.GroundPolylinePrimitive({
       geometryInstances: boundary.countyLines.map((line) => new cesium.GeometryInstance({
-        geometry: new cesium.GroundPolylineGeometry({ positions: cesium.Cartesian3.fromDegreesArray(line.flat()), width: 1.4 }),
-        attributes: { color: cesium.ColorGeometryInstanceAttribute.fromColor(cyan.withAlpha(0.52)) },
+        geometry: new cesium.GroundPolylineGeometry({ positions: cesium.Cartesian3.fromDegreesArray(line.flat()), width: 1 }),
+        attributes: { color: cesium.ColorGeometryInstanceAttribute.fromColor(rimColor.withAlpha(0.38)) },
       })),
       appearance: new cesium.PolylineColorAppearance(),
       classificationType: cesium.ClassificationType.TERRAIN,
@@ -231,35 +175,28 @@ export function createTibetDisplay(
       addPlaces()
       makeOutline()
       addCountyLines()
-      void loadSatellite()
     }
-    if (supportsCutout && enabled && !clipping) {
-      clipping = new cesium.ClippingPolygonCollection({
-        inverse: true, polygons: [new cesium.ClippingPolygon({ positions: groundPositions })],
-      })
-      globe.clippingPolygons = clipping
-    }
-    if (clipping) clipping.enabled = enabled
-    globe.depthTestAgainstTerrain = enabled && supportsCutout && hasTerrain ? true : originalTerrainDepthTest
-    if (satellite) satellite.show = enabled || satelliteOnly
+    if (enabled) void loadSatellite()
+    globe.depthTestAgainstTerrain = enabled && hasTerrain ? true : originalTerrainDepthTest
     if (enabled) viewer.creditDisplay.addStaticCredit(geometryCredit)
     else viewer.creditDisplay.removeStaticCredit(geometryCredit)
     if (scene.skyBox) scene.skyBox.show = !enabled
     decorated.show = enabled
     selected.show = enabled
-    if (reliefEdge) reliefEdge.show = enabled
     if (countyLines) countyLines.show = enabled && detailVisible
-    if (enabled) drawWall()
     applyDragMode()
-    scene.requestRender()
+    updateImageryVisibility()
   }
 
   function setSatelliteOnly(enabled: boolean): void {
     if (enabled === satelliteOnly) return
     satelliteOnly = enabled
     if (enabled) void loadSatellite()
-    if (satellite) satellite.show = active || enabled
-    scene.requestRender()
+    updateImageryVisibility()
+  }
+
+  function placeOffset(compact: boolean): InstanceType<typeof cesium.Cartesian2> {
+    return new cesium.Cartesian2(0, compact ? -40 : -14)
   }
 
   function select(place: TibetPlace | null): void {
@@ -274,12 +211,12 @@ export function createTibetDisplay(
         position,
         ellipse: {
           semiMajorAxis: 26_000, semiMinorAxis: 26_000,
-          material: cyan.withAlpha(0.32), classificationType: cesium.ClassificationType.TERRAIN,
+          material: markerColor.withAlpha(0.18), classificationType: cesium.ClassificationType.TERRAIN,
         },
       })
       selected.entities.add({
         position, id: `${selectionId}-base`,
-        point: { pixelSize: 15, color: cyan, outlineColor: cyan.withAlpha(0.36), outlineWidth: 9, heightReference: ground },
+        point: { pixelSize: 10, color: markerColor, outlineColor: markerColor.withAlpha(0.48), outlineWidth: 4, heightReference: ground },
       })
       for (const radius of [18_000, 31_000]) {
         const positions: number[] = []
@@ -292,21 +229,19 @@ export function createTibetDisplay(
           id: `${selectionId}-ring-${radius}`,
           polyline: {
             positions: cesium.Cartesian3.fromDegreesArray(positions),
-            clampToGround: true, width: 2, material: cyan.withAlpha(0.72),
+            clampToGround: true, width: 1, material: markerColor.withAlpha(0.64),
           },
         })
       }
       placeDisplay = selected.entities.add({
         id: selectionId,
-        position: cesium.Cartesian3.fromDegrees(lon, lat, 53_000),
+        position,
         billboard: {
-          image: placeCard(place.label), width: 166, height: 60,
+          image: placeCard(place.label), width: 148, height: 50,
           verticalOrigin: cesium.VerticalOrigin.BOTTOM,
+          pixelOffset: placeOffset(scene.canvas.clientWidth < 520),
+          heightReference: ground,
           disableDepthTestDistance: Number.POSITIVE_INFINITY,
-        },
-        polyline: {
-          positions: cesium.Cartesian3.fromDegreesArrayHeights([lon, lat, 5500, lon, lat, 53_000]),
-          width: 4, material: new cesium.PolylineGlowMaterialProperty({ color: cyan, glowPower: 0.25 }),
         },
       })
       placeDisplay.show = detailVisible
@@ -316,29 +251,23 @@ export function createTibetDisplay(
 
   function placeCard(label: string): HTMLCanvasElement {
     const canvas = document.createElement('canvas')
-    canvas.width = 332
-    canvas.height = 120
+    canvas.width = 296
+    canvas.height = 100
     const context = canvas.getContext('2d')!
     context.scale(2, 2)
-    const fill = context.createLinearGradient(0, 4, 0, 55)
-    fill.addColorStop(0, colors['map-display-pin'])
-    fill.addColorStop(1, colors['map-display-mid'])
-    context.fillStyle = fill
-    context.strokeStyle = colors['terrain-accent']
-    context.shadowColor = cyan.withAlpha(0.50).toCssColorString()
-    context.shadowBlur = 8
+    context.fillStyle = colors['map-display-panel']
+    context.strokeStyle = colors['map-display-line']
     context.beginPath()
-    context.roundRect(4, 3, 158, 54, 9)
+    context.roundRect(1.5, 1.5, 145, 47, 7)
     context.fill()
     context.stroke()
-    context.shadowBlur = 0
     context.textAlign = 'center'
     context.fillStyle = colors['terrain-ink']
     context.font = '600 14px "Microsoft YaHei", sans-serif'
-    context.fillText(`${label} · 行政区划`, 83, 24)
-    context.fillStyle = colors['terrain-accent']
-    context.font = '600 12px "Microsoft YaHei", sans-serif'
-    context.fillText('查看要素详情 ›', 83, 43)
+    context.fillText(`${label} · 行政区划`, 74, 21)
+    context.fillStyle = colors['map-display-marker']
+    context.font = '500 11px "Microsoft YaHei", sans-serif'
+    context.fillText('查看要素详情 ›', 74, 38)
     return canvas
   }
 
@@ -347,7 +276,7 @@ export function createTibetDisplay(
     const compact = scene.canvas.clientWidth < 520
     if (compact !== smallViewport) {
       smallViewport = compact
-      if (rimMaterial) rimMaterial.uniforms.haloWidth = compact ? 0.65 : 1.0
+      if (placeDisplay?.billboard) placeDisplay.billboard.pixelOffset = new cesium.ConstantProperty(placeOffset(compact))
       for (const place of TIBET_PLACES.slice(3)) {
         const marker = decorated.entities.getById(place.id)
         if (marker?.label) marker.label.show = new cesium.ConstantProperty(!compact)

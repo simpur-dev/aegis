@@ -692,6 +692,12 @@ html[data-theme='dark'] .overview-agents :deep(.agent-panel__title h2 .anticon) 
   cursor: pointer;
 }
 .overview-action:hover { border-color: var(--aeg-color-brand); background: var(--overview-hover); }
+html[data-theme='light'] .overview-heading .overview-action:not(.overview-action--primary) {
+  background: color-mix(in srgb, var(--overview-face) 78%, transparent);
+}
+html[data-theme='light'] .overview-heading .overview-action:not(.overview-action--primary):hover {
+  background: var(--overview-hover);
+}
 .overview-action--primary {
   border-color: var(--aeg-color-brand);
   background: var(--aeg-color-brand);

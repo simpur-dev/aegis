@@ -48,7 +48,7 @@ defineProps<{
 .page-head {
   margin-bottom: var(--aeg-space-s4);
 }
-html[data-theme='dark'] .page-head.aegis-heading-ridge {
+.page-head.aegis-heading-ridge {
   position: relative;
 }
 .page-head--surface {

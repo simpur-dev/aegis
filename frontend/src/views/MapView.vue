@@ -1002,7 +1002,8 @@ function resetDisplayView(duration = flightDuration.value): void {
   cameraBounds.value = { ...TIBET_RECTANGLE }
   const aspect = (mapWidth.value || 1500) / (mapHeight.value || 820)
   const rangeM = TIBET_DISPLAY_VIEW.rangeM * (aspect < 1 ? 1.52 : aspect > 1.65 ? 1 : 1.13)
-  scene.value?.flyView({ ...TIBET_DISPLAY_VIEW, rangeM }, duration)
+  const pitch = aspect < 1 ? -66 : TIBET_DISPLAY_VIEW.pitch
+  scene.value?.flyView({ ...TIBET_DISPLAY_VIEW, rangeM, pitch }, duration)
 }
 
 function focusDisplayPlace(): void {
