@@ -55,7 +55,7 @@ async def run_drill(*, scenario: str, rounds: int, with_agents: bool, seed: int)
     try:
         for _round in range(rounds):
             readings = simulator.collect_at(utc_now())
-            results = await container.chain.process_many(_grouped(readings))
+            results = await container.chain.process_many(_grouped(readings), intake="drill")
             summaries.extend(_summarize(r) for r in results)
             await drain_pending(container.transport, timeout=3.0)
             await asyncio.sleep(0.05)

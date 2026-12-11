@@ -47,7 +47,7 @@ class WarningPublisher:
         总线广播（SSE/告警事件面）炸了不该把已送达的预警整条丢账——降级为一条
         `channel="broadcast"` 的 failed 回执，账面看得到、调用方按成功发布记账。
         """
-        if self._dispatcher is None:
+        if drill or self._dispatcher is None:
             record.released_at = now_iso()
         else:
             await self._dispatcher.dispatch(record)

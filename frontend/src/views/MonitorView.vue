@@ -649,14 +649,14 @@ onBeforeUnmount(() => {
           <div class="drill-start__copy">
             <p class="drill-start__note">
               <InfoCircleOutlined aria-hidden="true" />
-              <span>演练会写入模拟读数。处置链也可能使用台账里已有的读数。</span>
+              <span>每次演练使用独立生成的模拟读数，结果保留演练标记。</span>
             </p>
             <p v-if="simulatorStatus === 'auth'" id="drill-start-blocker" class="drill-notice" role="status">
               校验服务令牌后即可启动。
               <button class="drill-inline-button" type="button" @click="openDrillAccess">配置令牌</button>
             </p>
             <p v-else-if="simulatorStatus === 'disabled'" id="drill-start-blocker" class="drill-notice" data-testid="drill-unavailable" role="status">
-              当前部署关闭了模拟器。请在测试环境启用后刷新状态。
+              当前部署关闭了模拟器。可以前往<RouterLink :to="{ name: 'data-processing', query: { dataset: 'precip-daily', panel: 'runs' } }">数据处理</RouterLink>回放历史降水。
             </p>
           </div>
           <a-button

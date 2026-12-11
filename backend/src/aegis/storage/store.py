@@ -19,11 +19,21 @@ from aegis.domain.alert import ACTIONABLE_STATUSES, OPEN_STATUSES
 from aegis.domain.chain import ChainResult
 from aegis.domain.messages import StandardizedTaskUnit, TelemetryReading, WarningRecord, parse_iso
 from aegis.domain.operator import Operator
+from aegis.domain.provenance import is_field_observation_source
 from aegis.domain.site import SiteProfile
 from aegis.domain.task import ACKABLE_STATUSES, CLAIMABLE_STATUSES, OPEN_TASK_STATUSES
 from aegis.storage.site_profiles import SiteProfileStore
 
 T = TypeVar("T")
+
+
+@dataclass(frozen=True, slots=True)
+class WarningFilter:
+    region_code: str | None = None
+    hazard_type: str | None = None
+    risk_level: int | None = None
+    channel: str | None = None
+    search: str = ""
 
 
 class BoundedCollection(Generic[T]):
@@ -166,7 +176,8 @@ class TelemetryStore:
         return rows[-limit:]
 
     def overview_readings(
-        self, *, region_code: str | None, station_id: str | None, metric: str | None, limit: int
+        self, *, region_code: str | None, station_id: str | None, metric: str | None, limit: int,
+        field_only: bool = False,
     ) -> tuple[list[TelemetryReading], list[str]]:
         """Latest observation per station for one metric in the retained read view."""
         candidates = self._by_region.get(region_code, ()) if region_code else self._collection.snapshot()
@@ -174,6 +185,8 @@ class TelemetryStore:
         metrics: set[str] = set()
         for reading in candidates:
             if station_id and reading.station_id != station_id:
+                continue
+            if field_only and not is_field_observation_source(reading.source):
                 continue
             if reading.quality_flag != "missing" and not math.isfinite(reading.value):
                 continue
@@ -1288,6 +1301,49 @@ class PlatformStore:
         if result.warning is not None:
             await self.warnings.put(result.warning)
 
+    async def recent_risks(self, *, region_code: str | None, limit: int) -> list[dict[str, Any]]:
+        scopes: dict[str, list[dict[str, Any]]] = {"field": [], "drill": [], "unverified": []}
+        for chain in reversed(self.chains.snapshot()):
+            verdict = chain.verdict
+            if verdict is None or chain.stage_notes.get("data.replay") or (region_code and verdict.region_code != region_code):
+                continue
+            provenance = verdict.data_provenance
+            if (
+                chain.stage_notes.get("data.drill") or provenance.is_mock or provenance.data_kind in {"mock", "demo"}
+                or verdict.assessed_by.startswith("assess.mock")
+            ):
+                scope = "drill"
+            else:
+                scope = "field" if provenance.data_kind in {"observed", "derived", "reported"} else "unverified"
+            if len(scopes[scope]) < limit:
+                scopes[scope].append({
+                    "risk": verdict.as_payload(), "scope": scope, "trace_id": chain.trace_id,
+                    "warning_id": chain.warning.warning_id if chain.warning else None,
+                    "degradations": chain.degradations,
+                })
+            if all(len(scope) == limit for scope in scopes.values()):
+                break
+        return [row for scope in scopes.values() for row in scope]
+
+    async def search_warnings(self, filters: WarningFilter, *, limit: int, offset: int) -> tuple[list[WarningRecord], int]:
+        term = filters.search.lower()
+        matches = [
+            row for row in self.warnings.list(limit=self.warnings.size)
+            if (filters.region_code is None or filters.region_code in row.region_codes)
+            and (filters.hazard_type is None or filters.hazard_type == row.hazard_type)
+            and (filters.risk_level is None or filters.risk_level == int(row.risk_level))
+            and (filters.channel is None or filters.channel in row.channels)
+            and any(term in field.lower() for field in (row.warning_id, row.title_zh, str(row.hazard_type), *row.region_codes))
+        ]
+        matches.sort(key=lambda row: (parse_iso(row.generated_at), row.warning_id), reverse=True)
+        return matches[offset:offset + limit], len(matches)
+
+    async def load_warning(self, warning_id: str) -> WarningRecord | None:
+        return self.warnings.get(warning_id)
+
+    async def load_tasks_by_event(self, event_id: str) -> list[StandardizedTaskUnit]:
+        return list({unit.task_unit_id: unit for unit in self.tasks.by_event(event_id)}.values())
+
     def snapshot(self) -> dict[str, object]:
         return {
             "telemetry_count": self.telemetry.size,
@@ -1319,7 +1375,8 @@ class TelemetryPort(Protocol):
     ) -> list[TelemetryReading]: ...
 
     def overview_readings(
-        self, *, region_code: str | None, station_id: str | None, metric: str | None, limit: int
+        self, *, region_code: str | None, station_id: str | None, metric: str | None, limit: int,
+        field_only: bool = False,
     ) -> tuple[list[TelemetryReading], list[str]]: ...
 
     @property
@@ -1378,6 +1435,14 @@ class StoreProtocol(Protocol):
     def chains(self) -> BoundedCollection[ChainResult]: ...
 
     async def record_chain(self, result: ChainResult) -> None: ...
+
+    async def recent_risks(self, *, region_code: str | None, limit: int) -> list[dict[str, Any]]: ...
+
+    async def search_warnings(self, filters: WarningFilter, *, limit: int, offset: int) -> tuple[list[WarningRecord], int]: ...
+
+    async def load_warning(self, warning_id: str) -> WarningRecord | None: ...
+
+    async def load_tasks_by_event(self, event_id: str) -> list[StandardizedTaskUnit]: ...
 
     async def list_stations(
         self, *, region_code: str | None = None, station_id: str | None = None, limit: int = 500

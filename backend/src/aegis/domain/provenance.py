@@ -21,6 +21,11 @@ MethodKind = Literal[
 ]
 
 
+def is_field_observation_source(source: str) -> bool:
+    """Only field observations participate in the live telemetry window."""
+    return source not in {"demo", "mock", "precip_daily", "precip_hourly"} and not source.startswith(("simulator", "replay:"))
+
+
 class DataProvenance(BaseModel):
     """数据出处。`is_mock=True` 表示结论包含替身/演示数据，混合来源也置 True。"""
 

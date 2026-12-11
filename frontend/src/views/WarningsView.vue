@@ -4,7 +4,8 @@ import {
   PlayCircleOutlined, ReloadOutlined, RightOutlined, SearchOutlined, SendOutlined, UnorderedListOutlined,
 } from '@ant-design/icons-vue'
 import { useMediaQuery } from '@vueuse/core'
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
 
 import api from '@/api/client'
 import { fetchIntegrations } from '@/api/integrations'
@@ -12,16 +13,14 @@ import type { HazardType, RiskLevel, TaskUnit, WarningRecord } from '@/api/types
 import { HAZARD_LABELS, RISK_COLORS, RISK_LABELS } from '@/api/types'
 import PageHero from '@/components/PageHero.vue'
 import FreshnessBar from '@/components/FreshnessBar.vue'
+import AlertStack from '@/components/assistant/AlertStack.vue'
+import HandlingBar from '@/components/assistant/HandlingBar.vue'
 import { useAlerts } from '@/composables/useAlerts'
 import { attachFocusTrap, type FocusTrapHandle } from '@/composables/useFocusTrap'
 import { formatOperatingTime } from '@/utils/clock'
 
 const REFRESH_MS = 15_000
-/**
- * 详情里回查链路时取多少条最近链路。写死一处，"找不到"的提示才与实取窗口一致。
- */
-const EVENT_WINDOW = 200
-/** 列表取多少条预警。也写死一处，"这只是最近 N 条"那句话才与实取窗口一致。 */
+/** 侧栏统计窗口，台账查询使用独立的服务端分页。 */
 const WARNING_LIST_LIMIT = 100
 const PAGE_SIZE = 10
 const compact = useMediaQuery('(max-width: 720px)')
@@ -36,6 +35,14 @@ const hazardFilter = ref<HazardType | ''>('')
 const regionFilter = ref('')
 const channelFilter = ref('')
 const tablePage = ref(1)
+const visibleWarnings = ref<WarningRecord[]>([])
+const matchingTotal = ref(0)
+const pageLoading = ref(false)
+const pageError = ref('')
+const handlingRoot = ref<HTMLElement | null>(null)
+const route = useRoute()
+const handlingActive = computed(() => route?.hash === '#handling')
+const focusedWarning = computed(() => typeof route?.query.warning === 'string' ? route.query.warning : undefined)
 const open = ref(false)
 const current = ref<WarningRecord | null>(null)
 const currentTasks = ref<TaskUnit[]>([])
@@ -51,13 +58,9 @@ const chainTotal = ref<number | null>(null)
 const fetchedAt = ref<string | null>(null)
 const { urgentCards, lastSyncAt } = useAlerts()
 let timer: ReturnType<typeof setInterval> | null = null
-/**
- * 第几次点开详情。抽屉里同时挂着"这条预警的正文"和"它的任务单元"，
- * 而任务单元要回查最近 200 条链路才能算出来——真机量到过：先点的那条回查慢了 2.5 秒，
- * 人在这期间点了另一条，于是抽屉挂着 B 的标题、表里是 B 的 4 个任务单元，
- * 顶上却写着 A 那句"最近 200 条链路里没有这条预警的执行记录"。
- */
-let inspectSeq = 0
+let searchTimer: ReturnType<typeof setTimeout> | undefined
+let pageRequest: AbortController | undefined
+let tasksRequest: AbortController | undefined
 
 const reachTitle = computed(() => (deliveryMode.value === 'mock' ? '触达（演练口径）' : '触达'))
 const hasSnapshot = computed(() => fetchedAt.value !== null)
@@ -123,32 +126,20 @@ const columns = computed(() => [
   { title: '操作', key: 'action' },
 ])
 
-/**
- * 接口按"最近 N 条、旧→新"给（后端 `BoundedCollection.latest()` 的口径），照原样摆进这张表
- * 就是把刚发出去的预警压到最后一页。真机量过：29 条、每页 10 条，第 1 页是 00:22:40 → 01:09:11，
- * 而刚发布那条（01:14:34）在第 3 页——这张页的名字就叫"预警发布与靶向触达"。
- * 按时间倒序自己排，不依赖后端给的顺序。
- */
-const orderedWarnings = computed<WarningRecord[]>(() =>
-  [...warnings.value].sort((a, b) => (a.generated_at < b.generated_at ? 1 : a.generated_at > b.generated_at ? -1 : 0)),
-)
-const visibleWarnings = computed(() => {
-  const query = search.value.trim().toLowerCase()
-  return orderedWarnings.value.filter((warning) =>
-    (levelFilter.value === '' || warning.risk_level === Number(levelFilter.value)) &&
-    (!hazardFilter.value || warning.hazard_type === hazardFilter.value) &&
-    (!regionFilter.value || warning.region_codes.includes(regionFilter.value)) &&
-    (!channelFilter.value || warning.channels.includes(channelFilter.value)) &&
-    (!query || [warning.warning_id, warning.title_zh, HAZARD_LABELS[warning.hazard_type], ...warning.region_codes]
-      .some((text) => text?.toLowerCase().includes(query))),
-  )
-})
-const mobileWarnings = computed(() => visibleWarnings.value.slice((tablePage.value - 1) * PAGE_SIZE, tablePage.value * PAGE_SIZE))
 const filtersActive = computed(() => Boolean(search.value.trim() || levelFilter.value !== '' || hazardFilter.value || regionFilter.value || channelFilter.value))
-const emptyTitle = computed(() => loading.value ? '正在读取预警' : loadError.value ? '暂时无法读取预警' : filtersActive.value ? '未找到符合条件的预警' : '还没有预警')
+const emptyTitle = computed(() => pageLoading.value ? '正在读取预警' : pageError.value ? '暂时无法读取预警' : filtersActive.value ? '未找到符合条件的预警' : '还没有预警')
 const deliveryLabels = { pending: '待投递', delivered: '已送达', failed: '投递失败', retried: '重试送达' }
-watch([search, levelFilter, hazardFilter, regionFilter, channelFilter], () => { tablePage.value = 1 })
-watch(visibleWarnings, (rows) => { tablePage.value = Math.min(tablePage.value, Math.max(1, Math.ceil(rows.length / PAGE_SIZE))) })
+watch([search, levelFilter, hazardFilter, regionFilter, channelFilter], () => {
+  pageRequest?.abort()
+  pageLoading.value = true
+  pageError.value = ''
+  visibleWarnings.value = []
+  matchingTotal.value = 0
+  tablePage.value = 1
+  if (searchTimer) clearTimeout(searchTimer)
+  searchTimer = setTimeout(() => { searchTimer = undefined; void loadPage() }, 220)
+})
+watch(tablePage, () => { if (!searchTimer) void loadPage() })
 
 function resetFilters(): void {
   search.value = ''
@@ -158,18 +149,44 @@ function resetFilters(): void {
   channelFilter.value = ''
 }
 
-/**
- * 取满窗口 = 有预警在这一页之外。真机把这台进程演练到 113 条时量到：列表取 100 条，
- * 页面上"窗口/最近/上限"一个字都没有，6 个页码按钮看起来就是"所有预警"——
- * 13 条预警等于凭空消失。
- */
 const windowNote = computed<string>(() => {
   if (warnings.value.length < WARNING_LIST_LIMIT) return ''
   const total = storeTotal.value
-  if (total === null) return `已加载最近 ${WARNING_LIST_LIMIT} 条，台账总数暂未取得。`
+  if (total === null) return `概览统计取最近 ${WARNING_LIST_LIMIT} 条。`
   if (total <= WARNING_LIST_LIMIT) return ''
-  return `已加载最近 ${WARNING_LIST_LIMIT} 条，台账共 ${total} 条。更早的 ${total - WARNING_LIST_LIMIT} 条未加载。`
+  return `概览统计取最近 ${WARNING_LIST_LIMIT} 条，台账共 ${total} 条。可在下方查找更早的预警。`
 })
+
+async function loadPage(): Promise<void> {
+  pageRequest?.abort()
+  const attempt = new AbortController()
+  pageRequest = attempt
+  const page = tablePage.value
+  pageLoading.value = true
+  pageError.value = ''
+  try {
+    const response = await api.warningPage({
+      page, limit: PAGE_SIZE, region_code: regionFilter.value || undefined, hazard_type: hazardFilter.value || undefined,
+      risk_level: levelFilter.value === '' ? undefined : Number(levelFilter.value), channel: channelFilter.value || undefined,
+      q: search.value.trim() || undefined,
+    }, attempt.signal)
+    if (attempt.signal.aborted) return
+    matchingTotal.value = response.total
+    const lastPage = Math.max(1, Math.ceil(response.total / PAGE_SIZE))
+    if (page > lastPage) { tablePage.value = lastPage; return }
+    visibleWarnings.value = response.items
+  } catch (error) {
+    if (!attempt.signal.aborted) pageError.value = error instanceof Error ? error.message : '预警台账暂不可用'
+  } finally {
+    if (pageRequest === attempt && !attempt.signal.aborted) pageLoading.value = false
+  }
+}
+
+function reload(): void {
+  if (handlingActive.value) return
+  void load()
+  if (!searchTimer) void loadPage()
+}
 
 async function load(): Promise<void> {
   if (loading.value) return
@@ -205,38 +222,38 @@ async function load(): Promise<void> {
 }
 
 async function inspect(record: WarningRecord): Promise<void> {
-  const seq = ++inspectSeq
+  tasksRequest?.abort()
+  const attempt = new AbortController()
+  tasksRequest = attempt
   current.value = record
   open.value = true
   currentTasks.value = []
   tasksError.value = null
   tasksLoading.value = true
   try {
-    // 任务单元通过 event_id 关联：逐个按 ID 取回（后端提供 /tasks/{id}）
-    const events = await api.events(EVENT_WINDOW)
-    // 这一趟回查在路上时人可能已经点开另一条预警：迟到的结论只属于原来那条。
-    if (seq !== inspectSeq) return
-    const chain = events.items.find((item) => item.warning_id === record.warning_id)
-    if (!chain) {
-      // "最近窗口里找不到"不等于"这条预警没有任务单元"：把两者说成一句话，
-      // 值班员就会以为这条预警没派任务——链路只保留最近若干条，这是取数边界不是事实。
-      tasksError.value = `最近 ${EVENT_WINDOW} 条链路里没有这条预警的执行记录（链路保留窗口有限），任务单元无从判断`
-      return
-    }
-    const units = await Promise.all((chain.task_units ?? []).map((id) => api.task(id).catch(() => null)))
-    if (seq !== inspectSeq) return
-    currentTasks.value = units.filter((unit): unit is TaskUnit => unit !== null)
-    if (chain.task_units?.length && currentTasks.value.length < chain.task_units.length) {
-      tasksError.value = `${chain.task_units.length} 个任务单元里有 ${chain.task_units.length - currentTasks.value.length} 个取不回来，上面只列取到的`
-    }
+    const response = await api.warningTasks(record.warning_id, attempt.signal)
+    if (!attempt.signal.aborted) currentTasks.value = response.items
   } catch (error) {
-    if (seq === inspectSeq) tasksError.value = error instanceof Error ? `无法回查关联任务：${error.message}` : '无法回查关联任务'
+    if (!attempt.signal.aborted) tasksError.value = error instanceof Error ? `无法回查关联任务：${error.message}` : '无法回查关联任务'
   } finally {
-    // 只由"当前这次点开"收尾：否则上一条的迟到响应会把这一条的加载圈关掉，
-    // 看着像已经取完了。
-    if (seq === inspectSeq) tasksLoading.value = false
+    if (!attempt.signal.aborted) tasksLoading.value = false
   }
 }
+
+function focusSeat(): void {
+  handlingRoot.value?.querySelector<HTMLInputElement>('[data-testid="alert-seat"]')?.focus()
+}
+
+async function showHandling(): Promise<void> {
+  if (route?.hash !== '#handling') return
+  await nextTick()
+  handlingRoot.value?.scrollIntoView?.({ block: 'start' })
+}
+
+watch(() => route?.fullPath, () => {
+  if (handlingActive.value) void showHandling()
+  else reload()
+})
 
 function isDelivered(delivery: WarningRecord['deliveries'][number]): boolean {
   return delivery.status === 'delivered' || delivery.status === 'retried'
@@ -249,18 +266,22 @@ function reachText(record: WarningRecord): string {
 }
 
 onMounted(() => {
-  void load()
+  reload()
+  void showHandling()
   // 刚发布的预警要能自己出现在列表里：这页原先只在挂载时取一次数，
   // 值班员发完一条预警盯着这页，看到的仍是打开那一刻的旧列表，而且没有任何提示。
   timer = setInterval(() => {
     if (document.visibilityState !== 'visible') return
-    void load()
+    reload()
   }, REFRESH_MS)
 })
 
 onBeforeUnmount(() => {
   if (timer !== null) clearInterval(timer)
   timer = null
+  if (searchTimer) clearTimeout(searchTimer)
+  pageRequest?.abort()
+  tasksRequest?.abort()
   drawerTrap?.detach()
   drawerTrap = null
 })
@@ -283,7 +304,21 @@ function onDrawerVisible(visible: boolean): void {
 
 <template>
   <div class="warnings-page">
-    <div class="warnings-board">
+    <section v-if="handlingActive" id="handling" ref="handlingRoot" class="warnings-panel warnings-handling" aria-labelledby="handling-title">
+      <header class="warnings-handling__header">
+        <h1 id="handling-title">在案处置</h1>
+        <div class="warnings-handling__links">
+          <RouterLink v-if="focusedWarning" :to="{ path: '/warnings', hash: '#handling' }">全部在案</RouterLink>
+          <RouterLink to="/warnings">预警台账</RouterLink>
+        </div>
+      </header>
+      <div class="warnings-handling__panes">
+        <AlertStack :warning-id="focusedWarning" />
+        <HandlingBar :warning-id="focusedWarning" @request-seat="focusSeat" />
+      </div>
+    </section>
+
+    <div v-else class="warnings-board">
       <section class="warnings-panel warnings-ledger" aria-label="告警与任务">
         <PageHero class="warnings-heading" title="告警与任务" caption="查阅已生成的预警、投递回执与关联处置任务。">
           <template #actions>
@@ -293,7 +328,8 @@ function onDrawerVisible(visible: boolean): void {
                 处置演练
               </a-button>
             </router-link>
-            <a-button class="warnings-refresh" :loading="loading" @click="load">
+            <RouterLink class="warnings-handling-link" :to="{ name: 'warnings', hash: '#handling' }">在案处置 <RightOutlined aria-hidden="true" /></RouterLink>
+            <a-button class="warnings-refresh" :loading="loading" @click="reload">
               <template #icon><ReloadOutlined aria-hidden="true" /></template>
               刷新
             </a-button>
@@ -346,13 +382,14 @@ function onDrawerVisible(visible: boolean): void {
           data-testid="warning-load-error"
           :message="`加载预警失败：${loadError}${warnings.length ? '。当前显示上次读取的记录' : ''}`"
         />
-        <p v-if="filtersActive" class="warning-note" data-testid="warning-filter-count">最近加载的 {{ warnings.length }} 条中有 {{ visibleWarnings.length }} 条匹配</p>
+        <p v-if="pageError" class="warning-note" role="status">预警台账读取失败。{{ pageError }}</p>
+        <p v-else-if="filtersActive && !pageLoading" class="warning-note" data-testid="warning-filter-count">全量台账中有 {{ matchingTotal }} 条匹配</p>
         <p v-if="windowNote" class="warning-note" data-testid="window-note">
           {{ windowNote }}
         </p>
-        <div v-if="compact" :aria-busy="loading">
-          <ul v-if="mobileWarnings.length" class="ops-list">
-            <li v-for="record in mobileWarnings" :key="record.warning_id" class="ops-record warning-row">
+        <div v-if="compact" :aria-busy="pageLoading">
+          <ul v-if="visibleWarnings.length" class="ops-list">
+            <li v-for="record in visibleWarnings" :key="record.warning_id" class="ops-record warning-row">
               <div class="ops-record__head">
                 <span class="warning-risk" :style="{ '--warning-color': RISK_COLORS[record.risk_level] }">
                   {{ RISK_LABELS[record.risk_level] }}
@@ -367,15 +404,15 @@ function onDrawerVisible(visible: boolean): void {
             </li>
           </ul>
           <a-pagination
-            v-if="visibleWarnings.length > PAGE_SIZE"
+            v-if="matchingTotal > PAGE_SIZE"
             v-model:current="tablePage"
             class="warning-pagination"
-            :total="visibleWarnings.length"
+            :total="matchingTotal"
             :page-size="PAGE_SIZE"
             :show-size-changer="false"
             simple
           />
-          <p v-if="!mobileWarnings.length" class="ops-record" data-testid="warnings-empty">{{ emptyTitle }}</p>
+          <p v-if="!visibleWarnings.length" class="ops-record" data-testid="warnings-empty">{{ emptyTitle }}</p>
         </div>
         <a-table
           v-else
@@ -383,7 +420,7 @@ function onDrawerVisible(visible: boolean): void {
           :columns="columns"
           :data-source="visibleWarnings"
           row-key="warning_id"
-          :pagination="{ pageSize: PAGE_SIZE, current: tablePage, showSizeChanger: false }"
+          :pagination="{ pageSize: PAGE_SIZE, current: tablePage, total: matchingTotal, showSizeChanger: false }"
           size="small"
           :scroll="{ x: 'max-content' }"
           @change="tablePage = $event.current ?? 1"
@@ -395,8 +432,8 @@ function onDrawerVisible(visible: boolean): void {
               <span class="empty-hero__icon" aria-hidden="true">◇</span>
               <div>
                 <div class="empty-hero__title">{{ emptyTitle }}</div>
-                <div v-if="!loadError && !loading && !filtersActive" class="empty-hero__desc">现场预警和演练预警生成后会出现在此处。</div>
-                <router-link v-if="!loadError && !loading && !filtersActive" class="empty-hero__action" to="/dashboard#monitor">查看监测 →</router-link>
+                <div v-if="!pageError && !pageLoading && !filtersActive" class="empty-hero__desc">现场预警和演练预警生成后会出现在此处。</div>
+                <router-link v-if="!pageError && !pageLoading && !filtersActive" class="empty-hero__action" to="/dashboard#monitor">查看监测 →</router-link>
               </div>
             </div>
           </template>
@@ -486,6 +523,9 @@ function onDrawerVisible(visible: boolean): void {
           <!-- 助手页的「解释一条预警」要 wrn_ 编号，此前整个界面没有一处显示它，
                那条芯片点下去只能得到"缺少预警编号"。编号得在能读到它的地方。 -->
           <a-descriptions-item label="预警标识">{{ current.warning_id }}</a-descriptions-item>
+          <a-descriptions-item label="处置">
+            <RouterLink :to="{ path: '/warnings', hash: '#handling', query: { warning: current.warning_id } }" @click="open = false">查看在案处置</RouterLink>
+          </a-descriptions-item>
           <a-descriptions-item label="数据证据">
             <RouterLink :to="{ path: '/data-processing', query: { warning: current.warning_id } }">查看关联数据与处理回执</RouterLink>
           </a-descriptions-item>
@@ -566,6 +606,13 @@ function onDrawerVisible(visible: boolean): void {
 </template>
 
 <style scoped>
+.warnings-handling { padding: clamp(12px, 2vw, 24px); scroll-margin-top: 16px; }
+.warnings-handling__header { display: flex; flex-wrap: wrap; gap: 8px 14px; justify-content: space-between; align-items: baseline; margin-bottom: 14px; }
+.warnings-handling h1 { margin: 0; font-size: var(--aeg-font-xl); }
+.warnings-handling__links { display: flex; gap: 14px; }
+.warnings-handling__panes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; align-items: start; }
+.warnings-handling-link { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
+@media (max-width: 720px) { .warnings-handling__panes { grid-template-columns: minmax(0, 1fr); } }
 .warnings-page {
   container-type: inline-size;
   --warning-line: var(--aeg-color-command-line);

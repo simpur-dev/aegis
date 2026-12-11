@@ -71,6 +71,7 @@ from aegis.storage.store import (
     StoreProtocol,
     TaskPort,
     TelemetryPort,
+    WarningFilter,
     WarningPort,
     station_ledger_row,
 )
@@ -220,9 +221,12 @@ class _TelemetryFacade:
         return self._inner.query(station_id=station_id, metric=metric, region_code=region_code, since=since, until=until, limit=limit)
 
     def overview_readings(
-        self, *, region_code: str | None, station_id: str | None, metric: str | None, limit: int
+        self, *, region_code: str | None, station_id: str | None, metric: str | None, limit: int,
+        field_only: bool = False,
     ) -> tuple[list[TelemetryReading], list[str]]:
-        return self._inner.overview_readings(region_code=region_code, station_id=station_id, metric=metric, limit=limit)
+        return self._inner.overview_readings(
+            region_code=region_code, station_id=station_id, metric=metric, limit=limit, field_only=field_only,
+        )
 
     @property
     def size(self) -> int:
@@ -839,10 +843,64 @@ class PostgresStore:
             receipts = await conn.fetch(f"SELECT * FROM {RECEIPTS_TABLE} WHERE warning_id = $1 ORDER BY attempted_at", warning_id)
             return rows.warning_from_row(row, list(receipts))
 
+    async def search_warnings(self, filters: WarningFilter, *, limit: int, offset: int) -> tuple[list[WarningRecord], int]:
+        clauses = """FROM warnings
+            WHERE ($1::text IS NULL OR $1 = ANY(region_codes))
+              AND ($2::text IS NULL OR hazard_type = $2)
+              AND ($3::smallint IS NULL OR risk_level = $3)
+              AND ($4::text IS NULL OR $4 = ANY(channels))
+              AND ($5::text = '' OR strpos(lower(concat_ws(' ', warning_id, title_zh,
+                    hazard_type, array_to_string(region_codes, ' '))), lower($5)) > 0)
+        """
+        args = (filters.region_code, filters.hazard_type, filters.risk_level, filters.channel, filters.search)
+        async with self.acquire() as conn, conn.transaction(isolation="repeatable_read", readonly=True):
+            total = await conn.fetchval(f"SELECT count(*) {clauses}", *args)
+            page = await conn.fetch(
+                f"SELECT * {clauses} ORDER BY generated_at DESC, warning_id DESC LIMIT $6 OFFSET $7", *args, limit, offset,
+            )
+            attempts = await conn.fetch(
+                "SELECT * FROM warning_receipts WHERE warning_id = ANY($1::text[]) ORDER BY attempted_at",
+                [row["warning_id"] for row in page],
+            ) if page else []
+        by_warning: dict[str, list[Any]] = {}
+        for attempt in attempts:
+            by_warning.setdefault(attempt["warning_id"], []).append(attempt)
+        return [rows.warning_from_row(row, by_warning.get(row["warning_id"], [])) for row in page], int(total)
+
+    async def recent_risks(self, *, region_code: str | None, limit: int) -> list[dict[str, Any]]:
+        async with self.acquire() as conn:
+            records = await conn.fetch(
+                """
+                SELECT runs.*, kinds.scope
+                FROM (VALUES ('field'), ('drill'), ('unverified')) AS kinds(scope)
+                CROSS JOIN LATERAL (
+                    SELECT c.trace_id, c.risk, c.warning_id, c.degradations, c.finished_at
+                    FROM chain_runs c
+                    LEFT JOIN assistant_alerts a USING (warning_id)
+                    WHERE c.risk IS NOT NULL
+                      AND ($1::text IS NULL OR c.risk ->> 'region_code' = $1)
+                      AND CASE
+                          WHEN a.drill OR c.risk #>> '{data_provenance,is_mock}' = 'true'
+                              OR c.risk #>> '{data_provenance,data_kind}' IN ('mock', 'demo')
+                              OR c.risk ->> 'assessed_by' LIKE 'assess.mock%' THEN 'drill'
+                          WHEN c.risk #>> '{data_provenance,data_kind}' IN ('observed', 'derived', 'reported') THEN 'field'
+                          ELSE 'unverified'
+                      END = kinds.scope
+                    ORDER BY c.finished_at DESC, c.trace_id DESC
+                    LIMIT $2
+                ) AS runs
+                ORDER BY runs.finished_at DESC, runs.trace_id DESC
+                """,
+                region_code, limit,
+            )
+        return [dict(record) for record in records]
+
     async def load_tasks_by_event(self, event_id: str) -> list[StandardizedTaskUnit]:
         async with self.acquire() as conn:
-            fetched = await conn.fetch(f"SELECT * FROM {TASKS_TABLE} WHERE event_id = $1 ORDER BY created_at", event_id)
-            return [rows.task_from_row(record) for record in fetched]
+            fetched = await conn.fetch(f"SELECT * FROM {TASKS_TABLE} WHERE event_id = $1 ORDER BY created_at, task_unit_id", event_id)
+        tasks = {record["task_unit_id"]: rows.task_from_row(record) for record in fetched}
+        tasks.update((unit.task_unit_id, unit) for unit in self.tasks.by_event(event_id))
+        return list(tasks.values())
 
     async def load_chain_audit(self, trace_id: str) -> list[dict[str, Any]]:
         """链路审计直读面：按 trace 取回库里的台账行（含各段的模型与 Prompt 凭证）。

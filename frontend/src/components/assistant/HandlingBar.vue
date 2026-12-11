@@ -8,13 +8,14 @@
  * - 席位输入与告警卡同源，不在本组件另存一份"我是谁"。
  */
 
-import { onMounted, ref, useId } from 'vue'
+import { computed, onMounted, ref, useId, watch } from 'vue'
 
 import { operatorSeat } from '@/api/operatorSeat'
 import type { HandlingTaskDto } from '@/api/spaces'
 import { useHandlingSpace } from '@/composables/useHandlingSpace'
 
 const emit = defineEmits<{ 'request-seat': [] }>()
+const props = defineProps<{ warningId?: string }>()
 const pickerId = useId()
 
 const {
@@ -33,6 +34,10 @@ const {
   ack,
   transfer,
 } = useHandlingSpace()
+
+const visibleSpaces = computed(() => props.warningId
+  ? spaces.value.filter((space) => space.warning_id === props.warningId)
+  : spaces.value)
 
 const busyId = ref('')
 const message = ref('')
@@ -86,6 +91,10 @@ async function confirmTransfer(task: HandlingTaskDto): Promise<void> {
 onMounted(() => {
   refresh()
 })
+
+watch(() => spaces.value.find((space) => space.warning_id === props.warningId)?.space_id, (spaceId) => {
+  if (spaceId && spaceId !== currentSpaceId.value) select(spaceId)
+}, { immediate: true })
 </script>
 
 <template>
@@ -96,7 +105,7 @@ onMounted(() => {
       <button class="handling__btn" type="button" data-testid="space-refresh" @click="refresh()">对账</button>
     </header>
 
-    <div v-if="spaces.length" class="handling__picker">
+    <div v-if="visibleSpaces.length" class="handling__picker">
       <label :for="pickerId">当前预警</label>
       <select
         :id="pickerId"
@@ -105,7 +114,7 @@ onMounted(() => {
         data-testid="space-select"
         @change="onSelect"
       >
-        <option v-for="space in spaces" :key="space.space_id" :value="space.space_id">
+        <option v-for="space in visibleSpaces" :key="space.space_id" :value="space.space_id">
           {{ space.warning_id }} ｜ 未结 {{ space.tasks_open }}/{{ space.tasks_total }}
         </option>
       </select>
@@ -117,11 +126,11 @@ onMounted(() => {
     </p>
     <p v-if="message" class="handling__message" data-testid="space-message">{{ message }}</p>
 
-    <p v-if="!spaces.length && !syncing" class="handling__empty" data-testid="space-empty">
-      还没有处置空间：预警落地后会自动建立一条（一预警一空间）。
+    <p v-if="!visibleSpaces.length && !syncing" class="handling__empty" data-testid="space-empty">
+      {{ warningId ? '这条预警暂无可用的处置空间。' : '还没有处置空间。预警落地后会自动建立处置空间。' }}
     </p>
 
-    <template v-else-if="detail">
+    <template v-else-if="detail && visibleSpaces.some((space) => space.space_id === currentSpaceId)">
       <button v-if="!operatorSeat && tasks.length" type="button" class="handling__seat" data-testid="task-open-seat" @click="emit('request-seat')">
         设置值班席位以处理任务
       </button>

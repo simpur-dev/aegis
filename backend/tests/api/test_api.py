@@ -303,7 +303,11 @@ class TestDrillEndpoint:
 
     async def test_normal_drill_does_not_alert(self, client: httpx.AsyncClient, container: PlatformContainer) -> None:
         container.simulator.scenario = "normal"
-        await client.post("/api/v1/drill/run", json={"scenario": "normal", "ticks": 1})
+        field_readings = [row.model_copy(update={"source": "test-observed"}) for row in surge_readings()]
+        await container.store.telemetry.add(field_readings)
+        response = await client.post("/api/v1/drill/run", json={"scenario": "normal", "ticks": 1})
+        assert response.status_code == 200
+        assert container.store.telemetry.query(limit=100) == field_readings
         response = await client.get("/api/v1/warnings")
         assert response.json()["count"] == 0
 
@@ -352,6 +356,15 @@ class TestWarningAndTaskEndpoints:
         assert unit_ids
         assert (await client.get(f"/api/v1/tasks/{unit_ids[0]}")).status_code == 200
         assert (await client.get("/api/v1/tasks/stu_" + "0" * 16)).status_code == 404
+
+        warning = (await client.get("/api/v1/warnings")).json()["items"][0]
+        for index in range(205):
+            await container.store.chains.add(ChainResult(trace_id=f"after-{index}", event_id=f"after-{index}"))
+        listing = (await client.get("/api/v1/warnings", params={"page": 1, "q": warning["warning_id"]})).raise_for_status().json()
+        assert listing["total"] == 1 and listing["items"][0]["warning_id"] == warning["warning_id"]
+        detail = (await client.get(f"/api/v1/warnings/{warning['warning_id']}/tasks")).raise_for_status().json()
+        assert detail["items"]
+        assert {item["event_id"] for item in detail["items"]} == {warning["event_id"]}
 
     async def test_warning_404(self, client: httpx.AsyncClient) -> None:
         assert (await client.get("/api/v1/warnings/wrn_doesnotexist")).status_code == 404

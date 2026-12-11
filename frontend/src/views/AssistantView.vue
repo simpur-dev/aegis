@@ -23,7 +23,7 @@ defineExpose({ showPendingAlerts })
       <template #actions>
         <span v-if="capabilitiesError" class="assistant-heading__status is-error" role="status" data-testid="caps-state">读不到能力面</span>
         <span v-else-if="capabilities && !llmConfigured" class="assistant-heading__status is-rules" role="status" data-testid="caps-state" title="使用内置规则查询">规则问答</span>
-        <span v-else-if="capabilities" class="assistant-heading__status" role="status" data-testid="caps-state">会话服务就绪</span>
+        <span v-else-if="capabilities" class="assistant-heading__status" role="status" data-testid="caps-state">模型已配置</span>
         <a-button size="small" :loading="capabilitiesLoading" aria-label="刷新助手状态" title="刷新助手状态" data-testid="caps-refresh" @click="load">
           <template #icon><ReloadOutlined aria-hidden="true" /></template>
         </a-button>

@@ -20,7 +20,7 @@ import asyncio
 import logging
 import time
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Protocol
 
 from pydantic import ValidationError
@@ -564,6 +564,11 @@ class HazardStages:
                     intake=intake,
                 )
             verdict = outcome.verdict
+            if verdict is not None and intake == "drill" and not verdict.data_provenance.is_mock:
+                provenance = verdict.data_provenance.model_copy(update={
+                    "data_kind": "mock", "is_mock": True, "disclaimer": "模拟演练数据，仅供演练。",
+                })
+                verdict = replace(verdict, data_provenance=provenance)
             if verdict is None:
                 instrumentation.mark_error(span, "研判未产出定级结论", code="assess_failed")
             elif len(result.degradations) > before:
@@ -599,7 +604,10 @@ class HazardStages:
         intake: str = "telemetry",
     ) -> _AssessOutcome:
         """结论与"这一段是谁答的、双盲走到哪一步"。降级路径的结论来自规则引擎或上报解析腿。"""
-        local = preset_verdict or self._risk_engine.assess(hits, region_code=region)
+        provenance = AssessEvidenceBuilder.provenance(
+            [reading for reading in readings or () if reading.quality_flag == "ok"], None, intake,
+        )
+        local = preset_verdict or self._risk_engine.assess(hits, region_code=region, provenance=provenance)
         fallback_note = "采用上报解析定级" if preset_verdict is not None else "采用规则定级"
         if not self._agent_ready(AgentType.ASSESS, "risk_assess", result, stage="研判"):
             return _AssessOutcome(local, False)
@@ -627,7 +635,7 @@ class HazardStages:
 
         window = self._assess_evidence.window if self._assess_evidence is not None else f"{self._settings.assess_window_minutes}m"
         candidates = self._candidate_hazards(hits)
-        if evidence is not None and self._evidence_exporter is not None and intake != "replay":
+        if evidence is not None and self._evidence_exporter is not None and intake not in {"replay", "drill"}:
             # 校准观测采集是旁路：写盘失败只计数不炸段（导出器自己告警日志）。
             # 挂在 window/candidates 都算完之后——导出行要的就是这次研判真正用的口径。
             await self._evidence_exporter.export(
@@ -1144,6 +1152,7 @@ class HazardStages:
         draft = await self._warning_service.generate(verdict, event_id=result.event_id, trace_id=trace, started_at=started_at)
         record = draft.record
         replay = bool(result.stage_notes.get("data.replay"))
+        drill = bool(result.stage_notes.get("data.drill")) or self._is_drill(readings)
         used_agent = False
         if self._agent_ready(AgentType.EXECUTE, "warn_publish", result, stage="执行"):
             content_ready = self._agent_ready(AgentType.EXECUTE, "warn_content", result, stage="执行")
@@ -1158,7 +1167,7 @@ class HazardStages:
                     "regions": record.region_codes,
                     "audiences": record.audiences,
                     "content": {"zh": record.body_zh, "bo": record.body_bo},
-                    "channels": [] if replay else record.channels,
+                    "channels": [] if replay or drill else record.channels,
                     "historical_replay": replay,
                     # 文案里的数字必须有出处可查：把预警事实的引用交给智能体，
                     # 回收时再拿同一批事实做防幻觉闸（§3.4 护栏）。
@@ -1230,7 +1239,7 @@ class HazardStages:
             result.stage_notes["data.preview"] = {"warning_id": record.warning_id, "title": record.title_zh}
             return record, used_agent
         try:
-            dispatched = await self._publisher.release(record, trace=trace, drill=self._is_drill(readings))
+            dispatched = await self._publisher.release(record, trace=trace, drill=drill)
         except AllChannelsFailedError as exc:
             result.errors.append(f"全部通道失败: {exc.message}")
             return None, used_agent

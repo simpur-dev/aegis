@@ -74,6 +74,9 @@ class RegionRisk(BaseModel):
 
 class RiskSummary(BaseModel):
     items: list[RegionRisk]
+    drill_items: list[RegionRisk]
+    field_regions_assessed: int
+    unverified_regions: int
 
 
 class StationSummary(BaseModel):
@@ -247,32 +250,43 @@ async def _workflows(ctn: PlatformContainer) -> tuple[WorkflowSummary, bool]:
 
 
 async def _risk(ctn: PlatformContainer, region_code: str | None) -> tuple[RiskSummary, bool]:
-    latest: dict[str, RegionRisk] = {}
-    for chain in ctn.store.chains.latest(_RISK_WINDOW):
-        verdict = chain.verdict
-        if verdict is None or not verdict.region_code or verdict.region_code == "未标注区域":
+    latest: dict[str, dict[str, RegionRisk]] = {"field": {}, "drill": {}}
+    unverified: set[str] = set()
+    for run in await ctn.store.recent_risks(region_code=region_code, limit=_RISK_WINDOW):
+        verdict = run["risk"]
+        region = str(verdict.get("region_code") or "")
+        trace = run["trace_id"]
+        scope = run["scope"]
+        if not _REGION_CODE.fullmatch(region) or not _identifier(trace):
             continue
-        if not _REGION_CODE.fullmatch(verdict.region_code) or not _identifier(chain.trace_id):
+        if scope == "unverified":
+            unverified.add(region)
             continue
-        if region_code and verdict.region_code != region_code:
+        if region in latest[scope]:
             continue
-        latest[verdict.region_code] = RegionRisk(
-            region_code=verdict.region_code,
-            hazard_type=verdict.hazard_type,
-            risk_level=verdict.risk_level,
-            confidence=round(verdict.confidence, 4),
-            assessed_at=_text(verdict.assessed_at, 48),
-            is_mock=verdict.data_provenance.is_mock,
-            disclaimer=_text(verdict.data_provenance.disclaimer, 180),
-            degraded=bool(chain.degradations),
-            trace_id=chain.trace_id,
-            warning_id=chain.warning.warning_id if chain.warning and _identifier(chain.warning.warning_id) else None,
+        warning = run["warning_id"]
+        latest[scope][region] = RegionRisk(
+            region_code=region,
+            hazard_type=verdict["hazard_type"],
+            risk_level=verdict["risk_level"],
+            confidence=round(verdict["confidence"], 4),
+            assessed_at=_text(verdict["assessed_at"], 48),
+            is_mock=scope == "drill",
+            disclaimer=_text((verdict.get("data_provenance") or {}).get("disclaimer", ""), 180),
+            degraded=bool(run["degradations"]),
+            trace_id=trace,
+            warning_id=warning if warning and _identifier(warning) else None,
         )
-    items = sorted(
-        (item for item in latest.values() if item.risk_level < RiskLevel.NONE),
-        key=lambda item: (item.risk_level, -item.confidence, item.region_code),
+    items, drill_items = (
+        sorted(
+            (item for item in scope.values() if item.risk_level < RiskLevel.NONE),
+            key=lambda item: (item.risk_level, -item.confidence, item.region_code),
+        )
+        for scope in latest.values()
     )
-    return RiskSummary(items=items), bool(items)
+    return RiskSummary(
+        items=items, drill_items=drill_items, field_regions_assessed=len(latest["field"]), unverified_regions=len(unverified),
+    ), bool(items or drill_items or unverified)
 
 
 def _station_preview(row: dict[str, object]) -> StationSummary | None:
@@ -312,7 +326,7 @@ async def _monitor(ctn: PlatformContainer, scope: Scope) -> tuple[MonitorSummary
     metrics: list[str] = []
     if selected_status != "outside_scope":
         raw_readings, metrics = ctn.store.telemetry.overview_readings(
-            region_code=scope.region_code, station_id=scope.station_id, metric=scope.metric, limit=_STATION_LIMIT
+            region_code=scope.region_code, station_id=scope.station_id, metric=scope.metric, limit=_STATION_LIMIT, field_only=True,
         )
     readings = [
         OverviewReading.from_reading(reading)

@@ -13,22 +13,22 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import api from '@/api/client'
 import { fetchIntegrations } from '@/api/integrations'
-import type { WarningRecord } from '@/api/types'
+import type { TaskUnit, WarningRecord } from '@/api/types'
 import WarningsView from '@/views/WarningsView.vue'
 
 vi.mock('@/api/client', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/api/client')>()
   return {
     ...actual,
-    default: { warnings: vi.fn(), events: vi.fn(), task: vi.fn(), ready: vi.fn() },
+    default: { warnings: vi.fn(), warningPage: vi.fn(), warningTasks: vi.fn(), ready: vi.fn() },
   }
 })
 
 vi.mock('@/api/integrations', () => ({ fetchIntegrations: vi.fn() }))
 
 const mockedWarnings = vi.mocked(api.warnings)
-const mockedEvents = vi.mocked(api.events)
-const mockedTask = vi.mocked(api.task)
+const mockedPage = vi.mocked(api.warningPage)
+const mockedWarningTasks = vi.mocked(api.warningTasks)
 const mockedReady = vi.mocked(api.ready)
 const mockedIntegrations = vi.mocked(fetchIntegrations)
 
@@ -56,8 +56,15 @@ function warning(overrides: Partial<WarningRecord> = {}): WarningRecord {
   } as WarningRecord
 }
 
+function task(id: string): TaskUnit {
+  return { task_unit_id: id, objective: '巡查' + id, sla_seconds: 60, owner_role: '巡护员', created_by: 'plan.test' } as TaskUnit
+}
+
 const STUBS = {
   RouterLink: RouterLinkStub,
+  AlertStack: true,
+  HandlingBar: true,
+  'a-pagination': true,
   'a-card': { name: 'ACard', props: ['title', 'loading', 'size'], template: '<div class="card"><slot /></div>' },
   // 替身必须把列头与 bodyCell 真渲染出来：这一页要验的正是"列头写的什么口径、
   // 单元格里算出的成功数对不对"，替身若是空壳就等于什么都没测。
@@ -101,8 +108,15 @@ beforeEach(() => {
   vi.stubGlobal('message', { error: vi.fn(), success: vi.fn() })
   mockedWarnings.mockResolvedValue({ items: [warning()] } as never)
   mockedIntegrations.mockResolvedValue({ items: [{ name: 'delivery', enabled: true, driver: 'mock', detail: {} }] } as never)
-  mockedEvents.mockResolvedValue({ items: [] } as never)
-  mockedTask.mockResolvedValue(null as never)
+  mockedWarningTasks.mockResolvedValue({ items: [] })
+  mockedPage.mockImplementation(async ({ page, limit, hazard_type, region_code, channel, risk_level }) => {
+    const { items } = await mockedWarnings()
+    const matches = items.filter((row) => (
+      (!hazard_type || row.hazard_type === hazard_type) && (!region_code || row.region_codes.includes(region_code))
+      && (!channel || row.channels.includes(channel)) && (!risk_level || row.risk_level === risk_level)
+    )).sort((a, b) => b.generated_at.localeCompare(a.generated_at))
+    return { items: matches.slice((page - 1) * limit, page * limit), total: matches.length }
+  })
 })
 
 afterEach(() => {
@@ -132,19 +146,20 @@ describe('触达口径要分开报', () => {
 })
 
 describe('详情里的任务单元：取不到与没有是两件事', () => {
-  it('最近链路窗口里找不到这条预警时，明说"无从判断"而不是显示空列表', async () => {
+  it('按预警编号请求任务，接口失败时保留错误提示', async () => {
+    mockedWarningTasks.mockRejectedValue(new Error('台账暂不可读'))
     const wrapper = mountView()
     await flushPromises()
     await wrapper.find('[data-testid="cell-action"] .button').trigger('click')
     await flushPromises()
     const notice = wrapper.find('[data-testid="tasks-notice"]')
     expect(notice.exists()).toBe(true)
-    expect(notice.text()).toContain('无从判断')
+    expect(mockedWarningTasks).toHaveBeenCalledWith('wrn_1', expect.any(AbortSignal))
+    expect(notice.text()).toContain('台账暂不可读')
     expect(wrapper.find('[data-testid="tasks-empty"]').exists()).toBe(false)
   })
 
-  it('链路确实在窗口内、但没产出任务单元时，才说"没有产出"', async () => {
-    mockedEvents.mockResolvedValue({ items: [{ warning_id: 'wrn_1', task_units: [] }] } as never)
+  it('任务接口返回空数组时才显示没有产出', async () => {
     const wrapper = mountView()
     await flushPromises()
     await wrapper.find('[data-testid="cell-action"] .button').trigger('click')
@@ -153,20 +168,19 @@ describe('详情里的任务单元：取不到与没有是两件事', () => {
     expect(wrapper.find('[data-testid="tasks-empty"]').text()).toContain('没有产出任务单元')
   })
 
-  it('部分任务单元取不回来时说明缺几个，不静默少列', async () => {
-    mockedEvents.mockResolvedValue({ items: [{ warning_id: 'wrn_1', task_units: ['stu_1', 'stu_2'] }] } as never)
-    mockedTask.mockImplementation((async (id: string) => (id === 'stu_1' ? { task_unit_id: 'stu_1', objective: '转移' } : null)) as never)
+  it('显示批量返回的关联任务', async () => {
+    mockedWarningTasks.mockResolvedValue({ items: [task('stu_1'), task('stu_2')] })
     const wrapper = mountView()
     await flushPromises()
     await wrapper.find('[data-testid="cell-action"] .button').trigger('click')
     await flushPromises()
-    expect(wrapper.find('[data-testid="tasks-notice"]').text()).toContain('1 个取不回来')
+    expect(wrapper.find('.drawer').text()).toContain('stu_1')
+    expect(wrapper.find('.drawer').text()).toContain('stu_2')
   })
 })
 
 describe('详情抽屉里的时间一律 UTC+8', () => {
   it('发布时刻与回执时刻不给裸 ISO（表格里改过，抽屉里是同一件事的另一半）', async () => {
-    mockedEvents.mockResolvedValue({ items: [{ warning_id: 'wrn_1', task_units: [] }] } as never)
     const wrapper = mountView()
     await flushPromises()
     await wrapper.find('[data-testid="cell-action"] .button').trigger('click')
@@ -178,7 +192,6 @@ describe('详情抽屉里的时间一律 UTC+8', () => {
   })
 
   it('没有回执的通道写"无回执"，不留一个空格让人以为渲染坏了', async () => {
-    mockedEvents.mockResolvedValue({ items: [{ warning_id: 'wrn_1', task_units: [] }] } as never)
     const wrapper = mountView()
     await flushPromises()
     await wrapper.find('[data-testid="cell-action"] .button').trigger('click')
@@ -203,13 +216,6 @@ describe('列表要会自己更新', () => {
   })
 })
 
-/**
- * 真机量到的一条（`.tmp-verify/warnings-detail-race.mjs`，把第一趟 /api/v1/events 人为拖 2.5 秒）：
- * 先点 A（它那条不在链路窗口里），500ms 后点 B（B 的链路真有 4 个任务单元）。
- * B 的表正常列出来了，可 A 迟到的那句也贴了上来——抽屉里同时写着
- * "最近 200 条链路里没有这条预警的执行记录"和 4 行任务单元，自相矛盾，
- * 而且那句是对 B 的一个谎：值班员会以为这条预警没派任务。
- */
 describe('点开另一条预警时，迟到的回查不许写在新的那条上', () => {
   function twoWarnings() {
     mockedWarnings.mockResolvedValue({
@@ -217,20 +223,14 @@ describe('点开另一条预警时，迟到的回查不许写在新的那条上'
     } as never)
   }
 
-  it('A 的回查慢了一步、抽屉已换成 B：B 不该带上 A 那句"无从判断"', async () => {
+  it('A 请求迟到时，继续显示 B 的任务', async () => {
     twoWarnings()
     let release: (value: unknown) => void = () => {}
     const stalled = new Promise((resolve) => {
       release = resolve
     })
-    let calls = 0
-    mockedEvents.mockImplementation((() => {
-      calls += 1
-      return calls === 1 ? stalled : Promise.resolve({ items: [{ warning_id: 'wrn_2', task_units: ['stu_a', 'stu_b'] }] })
-    }) as never)
-    mockedTask.mockImplementation(
-      (async (id: string) => ({ task_unit_id: id, objective: '巡查' + id, sla_seconds: 60, owner_role: '巡护员', created_by: 'plan.mock' })) as never,
-    )
+    mockedWarningTasks.mockImplementation(((id: string) => id === 'wrn_1'
+      ? stalled : Promise.resolve({ items: [task('stu_a'), task('stu_b')] })) as never)
     const wrapper = mountView()
     await flushPromises()
     const buttons = wrapper.findAll('[data-testid="cell-action"] .button')
@@ -242,14 +242,14 @@ describe('点开另一条预警时，迟到的回查不许写在新的那条上'
 
     release({ items: [] })
     await flushPromises()
-    expect(wrapper.find('[data-testid="tasks-notice"]').exists(), 'A 那句"没有执行记录"不该贴到 B 的抽屉上').toBe(false)
-    expect(wrapper.text()).not.toContain('无从判断')
+    expect(wrapper.find('[data-testid="tasks-notice"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('巡查stu_a')
   })
 
   it('A 的迟到响应不许把 B 判成"没有产出任务单元"，B 自己回来才轮到说这句话', async () => {
     twoWarnings()
     const gates: Array<{ promise: Promise<unknown>; resolve: (value: unknown) => void }> = []
-    mockedEvents.mockImplementation((() => {
+    mockedWarningTasks.mockImplementation((() => {
       let resolve: ((value: unknown) => void) | null = null
       const promise = new Promise<unknown>((r) => {
         resolve = r
@@ -270,49 +270,9 @@ describe('点开另一条预警时，迟到的回查不许写在新的那条上'
     expect(wrapper.find('[data-testid="tasks-notice"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="tasks-empty"]').exists(), 'B 那一趟还在路上，不能被 A 的迟到响应判完结').toBe(false)
 
-    gates[1].resolve({ items: [{ warning_id: 'wrn_2', task_units: [] }] })
+    gates[1].resolve({ items: [] })
     await flushPromises()
     expect(wrapper.find('[data-testid="tasks-empty"]').text()).toContain('没有产出任务单元')
-  })
-})
-
-describe('点开另一条预警时，迟到的任务单元回查也不许盖上来', () => {
-  it('A 的任务单元取得慢、抽屉已换成 B：A 那一串不许替换掉 B 的表', async () => {
-    mockedWarnings.mockResolvedValue({
-      items: [
-        warning(),
-        warning({ warning_id: 'wrn_2', event_id: 'evt_2', trace_id: 'trc_2', title_zh: '西藏滑坡预警（橙色）' }),
-      ],
-    } as never)
-    mockedEvents.mockImplementation(
-      ((async () => ({
-        items: [
-          { warning_id: 'wrn_1', task_units: ['stu_a1', 'stu_a2'] },
-          { warning_id: 'wrn_2', task_units: ['stu_b1'] },
-        ],
-      })) as never),
-    )
-    let releaseTasks: (value: unknown) => void = () => {}
-    const slow = new Promise((resolve) => {
-      releaseTasks = resolve
-    })
-    mockedTask.mockImplementation(((id: string) => {
-      if (id.startsWith('stu_a')) return slow
-      return Promise.resolve({ task_unit_id: id, objective: '巡查' + id, sla_seconds: 60, owner_role: '巡护员', created_by: 'plan.mock' })
-    }) as never)
-    const wrapper = mountView()
-    await flushPromises()
-    const buttons = wrapper.findAll('[data-testid="cell-action"] .button')
-    await buttons[0].trigger('click')
-    await buttons[1].trigger('click')
-    await flushPromises()
-    expect(wrapper.text()).toContain('巡查stu_b1')
-
-    releaseTasks({ task_unit_id: 'stu_a1', objective: '巡查stu_a1', sla_seconds: 60, owner_role: '巡护员', created_by: 'plan.mock' })
-    await flushPromises()
-    const drawer = wrapper.find('.drawer').text()
-    expect(drawer, 'A 那两条迟到落地也不能把 B 的表换掉').not.toContain('巡查stu_a1')
-    expect(drawer).toContain('巡查stu_b1')
   })
 })
 
@@ -334,7 +294,7 @@ describe('刚发布的预警不许被压到最后一页', () => {
     } as never)
   }
 
-  it('列表自己按时间倒序排，不依赖后端给的顺序', async () => {
+  it('展示服务端分页的时间顺序', async () => {
     threeWarnings()
     const wrapper = mountView()
     await flushPromises()
@@ -375,7 +335,7 @@ describe('空表要说人话也要说下一步', () => {
 })
 
 it('详情回查失败时保留预警并说明任务列表无法读取', async () => {
-  mockedEvents.mockRejectedValue(new Error('接口暂时不可达'))
+  mockedWarningTasks.mockRejectedValue(new Error('接口暂时不可达'))
   const wrapper = mountView()
   await flushPromises()
   await wrapper.find('.warning-title-link').trigger('click')
@@ -401,8 +361,7 @@ describe('抽屉里要能读到助手指名要的那个标识', () => {
   })
 
   it('任务单元表带任务标识列：助手「查询任务单元」缺参数时指的就是这里', async () => {
-    mockedEvents.mockResolvedValue({ items: [{ warning_id: 'wrn_1', task_units: ['stu_a1'] }] } as never)
-    mockedTask.mockResolvedValue({ task_unit_id: 'stu_a1', objective: '巡查', sla_seconds: 60, owner_role: '巡护员', created_by: 'plan.mock' } as never)
+    mockedWarningTasks.mockResolvedValue({ items: [task('stu_a1')] })
     const wrapper = mountView()
     await flushPromises()
     await wrapper.find('[data-testid="cell-action"] .button').trigger('click')
@@ -482,10 +441,11 @@ describe('告警概览与查询', () => {
     await flushPromises()
     await wrapper.findAll('.warning-hazard-list button').find((button) => button.text().includes('滑坡'))!.trigger('click')
     await wrapper.get('[data-testid="warning-region"]').setValue('540221')
-    expect(wrapper.findAll('.warning-title-link').map((link) => link.text())).toEqual(['乙区滑坡预警'])
+    await vi.waitFor(() => expect(wrapper.findAll('.warning-title-link').map((link) => link.text())).toEqual(['乙区滑坡预警']))
+    expect(mockedPage).toHaveBeenLastCalledWith(expect.objectContaining({ hazard_type: 'landslide', region_code: '540221', page: 1 }), expect.any(AbortSignal))
     await wrapper.get('[data-testid="warning-channel"]').setValue('sms')
-    expect(wrapper.get('[data-testid="warnings-empty"]').text()).toContain('未找到符合条件的预警')
+    await vi.waitFor(() => expect(wrapper.get('[data-testid="warnings-empty"]').text()).toContain('未找到符合条件的预警'))
     await wrapper.get('.warning-reset').trigger('click')
-    expect(wrapper.findAll('.warning-title-link')).toHaveLength(3)
+    await vi.waitFor(() => expect(wrapper.findAll('.warning-title-link')).toHaveLength(3))
   })
 })

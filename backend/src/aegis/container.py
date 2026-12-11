@@ -10,6 +10,7 @@ import asyncio
 import logging
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
+from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
 from aegis.agents.agentkit import AgentKit
@@ -22,7 +23,7 @@ from aegis.bus.gateway import AgentGateway
 from aegis.bus.registry import AgentRegistry
 from aegis.bus.transport import BusTransport
 from aegis.config import Settings, get_settings
-from aegis.connectors.base import DataSource, IngestService
+from aegis.connectors.base import DataSource, IngestReport, IngestService
 from aegis.connectors.mqtt import MqttSource
 from aegis.connectors.precip_daily import PrecipDailySource
 from aegis.connectors.precip_hourly import PrecipHourlySource
@@ -33,6 +34,7 @@ from aegis.contracts import ContractRegistry
 from aegis.domain.chain import ChainResult
 from aegis.domain.enums import Channel
 from aegis.domain.messages import AgentMessage, TelemetryReading, new_trace_id, parse_iso, utc_now
+from aegis.domain.provenance import is_field_observation_source
 from aegis.integrations import (
     AnalyticsRecorder,
     AssembledEvidence,
@@ -610,6 +612,36 @@ class PlatformContainer:
     def add_source(self, source: DataSource) -> None:
         self.ingest.add_source(source)
 
+    async def run_drill(self, *, scenario: str, ticks: int, region_code: str | None) -> dict[str, Any]:
+        """Run an isolated drill batch for both the HTTP and assistant entry points."""
+        if self.simulator is None:
+            raise RuntimeError("模拟器未启用")
+        simulator = HazardScenarioSimulator(scenario=scenario, seed=42)
+        end_at = utc_now()
+        interval = timedelta(seconds=self.settings.simulator_interval_seconds)
+        grouped: dict[str, list[TelemetryReading]] = {}
+        rounds: list[IngestReport] = []
+        for offset in reversed(range(ticks)):
+            readings = [
+                row for row in simulator.collect_at(end_at - offset * interval)
+                if region_code is None or row.region_code == region_code
+            ]
+            rounds.append(IngestReport(readings=len(readings), sources_ok=["drill_one_shot"]))
+            for reading in readings:
+                grouped.setdefault(reading.region_code, []).append(reading)
+        results = await self.chain.process_many(grouped, intake="drill")
+        return {
+            "ingest": IngestReport(readings=sum(row.readings for row in rounds), sources_ok=["drill_one_shot"]).as_dict(),
+            "rounds": [row.as_dict() for row in rounds],
+            "regions": len(grouped),
+            "chains": [
+                row.as_dict() if isinstance(row, ChainResult)
+                else {"ok": False, "errors": [f"链路异常: {row}"], "degradations": [], "stages": []}
+                for row in results
+            ],
+            **({"note": "本轮无可用读数"} if not grouped else {}),
+        }
+
     def integration_status(self) -> list[IntegrationState]:
         """可选子系统的当前事实：没启用、已启用、或启用了但降级，三者必须可区分。
 
@@ -951,7 +983,7 @@ def create_container(
         grouped: dict[str, list[TelemetryReading]] = {}
         moment = utc_now()
         for reading in readings:
-            if reading.source in {"precip_daily", "precip_hourly"} or reading.source.startswith("simulator"):
+            if not is_field_observation_source(reading.source):
                 continue
             age = (moment - parse_iso(reading.observed_at)).total_seconds()
             if -60 <= age <= cfg.assess_window_minutes * 60:
@@ -1124,7 +1156,6 @@ def create_container(
                 gateway=gateway,
                 knowledge=knowledge,
                 simulator=simulator,
-                ingest=ingest,
                 settings=cfg,
                 publisher=publisher,
                 collab=collab,
@@ -1150,7 +1181,6 @@ def _build_assistant_registry(
     gateway: AgentGateway,
     knowledge: KnowledgeProvider | None,
     simulator: HazardScenarioSimulator | None,
-    ingest: IngestService,
     settings: Settings,
     publisher: WarningPublisher,
     collab: CollabService,
@@ -1158,7 +1188,7 @@ def _build_assistant_registry(
 ) -> ActionRegistry:
     """把平台既有服务装配成助手动作：每个动作只拿到它需要的那一个依赖。
 
-    读侧直接取内存读视图，演练复用 `IngestService`，上报复用 `ReportIntake.submit`。
+    读侧直接取内存读视图，演练和上报复用各自的业务入口。
     所以助手嘴上说的等级、数字与大屏上的必然同源（架构铁律 4）。
     """
 
@@ -1174,22 +1204,8 @@ def _build_assistant_registry(
         return [match.planning_brief() for match in matches]
 
     async def run_drill(*, scenario: str = "surge", ticks: int = 2, region_code: str | None = None) -> dict[str, Any]:
-        """对话里的演练入口：轮次上限压在 5；模拟器缺席由动作自己报不可用。"""
-        if simulator is None:
-            raise RuntimeError("模拟器未启用（AEGIS_SIMULATOR_ENABLED=false），演练腿不可用")
-        simulator.scenario = "normal" if scenario == "normal" else "surge"
-        rounds = [(await ingest.ingest_once()).as_dict() for _ in range(max(1, min(int(ticks), 5)))]
-        grouped: dict[str, list[TelemetryReading]] = {}
-        for reading in store.telemetry.query(region_code=region_code or None, limit=1_000):
-            grouped.setdefault(reading.region_code, []).append(reading)
-        results = await container.chain.process_many(grouped)
-        chains = [
-            row.as_dict()
-            if isinstance(row, ChainResult)
-            else {"ok": False, "errors": [f"链路异常: {row}"], "degradations": [], "stages": []}
-            for row in results
-        ]
-        return {"ingest": rounds, "regions": len(grouped), "chains": chains}
+        result = await container.run_drill(scenario=scenario, ticks=ticks, region_code=region_code)
+        return {"ingest": result["rounds"], "regions": result["regions"], "chains": result["chains"]}
 
     actions: list[Action] = [
         WarningList(store.warnings),

@@ -145,11 +145,13 @@ class WorkflowChain:
             board.result.stage_notes["data.inputs"] = [
                 {"dataset_id": "reports", "version": "runtime", "batch_id": board.result.event_id},
             ]
-        elif readings and intake == "telemetry":
-            kind = "drills" if all(r.source == "simulator" for r in readings) else "telemetry"
+        elif readings and intake in {"telemetry", "drill"}:
+            kind = "drills" if intake == "drill" or all(r.source == "simulator" for r in readings) else "telemetry"
             board.result.stage_notes["data.inputs"] = [{"dataset_id": kind, "version": "runtime"}]
         if intake == "replay":
             board.result.stage_notes["data.replay"] = True
+        elif intake == "drill":
+            board.result.stage_notes["data.drill"] = True
 
         async def body() -> ChainResult:
             detail: dict[str, Any] = {}
@@ -168,7 +170,7 @@ class WorkflowChain:
         return await run_under_root(trace, body, region=region, reading_count=len(readings), intake=intake)
 
     async def process_many(
-        self, grouped: dict[str, list[TelemetryReading]], *, batch_id: str | None = None
+        self, grouped: dict[str, list[TelemetryReading]], *, batch_id: str | None = None, intake: str = "telemetry"
     ) -> list[ChainResult | BaseException]:
         """多区域并发：一区域一个实例、一盘，互不阻塞（与固定顺序版同语义）。
 
@@ -182,9 +184,12 @@ class WorkflowChain:
                 self.process(
                     readings,
                     region_code=region,
+                    intake=intake,
                     data_inputs=[
                         {
-                            "dataset_id": "drills" if readings and all(r.source == "simulator" for r in readings) else "telemetry",
+                            "dataset_id": "drills"
+                            if intake == "drill" or (readings and all(r.source == "simulator" for r in readings))
+                            else "telemetry",
                             "version": "runtime",
                             "batch_id": batch_id,
                         },

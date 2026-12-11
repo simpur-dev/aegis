@@ -64,7 +64,7 @@ const inboxOpened = ref<InboxSection | null>(rememberedNavigation?.inboxOpen ?? 
 const inboxRefresh = ref(0)
 const manualRefresh = ref(0)
 const mapMounted = computed(() => mapOpened.value || (desktop.value && mapWarmed.value))
-const mapLink = computed(() => ({ name: 'map', query: { view: 'tibet', ...route.query } }))
+const mapLink = computed(() => ({ name: 'map', query: { view: 'tibet', basemap: 'amap', style: 'satellite', ...route.query } }))
 const monitorRegion = ref('')
 let viewportFrame: number | undefined
 let savedScrollFrame: number | undefined
@@ -373,7 +373,7 @@ onBeforeUnmount(() => {
         aria-labelledby="overview-inbox-title" :aria-busy="inboxLoading">
         <header class="overview-card__head">
           <h2 id="overview-inbox-title">{{ inboxOpened === 'alerts' ? '待确认告警' : '待核签工单明细' }}</h2>
-          <RouterLink class="overview-follow" :to="inboxOpened === 'alerts' ? '/assistant' : '/workflow'">
+          <RouterLink class="overview-follow" :to="inboxOpened === 'alerts' ? '/warnings#handling' : '/workflow'">
             {{ inboxOpened === 'alerts' ? '前往告警处置' : '前往流程编排' }} <ArrowRightOutlined aria-hidden="true" />
           </RouterLink>
         </header>
@@ -386,14 +386,17 @@ onBeforeUnmount(() => {
           {{ inboxTotal ? '当前明细尚未同步，可前往处理页查看。' : inboxOpened === 'alerts' ? '暂无待确认的红橙告警。' : '暂无待核签工单。' }}
         </p>
         <ul v-if="inboxOpened === 'alerts' && alertRows.length" class="overview-inbox-rows" aria-label="待确认告警列表">
-          <li v-for="alert in alertRows" :key="alert.alert_id" class="overview-inbox-row">
-            <div>
-              <strong>{{ alert.title || warningTitles.get(alert.warning_id) || '区划 ' + alert.region_code + ' 告警' }}</strong>
-              <small>{{ alert.region_code }}<template v-if="alert.drill"> · 演练</template> · <time :datetime="alert.created_at" title="北京时间（UTC+8）">{{ formatOperatingTime(alert.created_at) }}</time></small>
-            </div>
-            <span class="overview-inbox-severity" :style="{ color: 'var(--aeg-risk-text-' + alert.level + ')' }">
-              {{ alert.level === 1 ? '红色' : '橙色' }}
-            </span>
+          <li v-for="alert in alertRows" :key="alert.alert_id">
+            <RouterLink class="overview-inbox-row overview-inbox-row--link"
+              :to="{ path: '/warnings', hash: '#handling', query: { warning: alert.warning_id } }">
+              <div>
+                <strong>{{ alert.title || warningTitles.get(alert.warning_id) || '区划 ' + alert.region_code + ' 告警' }}</strong>
+                <small>{{ alert.region_code }}<template v-if="alert.drill"> · 演练</template> · <time :datetime="alert.created_at" title="北京时间（UTC+8）">{{ formatOperatingTime(alert.created_at) }}</time></small>
+              </div>
+              <span class="overview-inbox-severity" :style="{ color: 'var(--aeg-risk-text-' + alert.level + ')' }">
+                {{ alert.level === 1 ? '红色' : '橙色' }}
+              </span>
+            </RouterLink>
           </li>
         </ul>
         <ul v-if="inboxOpened === 'workflows' && waitingRows.length" class="overview-inbox-rows" aria-label="待核签工单列表">
@@ -419,7 +422,7 @@ onBeforeUnmount(() => {
         <header class="overview-card__head">
           <div>
             <h2 id="risk-map-title"><AimOutlined aria-hidden="true" /> 区域风险地图</h2>
-            <p>最近 {{ navigation?.scope.risk_window ?? 20 }} 条处置链的研判结果</p>
+            <p>现场研判 · 最近 {{ navigation?.scope.risk_window ?? 20 }} 条链路</p>
           </div>
           <RouterLink class="overview-action" :to="mapLink"><ExpandOutlined aria-hidden="true" /> 全屏查看</RouterLink>
         </header>
@@ -450,7 +453,7 @@ onBeforeUnmount(() => {
                 {{ item.label }}<span v-if="item.id === 'region' && risk?.data" class="overview-tab-count"> {{ regions.length }}</span>
               </button>
             </div>
-            <span v-if="risk?.as_of" class="overview-muted" data-testid="dashboard-updated">研判 {{ statusText(risk) }} · UTC+8</span>
+            <span v-if="risk?.as_of && risk.data?.field_regions_assessed !== 0" class="overview-muted" data-testid="dashboard-updated">研判 {{ statusText(risk) }} · UTC+8</span>
           </header>
 
           <ul v-if="panel === 'region' && regions.length" class="overview-list" aria-label="区域风险">
@@ -486,12 +489,24 @@ onBeforeUnmount(() => {
             :class="{ 'overview-empty--region-count': panel === 'region' && risk?.data && risk.status !== 'unavailable' && !requestFailed }"
             :data-testid="panel === 'region' && (risk?.status === 'unavailable' || requestFailed) ? 'dashboard-error' : undefined">
             {{ panel === 'region'
-              ? (risk?.data ? '近期尚无风险区划' : statusText(risk))
+              ? (risk?.data ? (risk.data.field_regions_assessed ? '近期现场研判未标记风险区划' : '近期没有现场研判记录') : statusText(risk))
               : panel === 'station'
                 ? (monitor?.data ? '当前没有监测站点' : statusText(monitor))
                 : (warnings?.data ? '当前没有预警记录' : statusText(warnings)) }}
           </p>
           <p v-if="panel === 'region' && regions.length && (risk?.status === 'unavailable' || requestFailed)" class="overview-empty" role="status" data-testid="dashboard-error">研判更新暂停，显示上次读取结果。</p>
+          <p v-if="panel === 'region' && risk?.data?.unverified_regions" class="overview-empty">
+            {{ risk.data.unverified_regions }} 个区划的历史研判缺少来源凭证。
+          </p>
+          <details v-if="panel === 'region' && risk?.data?.drill_items?.length" class="overview-drill-risks">
+            <summary>演练研判 · {{ risk.data.drill_items.length }} 个区划</summary>
+            <ul class="overview-list" aria-label="演练风险">
+              <li v-for="row in risk.data.drill_items" :key="row.region_code" class="overview-drill-risk">
+                <span>{{ row.region_name || row.region_code }} · {{ HAZARD_LABELS[row.hazard_type] }}</span>
+                <b class="overview-severity" :style="{ color: 'var(--aeg-risk-text-' + row.risk_level + ')' }">{{ RISK_LABELS[row.risk_level] }}</b>
+              </li>
+            </ul>
+          </details>
           <p v-if="panel === 'station' && monitor?.data?.unlocated_count" class="overview-empty">有 {{ monitor.data.unlocated_count }} 个站点缺少地图坐标。</p>
           <p v-if="panel === 'station' && monitor?.data?.stations_truncated" class="overview-empty">此处显示站点摘要，完整读数见现场监测。</p>
           <p v-if="panel === 'warning' && warnings?.data?.truncated" class="overview-empty">此处显示近期预警摘要。</p>
@@ -564,6 +579,9 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.overview-drill-risks { margin: 0 12px 12px; color: var(--aeg-color-text-secondary); }
+.overview-drill-risks summary { cursor: pointer; padding: 8px 0; }
+.overview-drill-risk { display: flex; justify-content: space-between; gap: 8px; padding: 8px 0; }
 .dashboard {
   display: grid;
   min-width: 0;

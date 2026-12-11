@@ -51,6 +51,7 @@ def _reading(
         observed_at=observed_at,
         ingested_at=ingested_at,
         quality_flag=quality_flag,
+        source="test-observed",
     )
 
 
@@ -76,6 +77,7 @@ async def test_overview_uses_observed_and_ingested_order_and_keeps_station_catal
             _reading("registered", "2026-01-02T01:00:00Z", 0, ingested_at="2026-01-02T11:00:00Z"),
             _reading("registered", "2026-01-02T00:50:00Z", 99, ingested_at="2026-01-02T12:00:00Z"),
             _reading("registered", "bad-time", 88),
+            _reading("registered", "2026-01-02T01:05:00Z", 99).model_copy(update={"source": "simulator"}),
             _reading("unlocated", "2026-01-02T01:01:00Z", 0, quality_flag="missing"),
             _reading("unlocated", "2026-01-02T01:02:00Z", 18, metric="river_level"),
             _reading("elsewhere", "2026-01-02T01:02:00Z", 55, region_code="540221"),
@@ -180,9 +182,39 @@ async def test_overview_latest_risk_and_sections_degrade_independently(
     assert alerts["as_of"] is None
     assert alerts["data"] is None
     assert body["map"]["data"]["warnings"]["data"]["items"][0]["warning_id"] == warning.warning_id
-    (risk,) = body["risk"]["data"]["items"]
+    assert body["risk"]["data"]["items"] == []
+    (risk,) = body["risk"]["data"]["drill_items"]
     assert (risk["region_code"], risk["risk_level"], risk["confidence"]) == ("540121", 2, 0.7312)
     assert (risk["warning_id"], risk["is_mock"], risk["degraded"], risk["disclaimer"]) == (warning.warning_id, True, True, "演练")
+
+
+async def test_drill_window_cannot_replace_or_evict_field_risk(client: httpx.AsyncClient, container: PlatformContainer) -> None:
+    for index in range(26):
+        is_drill = index > 0
+        await container.store.chains.add(ChainResult(
+            trace_id=f"trace-{index}",
+            event_id=f"event-{index}",
+            verdict=RiskVerdict(
+                hazard_type=HazardType.DEBRIS_FLOW,
+                region_code="540121",
+                risk_level=RiskLevel.NONE if is_drill else RiskLevel.RED,
+                confidence=0.8,
+                rationale="test",
+                data_provenance=DataProvenance(data_kind="mock" if is_drill else "observed", is_mock=is_drill),
+            ),
+        ))
+    await container.store.chains.add(ChainResult(
+        trace_id="legacy-unknown",
+        event_id="legacy-event",
+        verdict=RiskVerdict(
+            hazard_type=HazardType.DEBRIS_FLOW, region_code="540121",
+            risk_level=RiskLevel.NONE, confidence=0.8, rationale="legacy",
+        ),
+    ))
+    result = (await client.get("/api/v1/overview")).raise_for_status().json()["risk"]["data"]
+    assert [row["trace_id"] for row in result["items"]] == ["trace-0"]
+    assert result["drill_items"] == []
+    assert result["unverified_regions"] == 1
 
 
 async def test_overview_caps_large_rows_and_preserves_exact_delivery_totals(
@@ -211,7 +243,7 @@ async def test_overview_caps_large_rows_and_preserves_exact_delivery_totals(
                     risk_level=RiskLevel.RED,
                     confidence=0.8,
                     rationale=long_text,
-                    data_provenance=DataProvenance(is_mock=True, disclaimer=long_text[:500]),
+                    data_provenance=DataProvenance(data_kind="observed", is_mock=False, disclaimer=long_text[:500]),
                 ),
             )
         )

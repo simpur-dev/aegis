@@ -10,8 +10,18 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 
 from aegis.api.deps import get_container
 from aegis.container import PlatformContainer
+from aegis.domain.enums import HazardType, RiskLevel
+from aegis.domain.messages import WarningRecord
 from aegis.persistence.accuracy import label_lookup_port
 from aegis.services.memory.review_queue import case_ids, pending_items
+from aegis.storage.store import WarningFilter
+
+
+async def _warning(ctn: PlatformContainer, warning_id: str) -> WarningRecord:
+    record = ctn.store.warnings.get(warning_id) or await ctn.store.load_warning(warning_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="预警不存在")
+    return record
 
 
 def build_router() -> APIRouter:
@@ -50,17 +60,30 @@ def build_router() -> APIRouter:
     async def list_warnings(
         ctn: PlatformContainer = Depends(get_container),
         limit: int = Query(default=50, ge=1, le=1_000),
-        region_code: str | None = None,
+        region_code: str | None = Query(default=None, pattern=r"^[0-9A-Z]{6,24}$"),
+        page: int | None = Query(default=None, ge=1, le=100_000),
+        hazard_type: HazardType | None = None,
+        risk_level: RiskLevel | None = None,
+        channel: str | None = Query(default=None, min_length=1, max_length=64),
+        q: str = Query(default="", max_length=120),
     ) -> dict[str, Any]:
+        if page is not None or hazard_type is not None or risk_level is not None or channel or q.strip():
+            filters = WarningFilter(region_code, hazard_type.value if hazard_type else None, risk_level, channel, q.strip())
+            page = page or 1
+            rows, total = await ctn.store.search_warnings(filters, limit=limit, offset=(page - 1) * limit)
+            return {"count": len(rows), "total": total, "page": page, "items": [row.model_dump() for row in rows]}
         rows = ctn.store.warnings.list(limit=limit, region_code=region_code)
         return {"count": len(rows), "items": [r.model_dump() for r in rows]}
 
     @router.get("/api/v1/warnings/{warning_id}", tags=["warning"])
     async def get_warning(warning_id: str, ctn: PlatformContainer = Depends(get_container)) -> dict[str, Any]:
-        record = ctn.store.warnings.get(warning_id)
-        if record is None:
-            raise HTTPException(status_code=404, detail="预警不存在")
-        return record.model_dump()
+        return (await _warning(ctn, warning_id)).model_dump()
+
+    @router.get("/api/v1/warnings/{warning_id}/tasks", tags=["warning", "task"])
+    async def warning_tasks(warning_id: str, ctn: PlatformContainer = Depends(get_container)) -> dict[str, Any]:
+        record = await _warning(ctn, warning_id)
+        tasks = await ctn.store.load_tasks_by_event(record.event_id)
+        return {"event_id": record.event_id, "items": [task.model_dump() for task in tasks]}
 
     @router.get("/api/v1/tasks/{task_unit_id}", tags=["task"])
     async def get_task(task_unit_id: str, ctn: PlatformContainer = Depends(get_container)) -> dict[str, Any]:

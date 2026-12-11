@@ -33,7 +33,7 @@ from typing import Any
 from aegis.domain.assess import AssessEvidence, FactorObservation, HistoricalReference, UnmappedMetric
 from aegis.domain.factors import factor_physical_bound, factor_unit, factor_valid_range
 from aegis.domain.messages import TelemetryReading, TriggerHit, now_iso, parse_iso
-from aegis.domain.provenance import DataKind, DataProvenance
+from aegis.domain.provenance import DataKind, DataProvenance, is_field_observation_source
 from aegis.domain.site import SiteProfile
 from aegis.storage.store import StoreProtocol
 
@@ -196,7 +196,10 @@ class AssessEvidenceBuilder:
         profile = await self._store.get_site_profile(region) if self._store is not None else None
         if profile is not None and not self._allow_research_profiles:
             profile = profile.operational_view()
-        raw, store_capped = self._collect(region, readings or (), since, moment, include_store=intake != "replay")
+        field_only = intake == "telemetry" and bool(readings) and all(is_field_observation_source(r.source) for r in readings or ())
+        raw, store_capped = self._collect(
+            region, readings or (), since, moment, include_store=intake not in {"replay", "drill"}, field_only=field_only,
+        )
         notes: list[str] = []
         historical = []
         if self._historical_lookup is not None:
@@ -286,7 +289,7 @@ class AssessEvidenceBuilder:
         if not finite and not observations:
             notes.append("窗口内没有可用的 ok 遥测，也未配置站点画像：证据为空")
 
-        provenance = self._provenance(finite, profile, intake)
+        provenance = self.provenance(finite, profile, intake)
         truncated = store_capped
         if store_capped:
             notes.append(f"窗口内库存读数超过 {_STORE_READ_LIMIT} 条上限，库读只取最新的 {_STORE_READ_LIMIT} 条")
@@ -323,6 +326,7 @@ class AssessEvidenceBuilder:
         until: datetime,
         *,
         include_store: bool = True,
+        field_only: bool = False,
     ) -> tuple[list[TelemetryReading], bool]:
         """板面读数优先于库读视图；按 (station_id, metric, observed_at) 去重后再验窗口。
 
@@ -344,7 +348,8 @@ class AssessEvidenceBuilder:
             if store_capped:
                 stored = stored[-_STORE_READ_LIMIT:]
             for reading in stored:
-                merged.setdefault((reading.station_id, reading.metric, reading.observed_at), reading)
+                if not field_only or is_field_observation_source(reading.source):
+                    merged.setdefault((reading.station_id, reading.metric, reading.observed_at), reading)
         in_window: list[TelemetryReading] = []
         for reading in merged.values():
             try:
@@ -492,7 +497,7 @@ class AssessEvidenceBuilder:
     # ---------- 出处与上限 ----------
 
     @staticmethod
-    def _provenance(readings: list[TelemetryReading], profile: SiteProfile | None, intake: str) -> DataProvenance:
+    def provenance(readings: list[TelemetryReading], profile: SiteProfile | None, intake: str) -> DataProvenance:
         telemetry_sources = sorted({reading.source for reading in readings})
         site_sources = sorted({f"site_profile:{attribute.source}" for attribute in profile.attributes}) if profile else []
         sources = [f"platform.telemetry:{source}" for source in telemetry_sources] + site_sources
@@ -507,7 +512,7 @@ class AssessEvidenceBuilder:
             elif simulated:
                 kind = "mock"
             else:
-                kind = "observed"
+                kind = "derived" if intake == "replay" else "observed"
         elif intake == "report":
             kind = "reported"
         elif profile is not None:

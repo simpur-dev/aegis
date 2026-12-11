@@ -439,8 +439,12 @@ const selectedId = ref<string | null>(null)
 const focusNote = ref('')
 let mapReadySent = false
 const overviewMonitor = computed(() => props.snapshot?.monitor.data)
-const overviewWarningRows = computed(() => props.snapshot?.warnings.data?.items)
 const overviewRiskRows = computed(() => props.snapshot?.risk.data?.items)
+const overviewWarningRows = computed(() => {
+  const fieldWarnings = new Set(overviewRiskRows.value?.map((risk) => risk.warning_id))
+  const selected = props.selection?.kind === 'warning' ? props.selection.warningId : undefined
+  return props.snapshot?.warnings.data?.items.filter((row) => fieldWarnings.has(row.warning_id) || row.warning_id === selected)
+})
 const overviewFeatures = computed(() => props.snapshot?.map?.data?.features)
 
 const overviewRisks = computed<Record<string, RegionRisk>>(() =>

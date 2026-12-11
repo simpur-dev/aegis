@@ -44,7 +44,7 @@ export interface OverviewSnapshot {
   generated_at: string
   alerts: OverviewSection<{ urgent_count: number; urgent_drill_count: number }>
   workflows: OverviewSection<{ waiting_count: number }>
-  risk: OverviewSection<{ items: OverviewRisk[] }>
+  risk: OverviewSection<{ items: OverviewRisk[]; drill_items?: OverviewRisk[]; field_regions_assessed?: number; unverified_regions?: number }>
   monitor: OverviewSection<{
     stations: StationDto[]
     readings: OverviewReading[]

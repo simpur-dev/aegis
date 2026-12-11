@@ -15,6 +15,7 @@ import { clearOperatorSeat, lookupOperatorSeat, operatorSeat, setOperatorSeat } 
 import { RISK_LABELS, type RiskLevel } from '@/api/types'
 import { useAlerts } from '@/composables/useAlerts'
 
+const props = defineProps<{ warningId?: string }>()
 const pendingOnly = defineModel<boolean>('pendingOnly', { default: false })
 const { cards, syncing, syncError, openCards, urgentCards, refresh, ack, transfer, snooze, snoozeActive: isSnoozed, notices, noticeError, dismissNotice } =
   useAlerts()
@@ -131,7 +132,10 @@ function leaveSeat(): void {
 }
 
 const listTitle = computed(() => pendingOnly.value ? '待确认告警' : '在案告警')
-const shown = computed(() => pendingOnly.value ? urgentCards.value : openCards.value)
+const shown = computed(() => {
+  const active = pendingOnly.value ? urgentCards.value : openCards.value
+  return props.warningId ? active.filter((card) => card.warning_id === props.warningId) : active
+})
 </script>
 
 <template>
@@ -244,7 +248,7 @@ const shown = computed(() => pendingOnly.value ? urgentCards.value : openCards.v
       </li>
     </ul>
     <p v-if="shown.length === 0" class="alerts__empty">
-      {{ pendingOnly ? '当前没有待确认的红色或橙色告警。' : '当前没有在案告警。新预警发布后会自动出现在这里。' }}
+      {{ warningId ? '这条预警暂无在案告警。' : pendingOnly ? '当前没有待确认的红色或橙色告警。' : '当前没有在案告警。新预警发布后会自动出现在这里。' }}
     </p>
   </section>
 </template>
