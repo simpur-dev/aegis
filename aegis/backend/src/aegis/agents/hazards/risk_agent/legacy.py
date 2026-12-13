@@ -77,15 +77,24 @@ def _observations_from_events(events: list) -> list[dict]:
 
 
 def run_risk_agent_legacy(task: str, data_result: dict, hazard_type: str, max_retries: int = 3) -> dict:
-    """旧形状入口：返回 Risk 最终 `risk_result` dict（未接线的 manager 读它）。"""
+    """旧形状入口：返回 Risk 最终 `risk_result` dict（未接线的 manager 读它）。
+
+    【两条路径的输入都从这里下去】
+      定量路径要 `observations`（监测因子，历史目录通常为空）；
+      定性路径要 `historical_evidence` / `environment` / `research_intent`（Data Agent 聚合的真实证据）。
+    两者都随 State 进入图，由 assess 节点决定用哪条（或两条并用交叉验证）。
+    """
     hazard = normalize_hazard_type(hazard_type) or hazard_type
-    events = (data_result.get("processed_data") or {}).get("events") or []
-    region = str(events[0].get("region", "unknown")) if events and isinstance(events[0], dict) else "unknown"
+    processed = data_result.get("processed_data") or {}
+    events = processed.get("events") or []
+    region = str(data_result.get("region") or "") or (
+        str(events[0].get("region", "unknown")) if events and isinstance(events[0], dict) else "unknown"
+    )
     provenance = DataProvenance(
         data_kind="unknown",
         sources=["legacy_events"],
         method="unknown",
-        is_mock=bool((data_result.get("processed_data") or {}).get("is_mock")),
+        is_mock=bool(processed.get("is_mock")),
         disclaimer="legacy 入口（未接线 manager 内部使用），数据出处不可考",
     )
     initial_state: RiskAgentState = {
@@ -106,9 +115,24 @@ def run_risk_agent_legacy(task: str, data_result: dict, hazard_type: str, max_re
         "next": "",
         "error_message": "",
         "status": "",
+        # 定性路径输入（Data Agent 聚合的真实证据）
+        "historical_evidence": data_result.get("historical_evidence") or {},
+        "environment": data_result.get("environment") or {},
+        "research_intent": data_result.get("research_intent") or state_intent(data_result),
+        "quantitative_ready": bool(data_result.get("quantitative_ready")),
     }
     final_state = create_risk_agent().invoke(initial_state)
     return final_state.get("risk_result", {})
+
+
+def state_intent(data_result: dict) -> dict:
+    """从 data_result 里取研究意图（processed_data 里可能带，顶层优先）。"""
+    intent = data_result.get("research_intent")
+    if isinstance(intent, dict) and intent:
+        return intent
+    processed = data_result.get("processed_data") or {}
+    nested = processed.get("research_intent")
+    return nested if isinstance(nested, dict) else {}
 
 
 def _mock_data_result(hazard_type: str = "debris_flow", complete: bool = True) -> dict:

@@ -30,6 +30,7 @@ _HAZARD_FINGERPRINTS: dict[str, str] = {
     "hazard.risk_explain": "2f84e909a6373972",
     "hazard.risk_explain.retry": "8f197e668fb76fd2",
     "hazard.risk_validate": "789027d22793e960",
+    "hazard.response_advice": "495f1542e56f7b05",
     "hazard.scenario_design": "7136c0467bda2286",
     "hazard.scenario_validate": "84edafbccce11bbd",
     "hazard.warning_explain": "18ab6f0addb2ea57",
@@ -46,7 +47,8 @@ def test_灾种模板全部登记且版本号非空() -> None:
     registry = PromptRegistry.builtin()
     hazard_tasks = [task for task in registry.tasks() if task.startswith("hazard.")]
     # 2026-11-21 移除不可达的 data_plan.retry：data_agent 的失败回路是 validate→retrieve，从不回 plan
-    assert len(hazard_tasks) == 14, f"灾种模板应为 14 条，实际 {len(hazard_tasks)}: {hazard_tasks}"
+    # 2026-12-13 新增 hazard.response_advice（知识库+LLM 个性化建议生成）：14 → 15
+    assert len(hazard_tasks) == 15, f"灾种模板应为 15 条，实际 {len(hazard_tasks)}: {hazard_tasks}"
     for task in hazard_tasks:
         version = registry.version_for_task(task)
         assert version, f"{task} 没有版本号——D10 的 prompt_version 就无处可写"

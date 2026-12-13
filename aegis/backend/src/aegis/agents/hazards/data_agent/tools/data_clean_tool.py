@@ -72,4 +72,12 @@ def data_clean_tool(raw_data: dict, required_fields: list) -> dict:
         "events": cleaned_events,
         "cleaning_report": cleaning_report,
         "data_source": raw_data.get("data_source", "unknown"),
+        # 取数时刻随数据一起往下游走：它是"这批数据什么时候取的"，与事件自身的 time
+        # （历史事件发生时刻）是两件事。丢失后 Manager 的时效检查只能回退到 events[0].time，
+        # 历史目录必然被判过期（STALE_DATA）。
+        "fetch_timestamp": raw_data.get("fetch_timestamp"),
+        # 区域过滤的事实（命中几条、关键词是什么）：下游报告与前端要能说清
+        # "这次是按你填的区域筛过的"，而不是只剩一个事件列表让人以为没筛。
+        "region_filter": raw_data.get("region_filter", {}),
+        "observation_note": raw_data.get("observation_note", ""),
     }

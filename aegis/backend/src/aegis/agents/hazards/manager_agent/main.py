@@ -45,6 +45,7 @@ def run_manager_agent(
     warning_result: dict | None = None,
     require_simulation: bool = False,
     preset_scenario_configs: list | None = None,
+    image_ids: list[str] | None = None,
     llm_polish: bool = False,
     test_hooks: dict | None = None,
     checkpointer=None,
@@ -92,6 +93,7 @@ def run_manager_agent(
         "warning_result": warning_result or {},
         "feedback_result": {},
         "preset_scenario_configs": list(preset_scenario_configs or []),
+        "image_ids": list(image_ids or []),
         "agent_status": {},
         "agent_call_log": [],
         "check_result": {},
@@ -134,6 +136,15 @@ def _build_payload(final_state: dict) -> dict:
     }
     for a in AGENT_ORDER:
         payload[AGENT_RESULT_KEY[a]] = final_state.get(AGENT_RESULT_KEY[a], {})
+    # 区域过滤事实提到顶层：它是"这次取数按你填的区域筛过、命中几条"的直接答案，
+    # 前端展示与排障都先看这一格，不必再往 data_result.processed_data 里翻。
+    # 来源有两处（本地直调写进 processed_data；总线应答另在 region_filter 顶层键），都收。
+    data_result = payload.get(AGENT_RESULT_KEY["data_agent"]) or {}
+    payload["region_filter"] = (
+        ((data_result.get("processed_data") or {}).get("region_filter"))
+        or data_result.get("region_filter")
+        or {}
+    )
     return payload
 
 

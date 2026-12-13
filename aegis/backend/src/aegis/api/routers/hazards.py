@@ -41,6 +41,8 @@ class HazardWorkflowRequest(BaseModel):
     analysis_time: str = Field(default="", max_length=40)
     require_simulation: bool = False
     preset_scenario_configs: list[dict[str, Any]] = Field(default_factory=list, max_length=16)
+    #: 用户可选上传的图片 id 列表（先经 /api/v1/hazards/images 上传取得）。空=纯文本分析。
+    image_ids: list[str] = Field(default_factory=list, max_length=6)
     timeout_ms: int = Field(default=_DEFAULT_DEADLINE_MS, ge=5_000, le=_MAX_DEADLINE_MS)
 
 

@@ -27,6 +27,54 @@ const http = axios.create({ baseURL: '/', timeout: 660_000 })
 installServiceToken(http)
 
 export const HAZARD_ENDPOINT = '/api/v1/hazards/workflow'
+export const HAZARD_IMAGE_ENDPOINT = '/api/v1/hazards/images'
+
+/** 单张图片元数据（后端 `agents/hazards/user_image.py:save_image`）。 */
+export interface HazardImageMeta {
+  image_id: string
+  filename: string
+  content_type: string
+  size_bytes: number
+  sha256: string
+  uploaded_at: string
+  vision_analysis?: { status?: string; model?: string; note?: string }
+}
+
+export const HAZARD_IMAGE_LIMITS = {
+  /** 与后端 `MAX_IMAGE_BYTES` 对齐（20MB）。 */
+  max_bytes: 20 * 1024 * 1024,
+  /** 与 `HazardWorkflowRequest.image_ids` 的 max_length 对齐。 */
+  max_count: 6,
+  accept: 'image/jpeg,image/png,image/webp',
+  accept_ext: '.jpg,.jpeg,.png,.webp',
+} as const
+
+/** 上传单张图片：走同一 axios 实例（自动带服务令牌）。 */
+export async function uploadHazardImage(file: File): Promise<HazardImageMeta> {
+  const form = new FormData()
+  form.append('file', file)
+  try {
+    const response = await http.request<HazardImageMeta>({
+      url: HAZARD_IMAGE_ENDPOINT,
+      method: 'post',
+      data: form,
+    })
+    return response.data
+  } catch (error) {
+    if (error instanceof AxiosError) {
+      const status = error.response?.status ?? 0
+      const detail = error.response?.data
+      const reason = describeValidationDetail(detail, { file: '图片文件' })
+      throw new HazardApiError(status, reason === '' ? `图片上传失败（HTTP ${status}）` : `图片上传失败：${reason}`, detail)
+    }
+    throw error
+  }
+}
+
+/** 删除已上传图片（失败不抛出，前端按"本地移除 + 提示"处理）。 */
+export async function deleteHazardImage(imageId: string): Promise<void> {
+  await http.request({ url: `${HAZARD_IMAGE_ENDPOINT}/${encodeURIComponent(imageId)}`, method: 'delete' })
+}
 
 export class HazardApiError extends Error {
   readonly status: number
@@ -98,6 +146,8 @@ export interface HazardWorkflowBody {
   analysis_time: string
   require_simulation: boolean
   preset_scenario_configs: Record<string, unknown>[]
+  /** 可选：已上传图片 id（纯文本分析时为空数组）。 */
+  image_ids: string[]
   timeout_ms: number
 }
 
@@ -122,6 +172,7 @@ export const HAZARD_DEFAULTS: HazardWorkflowBody = {
   analysis_time: '',
   require_simulation: false,
   preset_scenario_configs: [],
+  image_ids: [],
   timeout_ms: 300_000,
 }
 
@@ -135,6 +186,8 @@ export type HazardDraft = {
   analysis_time: string
   require_simulation: boolean
   timeout_ms: number | null
+  /** 已上传图片 id（可选功能；为空时按纯文本流程）。 */
+  image_ids: string[]
 }
 
 export function emptyHazardDraft(): HazardDraft {
@@ -147,6 +200,7 @@ export function emptyHazardDraft(): HazardDraft {
     analysis_time: '',
     require_simulation: false,
     timeout_ms: null,
+    image_ids: [],
   }
 }
 
@@ -164,6 +218,7 @@ export function toHazardWorkflowBody(draft: HazardDraft): HazardWorkflowBody {
     analysis_time: text(draft.analysis_time, HAZARD_LIMITS.analysis_time.max),
     require_simulation: draft.require_simulation,
     preset_scenario_configs: [],
+    image_ids: [...(draft.image_ids ?? [])].slice(0, HAZARD_IMAGE_LIMITS.max_count),
     timeout_ms:
       typeof draft.timeout_ms === 'number' && Number.isFinite(draft.timeout_ms)
         ? draft.timeout_ms
@@ -253,6 +308,107 @@ export interface FeedbackReview {
   note: string
 }
 
+export interface QualitativeBasisDto {
+  rule?: string
+  signal?: string
+  detail?: string
+  weight?: number
+  evidence_refs?: string[]
+}
+
+export interface HistoricalCaseDto {
+  event_id?: string
+  time?: string
+  region?: string
+  trigger?: string
+  size?: string
+  fatality_count?: number | null
+  source_name?: string
+}
+
+export interface HazardConditionDto {
+  key?: string
+  label?: string
+  role?: 'decisive' | 'supporting' | string
+  status?: 'supported' | 'not_supported' | 'unknown' | string
+  evidence?: string
+  criterion_basis?: string
+}
+
+/** 证据摘要（后端 `manager_agent/nodes/finalize_node.py:_evidence_summary`）。 */
+export interface EvidenceSummaryDto {
+  historical_case_count?: number
+  historical_time_span?: { earliest_year?: number | null; latest_year?: number | null; latest_age_years?: number | null }
+  historical_max_size?: string
+  historical_reference_cases?: HistoricalCaseDto[]
+  trigger_matched_events?: number
+  environment_available?: boolean
+  environment_factors?: Record<string, unknown>
+  environment_unavailable?: string[]
+  environment_background?: {
+    daily_max_mm?: number
+    daily_p99_mm?: number
+    sample_days?: number
+    years?: string[]
+    proxy?: boolean
+    note?: string
+  }
+  assessment_path?: string
+  qualitative_basis?: QualitativeBasisDto[]
+  qualitative_confidence?: number | null
+  /** 证据充分度分级（替代虚假置信度百分比）。 */
+  evidence_sufficiency?: 'sufficient' | 'partial' | 'insufficient' | string
+  evidence_sufficiency_label?: string
+  level_reason?: string
+  /** 评价范围：hazard_only=仅危险性（无承灾体数据）。 */
+  scope?: string
+  scope_note?: string
+  conditions?: HazardConditionDto[]
+  missing_key_data?: string[]
+  decisive_missing?: string[]
+  cross_check?: { quantitative_level?: string; qualitative_level?: string; agreement?: string; note?: string } | null
+}
+
+/** 研究意图（后端 `hazards/research_intent.py`）。 */
+export interface ResearchIntentDto {
+  analyzed?: boolean
+  question_summary?: string
+  focus?: string
+  region?: string
+  time_window_days?: number | null
+  triggers?: string[]
+  data_needs?: string[]
+}
+
+export interface AdviceItemDto {
+  text?: string
+  kb_ref?: string
+  basis_label?: string
+}
+
+export interface KnowledgeRefDto {
+  id?: string
+  scenario?: string
+  source_type?: string
+  source_name?: string
+  version?: string
+  cited?: boolean
+}
+
+/** 个性化防范建议草稿（后端 `manager_agent/nodes/finalize_node.py:_build_response_advice`）。 */
+export interface ResponseAdviceDto {
+  advice?: AdviceItemDto[]
+  knowledge_refs?: KnowledgeRefDto[]
+  generated_by?: string
+  llm_used?: boolean
+  notices?: string[]
+  kb_version?: string
+  review_id?: string
+  review_status?: string
+  is_formal?: boolean
+  note?: string
+}
+
 export interface FinalReport {
   event_id?: string
   hazard_type?: string
@@ -269,12 +425,23 @@ export interface FinalReport {
   feedback_review?: FeedbackReview
   mock_disclosure?: MockDisclosure
   capability_limits?: string[]
+  research_intent?: ResearchIntentDto
+  evidence_summary?: EvidenceSummaryDto
+  response_advice?: ResponseAdviceDto
   summary_text?: string
   llm_summary?: string
   llm_summary_used_llm?: boolean
   /** Mock 替身出口（`agents/mock.py:_hazard_workflow`）的简化字段：一句说明 + 是否 mock。 */
   summary?: string
   mock_only?: boolean
+}
+
+export interface RegionFilterDto {
+  region?: string
+  applied?: boolean
+  tokens?: string[]
+  matched?: number
+  catalog_candidates?: number
 }
 
 export interface HazardWorkflowReport {
@@ -286,6 +453,9 @@ export interface HazardWorkflowReport {
   human_review_required: boolean
   final_report: FinalReport
   error_message: string
+  /** 区域过滤事实（后端 `manager_agent/main.py:_build_payload` 提到顶层）：
+   *  `applied=true` 表示这次取数按用户填的区域筛过，`matched/catalog_candidates` 是命中数。 */
+  region_filter?: RegionFilterDto
   /** 五份交付物为可选增值：老版本出口不随报告带回，渲染层降级为「本轮未产出交付物」。 */
   data_result?: Record<string, unknown>
   risk_result?: Record<string, unknown>

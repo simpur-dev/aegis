@@ -56,9 +56,11 @@ def alert_builder_node(state: WarningAgentState) -> dict[str, Any]:
 
     # ---------- 依据链 ----------
     assessment = risk_result.get("assessment", {}) or {}
+    qualitative = risk_result.get("qualitative") or {}
     based_on = {
         "risk_status": risk_result.get("status", ""),
         "risk_level": risk_result.get("risk_level", "unknown"),
+        "assessment_path": risk_result.get("assessment_path", ""),
         "provisional_level_status": assessment.get("provisional_level_status", ""),
         "P": assessment.get("P"),
         "T": assessment.get("T"),
@@ -67,6 +69,10 @@ def alert_builder_node(state: WarningAgentState) -> dict[str, Any]:
         "formula_status": (assessment.get("formula", {}) or {}).get("status", ""),
         "rule_hits": assessment.get("rule_hits", []),
         "completeness": assessment.get("completeness", {}),
+        # 定性路径证据：每条规则结论 + 引用案例，预警正文据此说明"凭什么"
+        "qualitative_basis": qualitative.get("basis", []),
+        "qualitative_confidence": qualitative.get("confidence"),
+        "qualitative_evidence_refs": qualitative.get("evidence_refs", []),
         "data_sufficiency": data_result.get("data_sufficiency", {}),
         "data_is_mock": processed.get("is_mock", None),
         "simulation": (

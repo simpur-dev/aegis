@@ -39,6 +39,12 @@ class RiskAgentState(TypedDict):
     data_provenance: dict  # 请求证据的 DataProvenance dump（输出节点改写为本次研判口径）
     max_retries: int  # 最大允许重试次数（默认 3）
 
+    # === 定性路径输入（闭环：Data Agent 聚合的真实证据）===
+    historical_evidence: dict  # 历史案例聚合（频度/烈度/触发印证/引用案例）
+    environment: dict  # 当前环境数据探测（可用因子 + 不可用项）
+    research_intent: dict  # 研究意图（focus/triggers/time_window/data_needs）
+    quantitative_ready: bool  # 定量路径是否具备真实监测因子（Data 侧判定）
+
     # === 评估阶段（risk_assess 节点写入）===
     risk_factors: list  # 识别出的风险因素列表
     calculation_result: dict  # 确定性因子引擎信封（P/T/R/覆盖率/规则命中）

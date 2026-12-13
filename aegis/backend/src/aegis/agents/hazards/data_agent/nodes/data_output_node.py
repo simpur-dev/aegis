@@ -71,7 +71,39 @@ def data_output_node(state: DataAgentState) -> dict[str, Any]:
     processed_data_out["hazard_type"] = hazard_type
     processed_data_out["is_mock"] = processed_data_out.get("data_source") == "mock"
 
-    log.info(f"[DataOutput] status={status} hazard_type={hazard_type} sufficient={data_sufficiency['sufficient']}")
+    # ---------- 研究证据：历史案例聚合 + 当前环境探测（定性/定量两条路径的输入）----------
+    # 这两块是"研究请求真正影响分析"的落点：历史案例按用户意图的触发因素标注印证强度，
+    # 当前环境数据只报平台真实接上的源，缺失即如实列不可用。
+    intent = state.get("research_intent") or {}
+    events = processed_data_out.get("events") or []
+    try:
+        from aegis.agents.hazards.data_agent.tools.historical_evidence import build_historical_evidence
+
+        historical_evidence = build_historical_evidence(
+            events if isinstance(events, list) else [],
+            triggers=list(intent.get("triggers") or []),
+            time_window_days=intent.get("time_window_days"),
+        )
+    except Exception as exc:  # 证据聚合失败不阻断链路：如实记一条空证据 + 原因
+        historical_evidence = {"case_count": 0, "evidence_notes": [f"历史案例聚合失败：{type(exc).__name__}: {exc}"]}
+        log.warning("[DataOutput] 历史案例聚合失败: %s", exc)
+
+    try:
+        from aegis.agents.hazards.data_agent.tools.environment_probe import probe_current_environment
+
+        environment = probe_current_environment(str(state.get("region") or ""))
+    except Exception as exc:
+        environment = {"region": str(state.get("region") or ""), "available": False, "factors": {}, "sources": [], "unavailable": [], "notes": [f"环境探测失败：{type(exc).__name__}: {exc}"]}
+        log.warning("[DataOutput] 环境探测失败: %s", exc)
+
+    # 定量路径可用性：真实监测因子齐备才允许；历史目录本身永远不含监测矩阵字段。
+    real_factor_count = len(environment.get("factors") or {})
+    quantitative_ready = bool(real_factor_count) and not bool(processed_data_out.get("is_mock"))
+
+    log.info(
+        f"[DataOutput] status={status} hazard_type={hazard_type} sufficient={data_sufficiency['sufficient']} "
+        f"cases={historical_evidence.get('case_count')} env_factors={real_factor_count} quant_ready={quantitative_ready}"
+    )
 
     return {
         "hazard_type": hazard_type,  # >>> 归一化标准键透传给下游 Risk Agent
@@ -79,6 +111,10 @@ def data_output_node(state: DataAgentState) -> dict[str, Any]:
         "data_quality": data_quality,
         "missing_data": missing_data,
         "data_sufficiency": data_sufficiency,  # >>> 数据是否足以支撑风险评估
+        "research_intent": intent,
+        "historical_evidence": historical_evidence,
+        "environment": environment,
+        "quantitative_ready": quantitative_ready,
         "status": status,
         "error_message": error_message,
         "next": "end",

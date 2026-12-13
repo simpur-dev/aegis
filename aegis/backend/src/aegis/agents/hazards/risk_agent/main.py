@@ -46,6 +46,7 @@ SOURCE_MARK = "hazard.factor_engine"
 
 #: 临时等级（MOCK 阈值）→ 平台 RiskLevel。`none` 是"算出来没风险"；`unknown` 不进表
 #: （那是"算不出来"，不能写成 5=无风险）。
+#: `undetermined`（证据不足、无法判定）同样**不映射为任何实际等级**，由调用方按"未知"处置。
 LEVEL_FROM_PROVISIONAL = {"high": RiskLevel.RED, "medium": RiskLevel.ORANGE, "low": RiskLevel.YELLOW, "none": RiskLevel.NONE}
 
 _MAX_EVIDENCE_REFS = 32

@@ -229,6 +229,7 @@ def hazard_workflow_request(
     analysis_time: str = "",
     require_simulation: bool = False,
     preset_scenario_configs: list[Any] | None = None,
+    image_ids: list[str] | None = None,
 ) -> dict[str, Any]:
     """灾种闭环入口请求。"""
     return {
@@ -240,6 +241,7 @@ def hazard_workflow_request(
         "analysis_time": analysis_time,
         "require_simulation": bool(require_simulation),
         "preset_scenario_configs": list(preset_scenario_configs or []),
+        "image_ids": list(image_ids or []),
     }
 
 

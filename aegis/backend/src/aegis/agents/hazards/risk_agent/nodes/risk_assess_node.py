@@ -99,15 +99,44 @@ def _insufficient_return(
     }
 
 
-def _limited_return(
-    hazard_key: str, hazard_raw: str, profile: dict, assessment: dict
-) -> dict:
-    """真实历史目录缺监测因子的有限评估（保守等级 + 极低置信，诚实标注不编数值）。
+def _empty_engine_envelope(profile: dict) -> dict:
+    """引擎未运行（无监测观测）时的空信封：字段齐全、明确标 not_run，不伪造数值。"""
+    from aegis.agents.hazards.risk_agent.tools.factor_engine import (
+        FACTOR_ENGINE_VERSION,
+        R_FORMULA_EXPRESSION,
+        R_FORMULA_NOTE,
+        R_FORMULA_STATUS,
+    )
 
-    因子引擎因缺监测矩阵字段（降雨/坡度等）无法数值评分；历史目录有真实事件，
-    据此给出保守经验性提示（risk_level=low），让闭环继续到 simulation/warning/feedback。
-    置信度封顶在地板值，assessment 原样保留缺因子信封供诊断。
+    return {
+        "hazard_type": profile.get("hazard_type", ""),
+        "hazard_type_cn": profile.get("hazard_type_cn", ""),
+        "engine_version": FACTOR_ENGINE_VERSION,
+        "assessment_status": "not_run",
+        "formula": {"expression": R_FORMULA_EXPRESSION, "status": R_FORMULA_STATUS, "note": R_FORMULA_NOTE},
+        "P": None,
+        "T": None,
+        "R": None,
+        "factor_scores": {},
+        "completeness": {},
+        "missing_factors": [],
+        "rule_hits": [],
+        "insufficient_reasons": ["无监测观测：定量因子引擎未运行（走证据化定性研判）"],
+        "rule_version": profile.get("rule_version", ""),
+    }
+
+
+def _limited_return(
+    hazard_key: str, hazard_raw: str, profile: dict, assessment: dict, *, qualitative: dict
+) -> dict:
+    """真实历史目录缺监测因子时的**证据化定性研判**。
+
+    定量引擎因缺监测矩阵字段无法数值评分，改走分灾种"形成条件清单"：
+    逐条判断条件是否得到真实证据支持（supported/not_supported/unknown），
+    用条件组合 + 证据充分度给出结论。**没有加权分数、没有自拟阈值**；
+    决定性条件全部缺数据时返回 `undetermined`（不以 low 代替未知）。
     """
+    risk_level = str(qualitative.get("risk_level") or "undetermined")
     return {
         "hazard_type": hazard_key or hazard_raw,
         "risk_factors": list(profile.get("risk_factors", [])),
@@ -115,24 +144,29 @@ def _limited_return(
         "evidence": [],
         "risk_result": {
             "hazard_type": hazard_key or hazard_raw,
-            "risk_level": "low",  # 保守经验性提示（非数值评分）
+            "risk_level": risk_level,
+            "level_reason": qualitative.get("level_reason", ""),
             "reasoning": (
-                "基于真实历史事件目录的有限评估：因子引擎因缺监测矩阵字段（降雨/坡度等）"
-                "无法进行数值评分。本结论为保守经验性提示，非数值评分，置信度极低，"
-                "不构成真实地质灾害风险预测。"
+                "定性研判（证据化）：定量因子引擎因缺监测矩阵字段（降雨/坡度等）无法数值评分，"
+                "改按分灾种形成条件清单 + 真实历史案例 + 可用当前环境判断。"
+                + str(qualitative.get("level_reason") or "")
             ),
             "needs_more_data": False,
-            "limited_assessment": True,  # >>> risk_output 据此标 success（有限）
-            "missing_info": assessment.get("missing_factors", []),
+            "limited_assessment": True,  # >>> risk_output / warning 据此区分"定性研判"与"引擎真评分"
+            "assessment_path": "qualitative",
+            # 证据充分度（分级，替代虚假置信度百分比）
+            "evidence_sufficiency": qualitative.get("evidence_sufficiency"),
+            "evidence_sufficiency_label": qualitative.get("evidence_sufficiency_label"),
+            "scope": qualitative.get("scope"),
+            "qualitative": qualitative,
+            "missing_info": list(qualitative.get("missing_key_data") or []) or assessment.get("missing_factors", []),
             "trigger_conditions": [],
             "rule_version": profile.get("rule_version", ""),
             "implementation_status": profile.get("implementation_status", ""),
             "assessment": assessment,
         },
-        "uncertainties": [
-            "因子引擎缺监测矩阵字段（历史目录无实时监测），未进行数值评分",
-            "风险等级为保守经验性提示，置信度极低，禁止用于实际预警决策",
-        ],
+        "uncertainties": list(qualitative.get("uncertainties") or [])
+        + ["因子引擎缺监测矩阵字段（历史目录无实时监测），未进行数值评分"],
         "next": "output",  # 跳过 validate（无因子证据可验），直送 output
     }
 
@@ -164,6 +198,28 @@ def risk_assess_node(state: RiskAgentState) -> dict[str, Any]:
 
     # ---------- 情况A：证据包没有观测 ----------
     if not observations:
+        # 真实历史目录场景（含"该区域 0 条命中"）：没有监测因子是数据源性质，
+        # 不能因此直接判 insufficient_data —— 仍应按形成条件清单做**证据化定性研判**，
+        # 把"哪些条件缺数据"如实告诉用户，而不是让整条链在 Risk 段断掉。
+        provenance = state.get("data_provenance") or {}
+        has_evidence_inputs = bool(state.get("historical_evidence")) or bool(state.get("environment"))
+        if not bool(provenance.get("is_mock", True)) and has_evidence_inputs:
+            from aegis.agents.hazards.risk_agent.qualitative import qualitative_assessment
+
+            assessment = _empty_engine_envelope(profile)
+            qualitative = qualitative_assessment(
+                hazard_key,
+                state.get("historical_evidence") or {},
+                state.get("environment") or {},
+                state.get("research_intent") or {},
+                region=str(state.get("region_code") or ""),
+            )
+            log.info(
+                "[RiskAssess] 无监测观测 → 定性研判 level=%s suff=%s",
+                qualitative.get("risk_level"),
+                qualitative.get("evidence_sufficiency"),
+            )
+            return _limited_return(hazard_key, hazard_raw, profile, assessment, qualitative=qualitative)
         log.info("[RiskAssess] 数据不足，跳过因子引擎，标记 insufficient_data")
         return _insufficient_return(
             hazard_key,
@@ -194,11 +250,26 @@ def risk_assess_node(state: RiskAgentState) -> dict[str, Any]:
         missing_info = [f"{k}: {profile['hazard_type_cn']}评估必需因子" for k in assessment["missing_factors"] if k in required]
         missing_info += [f"{k}: 因子无观测值" for k in assessment["missing_factors"] if k not in required]
         missing_info += list(assessment.get("insufficient_reasons", []))
-        # real 历史目录缺监测因子：降级为有限评估（保守等级 + 极低置信），让闭环继续
+        # real 历史目录缺监测因子：改走**定性研判**（历史案例 + 触发印证 + 可用当前环境），
+        # 让闭环继续，且结论由真实证据支撑而非写死常量。
         provenance = state.get("data_provenance") or {}
         if not bool(provenance.get("is_mock", True)) and observations:
-            log.info("[RiskAssess] real 历史目录缺监测因子，降级为有限评估（保守 low 等级）")
-            return _limited_return(hazard_key, hazard_raw, profile, assessment)
+            from aegis.agents.hazards.risk_agent.qualitative import qualitative_assessment
+
+            qualitative = qualitative_assessment(
+                hazard_key,
+                state.get("historical_evidence") or {},
+                state.get("environment") or {},
+                state.get("research_intent") or {},
+                region=str(state.get("region_code") or ""),
+            )
+            log.info(
+                "[RiskAssess] 定量不可用 → 定性研判 level=%s conf=%.2f 证据维度=%s",
+                qualitative.get("risk_level"),
+                qualitative.get("confidence", 0.0),
+                qualitative.get("confidence_basis", ""),
+            )
+            return _limited_return(hazard_key, hazard_raw, profile, assessment, qualitative=qualitative)
         return _insufficient_return(
             hazard_key,
             hazard_raw,
@@ -249,6 +320,21 @@ def risk_assess_node(state: RiskAgentState) -> dict[str, Any]:
         risk_factors = profile["risk_factors"]
         uncertainties = ["LLM 调用失败，本段为模板兜底说明，可靠性有限"]
 
+    # ---------- 定量成功：同时跑定性路径做交叉验证（两条路径互补，不互相替代）----------
+    from aegis.agents.hazards.risk_agent.qualitative import qualitative_assessment
+
+    qualitative = qualitative_assessment(
+        hazard_key,
+        state.get("historical_evidence") or {},
+        state.get("environment") or {},
+        state.get("research_intent") or {},
+        region=str(state.get("region_code") or ""),
+    )
+    quantitative_level = assessment["provisional_level"]
+    qualitative_level = qualitative.get("risk_level")
+    _ORDER = {"low": 0, "medium": 1, "high": 2}
+    agreement = "consistent" if _ORDER.get(quantitative_level) == _ORDER.get(qualitative_level) else "divergent"
+
     risk_result = {
         "hazard_type": hazard_key,
         "risk_level": assessment["provisional_level"],  # ★ 引擎 MOCK 阈值给出，非 LLM
@@ -259,12 +345,26 @@ def risk_assess_node(state: RiskAgentState) -> dict[str, Any]:
         "rule_version": assessment["rule_version"],
         "implementation_status": profile["implementation_status"],
         "assessment": assessment,  # ★ 完整因子信封（含公式身份声明）
+        # 双路径并出：定量结论为主，定性为交叉验证（不一致时如实标注，不强行统一）
+        "assessment_path": "quantitative+qualitative",
+        "qualitative": qualitative,
+        "cross_check": {
+            "quantitative_level": quantitative_level,
+            "qualitative_level": qualitative_level,
+            "agreement": agreement,
+            "note": (
+                "定量与定性结论一致。" if agreement == "consistent"
+                else f"定量({quantitative_level})与定性({qualitative_level})不一致：定量基于监测因子数值，定性基于历史案例经验，需人工复核取舍。"
+            ),
+        },
     }
 
     uncertainties_out = list(uncertainties) + list(assessment.get("warnings", []))
     uncertainties_out.append(
         f"R 公式为项目原型自拟候选组合公式（{assessment['formula']['expression']}），未经历史数据验证，不构成真实预警能力"
     )
+    if agreement != "consistent":
+        uncertainties_out.append(risk_result["cross_check"]["note"])
 
     log.info("[RiskAssess] 临时等级=%s（MOCK 阈值）", risk_result["risk_level"])
 

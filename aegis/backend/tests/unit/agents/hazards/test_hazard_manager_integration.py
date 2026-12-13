@@ -147,7 +147,7 @@ def test_INT_real_simulation_to_warning_handoff():
 
 
 def test_INT_real_warning_independent_and_capability_note():
-    """真实 Warning 可在直供 Risk 上独立运行；能力限制（region 过滤未实现）如实呈现。"""
+    """真实 Warning 可在直供 Risk 上独立运行；能力限制如实呈现。"""
     _use_real_agents()
     _, sup_risk = _real_upstream("debris_flow")
     r = run_manager_agent("debris_flow", task_type="warning_only", region="西藏波密", event_id="EVT-INT-WARN", risk_result=sup_risk)
@@ -155,8 +155,11 @@ def test_INT_real_warning_independent_and_capability_note():
     assert _order(r["final_report"]) == [AGENT_WARNING]
     assert r["warning_result"]["status"] == "draft"
     caps = " ".join(r["final_report"]["capability_limits"])
-    assert "region/analysis_time" in caps and "尚未实现" in caps, caps
-    print("✅ INT-3：真实 Warning 独立运行；region 过滤未实现如实声明（决策点 3）")
+    # region 过滤已实现（Data Agent 按用户区域真实过滤历史目录）；能力限制改为如实说明
+    # "历史案例是经验证据、不是当前实时风险"与"环境数据缺失时的边界"。
+    assert "历史案例" in caps and "不是当前实时风险" in caps, caps
+    assert "MOCK-v0.1" in caps, caps
+    print("✅ INT-3：真实 Warning 独立运行；能力限制如实声明（历史=证据、非实时风险）")
 
 
 if __name__ == "__main__":

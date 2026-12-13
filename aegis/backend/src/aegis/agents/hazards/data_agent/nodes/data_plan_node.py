@@ -117,13 +117,20 @@ def data_plan_node(state: DataAgentState) -> dict[str, Any]:
         )
 
     # ========== 步骤4：组装数据需求（下游 clean/validate/输出 全部依赖此结构）==========
+    # 用户显式给的 region 优先于 LLM/菜单解析出的区域：它是"用户到底想看哪里"的原话，
+    # 数据源据此做真实过滤（见 real_data_source.load_real_events）。
+    # 用户**没填**时不把菜单默认值（"西藏"）当成过滤条件灌下去——那会让"没指定区域"
+    # 静默变成"只看西藏"，与用户所见的空输入不符。空串 = 不按区域过滤（全国目录）。
+    state_region = (state.get("region") or "").strip()
+    params["region"] = state_region
+
     data_requirement = {
         "hazard_type": hazard_key,
         "hazard_type_cn": req["hazard_type_cn"],
         "data_type": f"{hazard_key}_observations",
         "required_fields": req["required_fields"],  # 公共必需 + 灾种必需观测
         "observation_fields": list(req["observation_fields"].keys()),
-        "query_params": params,  # 仅菜单内参数
+        "query_params": params,  # 仅菜单内参数（region 以用户输入为准，空=不过滤）
         "quality_threshold": {"min_completeness": 0.8, "max_anomaly_ratio": 0.1},
         "is_mock": DATA_SOURCE_MODE == "mock",  # 反映实际数据源模式（real 历史目录 / mock 构造器）
     }

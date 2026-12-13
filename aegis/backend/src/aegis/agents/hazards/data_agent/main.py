@@ -23,16 +23,21 @@ from aegis.agents.hazards.data_agent.state import DataAgentState
 log = logging.getLogger("aegis.agents.hazards.data_agent.main")
 
 
-def run_data_agent(task: str, hazard_type: str) -> dict:
+def run_data_agent(task: str, hazard_type: str, region: str = "", research_intent: dict | None = None) -> dict:
     """运行 Data Agent，获取指定灾种的观测数据。
 
     参数:
         task: 任务描述（由 Manager Agent 传入）
         hazard_type: ★ 必填 ★ 灾种（标准键或明确中文名）
+        region: 关注区域（用户输入）。非空时作为数据源的真实过滤条件——
+                详见 `real_data_source.load_real_events` 的 region 语义。
+                空串表示不按区域过滤（退回全国目录）。
+        research_intent: 研究意图（focus/triggers/time_window/data_needs），驱动历史案例
+                         印证标注与证据聚合；空 dict 表示无意图（按通用路径）。
 
     返回:
         最终状态字典（全量 State；下游实际消费 processed_data / data_quality /
-        missing_data / data_sufficiency / hazard_type / status / error_message）
+        missing_data / data_sufficiency / historical_evidence / environment / hazard_type / status）
     """
 
     # 1. 构建图
@@ -42,6 +47,8 @@ def run_data_agent(task: str, hazard_type: str) -> dict:
     initial_state: DataAgentState = {
         "task": task,
         "hazard_type": hazard_type,
+        "region": region,
+        "research_intent": research_intent or {},
         "data_requirement": {},
         "processing_plan": "",
         "raw_data": {},

@@ -7,6 +7,8 @@ authors = [{ name = "AEGIS Project Team" }]
 dependencies = [
     "fastapi>=0.115",
     "uvicorn[standard]>=0.32",
+    # FastAPI 的 multipart 文件上传（用户上传现场图片）需要它；缺了会在启动装配路由时直接失败。
+    "python-multipart>=0.0.9",
     "pydantic>=2.9",
     "pydantic-settings>=2.5",
     "nats-py>=2.8",

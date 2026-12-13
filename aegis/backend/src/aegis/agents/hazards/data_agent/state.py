@@ -15,6 +15,8 @@ class DataAgentState(TypedDict):
     task: str  # 上游（Manager Agent）传入的任务描述
     hazard_type: str  # ★ 必填 ★ 灾种（标准键或明确中文名，如 "debris_flow"/"泥石流"）；
     # data_plan_node 归一化后写回标准键（无效灾种会 fail-fast 到输出）
+    region: str  # 关注区域（用户输入）。非空时作为数据源的真实过滤条件（见 real_data_source）
+    research_intent: dict  # 研究意图（focus/triggers/time_window/data_needs）：驱动证据聚合
 
     # === 计划阶段 ===
     data_requirement: dict  # 数据需求（按灾种注册表组装：hazard_type/required_fields/
@@ -30,6 +32,11 @@ class DataAgentState(TypedDict):
     missing_data: list  # 缺失的数据项列表
     data_sufficiency: dict  # 数据充分性评估 {sufficient: bool, reason: str}：
     # 当前数据是否足以支撑后续风险评估
+
+    # === 研究证据（定性/定量两条路径的输入）===
+    historical_evidence: dict  # 历史案例聚合（频度/烈度/触发印证/引用案例）
+    environment: dict  # 当前环境数据探测（可用因子 + 不可用项，缺即如实报）
+    quantitative_ready: bool  # 定量路径是否具备真实监测因子
 
     # === 控制流 ===
     retry_count: int  # 当前重试次数（防止无限循环）

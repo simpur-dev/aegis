@@ -125,6 +125,7 @@ class HazardWorkflowAgent(AgentKit):
             analysis_time=str(payload.get("analysis_time") or ""),
             require_simulation=bool(payload.get("require_simulation")),
             preset_scenario_configs=list(payload.get("preset_scenario_configs") or []),
+            image_ids=list(payload.get("image_ids") or []),
         )
 
         bus = BusContext(
@@ -157,6 +158,7 @@ class HazardWorkflowAgent(AgentKit):
                 event_id=contract["event_id"],
                 require_simulation=contract["require_simulation"],
                 preset_scenario_configs=contract["preset_scenario_configs"] or None,
+                image_ids=contract.get("image_ids") or None,
                 checkpointer=checkpointer,
                 bus=bus,
                 trace_id=request.trace_id,
@@ -187,6 +189,11 @@ class HazardWorkflowAgent(AgentKit):
             "human_review_required": bool(report.get("human_review_required")),
             "final_report": report.get("final_report") or {},
             "error_message": str(report.get("error_message") or ""),
+            # 区域过滤事实：契约白名单必须显式列出它，否则上面 `_build_payload`
+            # 填好的顶层键在这里被丢弃，前端读到的永远是空。
+            "region_filter": report.get("region_filter") or {},
+            # 用户上传图片证据（辅助证据，与监测数据/历史案例分列）
+            "image_evidence": report.get("image_evidence") or {},
             "data_result": report.get("data_result") or {},
             "risk_result": report.get("risk_result") or {},
             "simulation_result": report.get("simulation_result") or {},

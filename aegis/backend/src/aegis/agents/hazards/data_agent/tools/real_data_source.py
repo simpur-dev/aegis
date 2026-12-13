@@ -262,12 +262,112 @@ def _load_debris_flow_scale(region_mode="china"):
 # 对外入口
 # ============================================================
 
+#: 中文地名 → 目录里的英文写法（检索别名，不是行政区划真源）。
+#:
+#: 为什么需要：NASA GLC / GLOF / PANGAEA 的区域字段是**英文原文**
+#: （如 `Tibet Autonomous Region`、描述里的 `Bomi, Nyingchi`），用户输入的是中文
+#: （"西藏波密"）。不做这层映射，中文 region 会 100% 匹配不到、恒回 0 条——
+#: 那等于过滤没接上。这张表只做"同一个地名的两种写法"，不新增任何事件、不改数值。
+#: 不在表里的地名照原样匹配（多数会 0 条，如实返回，不猜）。
+_REGION_ALIASES: dict[str, tuple[str, ...]] = {
+    # 省 / 自治区
+    "西藏": ("tibet", "xizang"),
+    "西藏自治区": ("tibet", "xizang"),
+    "四川": ("sichuan",),
+    "云南": ("yunnan",),
+    "青海": ("qinghai",),
+    "甘肃": ("gansu",),
+    "新疆": ("xinjiang",),
+    # 藏区常见市 / 县（按目录里出现过的写法收录）
+    "拉萨": ("lhasa",),
+    "日喀则": ("shigatse", "xigaze"),
+    "昌都": ("qamdo", "chamdo"),
+    "林芝": ("nyingchi", "linzhi"),
+    "山南": ("lhokha", "shannan"),
+    "那曲": ("nagqu", "nagchu"),
+    "阿里": ("ngari",),
+    "波密": ("bomi", "bomê"),
+    "墨脱": ("medog", "motuo"),
+    "察隅": ("zayu", "chayu"),
+    "八宿": ("baxoi", "basu"),
+    "聂拉木": ("nyalam", "nyelam"),
+    "樟木": ("zham", "zhangmu"),
+    "定日": ("tingri",),
+    "定结": ("dinggye", "dingjie"),
+    "吉隆": ("gyirong", "kyirong"),
+    "亚东": ("yadong",),
+    "江孜": ("gyantse",),
+    "当雄": ("damxung",),
+    "丁青": ("dingqing", "denqen"),
+    "类乌齐": ("riwoqe",),
+}
+
+
+def _region_tokens(region: str) -> list[str]:
+    """把用户输入的区域串拆成可用于匹配的片段（含中文→目录英文写法的别名）。
+
+    只做"从用户原话里取出可用于包含匹配的片段 + 补上目录里的对应英文写法"，
+    不臆造行政区划、不扩事件、不改数值：
+    例如 "西藏波密" → ["西藏波密", "西藏", "波密", "tibet", "xizang", "bomi", "bomê"]。
+    匹配不到就如实返回 0 条，不回退全国目录。
+    """
+    text = (region or "").strip()
+    if not text:
+        return []
+    tokens = [text]
+    # 常见分隔符切分（"西藏/林芝"、"西藏、波密"、"波密县 沟道"）
+    split_text = text
+    for sep in ("/", "\\", "、", ",", "，", " ", "　"):
+        split_text = split_text.replace(sep, "|")
+    for piece in split_text.split("|"):
+        piece = piece.strip()
+        if len(piece) >= 2 and piece not in tokens:
+            tokens.append(piece)
+    # 去掉行政区划后缀做一次补充匹配（"波密县"→"波密"，"林芝市"→"林芝"）
+    for suffix in ("自治州", "自治县", "地区", "市辖区", "县", "市", "区", "镇", "乡"):
+        for token in list(tokens):
+            if token.endswith(suffix) and len(token) - len(suffix) >= 2:
+                trimmed = token[: -len(suffix)]
+                if trimmed not in tokens:
+                    tokens.append(trimmed)
+    # 中文地名 → 目录英文写法（检索别名）。对每个片段做最长前缀命中：
+    # "西藏波密" 没有整串别名，但它包含"西藏"和"波密"，两个都补进去。
+    for base in list(tokens):
+        for cn, aliases in _REGION_ALIASES.items():
+            if cn in base:
+                for alias in aliases:
+                    if alias not in tokens:
+                        tokens.append(alias)
+    return tokens
+
+
+def _match_region(event: dict, tokens: list[str]) -> bool:
+    """事件的区域描述是否命中任一 token（大小写不敏感的子串包含）。
+
+    匹配面覆盖 region（映射后的 admin/name）+ description（原始事件描述，
+    常带更细的县镇名，如 "Bomi, Nyingchi"）。只做包含匹配：宁可漏匹配，
+    也不把不相干的事件算成"本地"。
+    """
+    if not tokens:
+        return True
+    haystack = f"{event.get('region') or ''} {event.get('description') or ''}".lower()
+    if not haystack.strip():
+        return False
+    return any(token.lower() in haystack for token in tokens)
+
+
 def load_real_events(hazard_type: str, query_params: dict | None = None) -> dict:
     """按灾种加载真实历史事件目录，返回统一契约。
 
     参数:
         hazard_type: 标准键或中文名
-        query_params: {"region": "西藏/林芝", "time_range": "24h", "scope": "china|tibet|global"}
+        query_params: {"region": "西藏/林芝/波密", "time_range": "24h", "scope": "china|tibet|global"}
+
+    【region 的真实语义】
+      `region` 非空时按 **region + description 文本包含** 过滤事件（见 `_match_region`）。
+      这是真实过滤，不是装饰：填"波密"只回区域/描述里含"波密"的事件，命中 0 条就回 0 条，
+      **不回退到全国/全球目录**——把"本地没有记录"伪装成"有一堆记录"比空结果更危险。
+      没有坐标的目录（PANGAEA 泥石流规模）无法用文本可靠定位，region 过滤时整类排除。
 
     返回:
         统一数据源契约（与 mock 工具一致），is_mock=False。
@@ -280,6 +380,9 @@ def load_real_events(hazard_type: str, query_params: dict | None = None) -> dict
     scope = (query_params.get("scope") or "china").lower()
     if scope not in ("china", "tibet", "global"):
         scope = "china"
+    region_raw = str(query_params.get("region") or "").strip()
+    tokens = _region_tokens(region_raw)
+    region_filtered = bool(tokens)
 
     if key == GLACIAL_LAKE_OUTBURST:
         events, total = _load_glof(region_mode=scope)
@@ -288,8 +391,13 @@ def load_real_events(hazard_type: str, query_params: dict | None = None) -> dict
         # 泥石流事件点（NASA GLC）+ 规模目录（PANGAEA）合并
         events, total = _load_glc(key, region_mode=scope)
         scale_events, scale_total = _load_debris_flow_scale()
-        events += scale_events
-        total += scale_total
+        if region_filtered:
+            # PANGAEA 规模目录无坐标、Area 是国外地名，文本无法定位到中国县域：
+            # 指定 region 时整类排除，并把这个事实写进 note（不静默混入）。
+            total += scale_total
+        else:
+            events += scale_events
+            total += scale_total
         detail = "NASA_GLC_debris_flow + PANGAEA_debris_flow_scale"
     elif key in (LANDSLIDE, ROCKFALL, ICE_ROCK_SNOW_AVALANCHE):
         events, total = _load_glc(key, region_mode=scope)
@@ -297,18 +405,37 @@ def load_real_events(hazard_type: str, query_params: dict | None = None) -> dict
     else:
         raise UnsupportedHazardError(f"灾种'{hazard_type}'未提供或无法识别")
 
+    catalog_count = len(events)
+    if region_filtered:
+        events = [event for event in events if _match_region(event, tokens)]
+
+    note = (
+        "真实历史灾害事件目录（非实时监测）。字段映射见每个 event 的 field_source；"
+        "监测矩阵字段（如降雨/位移/含水率等）目录不含，置 None 而非编造。"
+        f"scope={scope}"
+    )
+    if region_filtered:
+        note += (
+            f"；已按区域『{region_raw}』做文本包含过滤：命中 {len(events)}/{catalog_count} 条。"
+            "无坐标的规模目录（PANGAEA）在此模式下列入目录总数但不出事件——文本无法定位县域。"
+            "命中 0 条表示该区域在历史目录中没有记录，不回退全国目录。"
+        )
+
     return {
         "query_params": query_params,
         "total_count": len(events),
         "catalog_total_count": total,
+        "region_filter": {
+            "region": region_raw,
+            "applied": region_filtered,
+            "tokens": tokens,
+            "matched": len(events),
+            "catalog_candidates": catalog_count,
+        },
         "events": events,
         "data_source": "historical_catalog",
         "data_source_detail": detail,
         "is_mock": False,
         "fetch_timestamp": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
-        "observation_note": (
-            "真实历史灾害事件目录（非实时监测）。字段映射见每个 event 的 field_source；"
-            "监测矩阵字段（如降雨/位移/含水率等）目录不含，置 None 而非编造。"
-            "scope=" + scope
-        ),
+        "observation_note": note,
     }

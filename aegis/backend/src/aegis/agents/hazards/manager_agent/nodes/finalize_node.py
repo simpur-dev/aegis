@@ -76,9 +76,137 @@ def _mock_disclosure(state: dict) -> dict:
     }
 
 
+def _evidence_summary(state: dict) -> dict:
+    """证据摘要：历史案例 + 环境可用性 + 研判路径（给前端"人话视图"直接读）。"""
+    data = state.get("data_result") or {}
+    historical = data.get("historical_evidence") or {}
+    environment = data.get("environment") or {}
+    risk = state.get("risk_result") or {}
+    qualitative = risk.get("qualitative") or {}
+    return {
+        "historical_case_count": historical.get("case_count", 0),
+        "historical_time_span": historical.get("time_span", {}),
+        "historical_max_size": (historical.get("severity_profile") or {}).get("max_size_label", ""),
+        "historical_reference_cases": (historical.get("reference_cases") or [])[:5],
+        "trigger_matched_events": historical.get("matched_trigger_events", 0),
+        "environment_available": bool(environment.get("available")),
+        "environment_factors": environment.get("factors") or {},
+        "environment_unavailable": [u.get("name") for u in (environment.get("unavailable") or [])],
+        "environment_background": environment.get("background") or {},
+        "assessment_path": risk.get("assessment_path", ""),
+        "qualitative_basis": (qualitative.get("basis") or []),
+        "qualitative_confidence": qualitative.get("confidence"),
+        # 证据充分度（分级，替代虚假置信度百分比）
+        "evidence_sufficiency": risk.get("evidence_sufficiency") or qualitative.get("evidence_sufficiency"),
+        "evidence_sufficiency_label": risk.get("evidence_sufficiency_label") or qualitative.get("evidence_sufficiency_label"),
+        "level_reason": risk.get("level_reason") or qualitative.get("level_reason", ""),
+        "scope": risk.get("scope") or qualitative.get("scope", ""),
+        "scope_note": qualitative.get("scope_note", ""),
+        "conditions": qualitative.get("conditions") or [],
+        "missing_key_data": risk.get("missing_info") or qualitative.get("missing_key_data") or [],
+        "decisive_missing": qualitative.get("decisive_missing") or [],
+        "cross_check": risk.get("cross_check") or None,
+    }
+
+
+def _build_response_advice(state: dict) -> dict:
+    """生成个性化防范建议草稿（知识库依据 + LLM 组织）并登记人工审核单。
+
+    失败/无依据都不伪装：返回的 `generated_by`/`notices` 会如实说明；
+    任何情况下都**不**把 AI 草稿当成正式建议——正式建议只在审核通过后由审核接口产出。
+    """
+    risk = state.get("risk_result") or {}
+    qualitative = risk.get("qualitative") or {}
+    data = state.get("data_result") or {}
+    historical = data.get("historical_evidence") or {}
+    environment = data.get("environment") or {}
+    intent = state.get("research_intent") or {}
+    hazard_type = str(state.get("hazard_type") or "")
+
+    try:
+        from aegis.agents.hazards.advice import generate_advice
+        from aegis.agents.hazards.hazard_registry import HAZARD_CN_NAME
+        from aegis.knowledge.response_kb import search_knowledge
+
+        entries = search_knowledge(
+            hazard_type,
+            " ".join([str(state.get("user_request") or ""), str(state.get("region") or "")] + list(intent.get("triggers") or [])),
+        )
+        advice = generate_advice(
+            hazard_type=hazard_type,
+            hazard_cn=HAZARD_CN_NAME.get(hazard_type, hazard_type),
+            region=str(state.get("region") or ""),
+            user_request=str(state.get("user_request") or ""),
+            risk_level=str(risk.get("risk_level") or "undetermined"),
+            evidence_sufficiency=str(risk.get("evidence_sufficiency") or ""),
+            level_reason=str(risk.get("level_reason") or ""),
+            conditions=list(qualitative.get("conditions") or []),
+            historical=historical,
+            environment=environment,
+            intent=intent,
+            knowledge_entries=entries,
+        )
+    except Exception as exc:  # 建议生成是增强项：失败不阻断闭环收尾
+        log.warning("[Manager/Finalize] 建议生成失败: %s", exc)
+        advice = {
+            "advice": [],
+            "knowledge_refs": [],
+            "generated_by": "none",
+            "llm_used": False,
+            "notices": [f"建议生成失败：{type(exc).__name__}"],
+            "kb_version": "",
+        }
+
+    # 登记人工审核单（AI 草稿，未经审核不得作为正式建议）
+    review_id = ""
+    try:
+        from aegis.services.review import get_review_store
+
+        item = get_review_store().create(
+            event_id=str(state.get("event_id") or ""),
+            hazard_type=hazard_type,
+            region=str(state.get("region") or ""),
+            ai_analysis={
+                "risk_level": risk.get("risk_level"),
+                "evidence_sufficiency": risk.get("evidence_sufficiency"),
+                "level_reason": risk.get("level_reason"),
+                "conditions": qualitative.get("conditions") or [],
+                "scope": risk.get("scope"),
+            },
+            ai_advice=advice,
+        )
+        review_id = item["review_id"]
+    except Exception as exc:
+        log.warning("[Manager/Finalize] 审核单登记失败: %s", exc)
+
+    return {
+        **advice,
+        "review_id": review_id,
+        "review_status": "ai_draft" if review_id else "",
+        "is_formal": False,  # AI 草稿永远不是正式建议
+        "note": "以上为 AI 生成的待审建议草稿；经人工审核通过后才形成正式建议。",
+    }
+
+
+def _build_image_evidence(state: dict) -> dict:
+    """用户上传图片证据（辅助证据）。无图片时返回空块（count=0）。"""
+    image_ids = list(state.get("image_ids") or [])
+    if not image_ids:
+        return {"count": 0, "kind": "user_uploaded_image", "role": "auxiliary_evidence", "images": []}
+    try:
+        from aegis.agents.hazards.user_image import build_image_evidence
+
+        return build_image_evidence(image_ids)
+    except Exception as exc:
+        log.warning("[Manager/Finalize] 图片证据汇总失败: %s", exc)
+        return {"count": 0, "kind": "user_uploaded_image", "role": "auxiliary_evidence", "images": [], "note": f"图片证据汇总失败：{type(exc).__name__}"}
+
+
 def finalize_node(state: dict) -> dict:
     task_status = _decide_task_status(state)
     retry_counts = state.get("retry_counts") or {}
+    _response_advice = _build_response_advice(state)
+    _image_evidence = _build_image_evidence(state)
 
     agent_status = {}
     for a in AGENT_ORDER:
@@ -117,9 +245,16 @@ def finalize_node(state: dict) -> dict:
             "note": "阈值/权重/参数类建议不会被自动执行，仅作为待人工审核记录呈现；返工=重新完整调用相应 Agent，不修改任何历史结论。",
         },
         "mock_disclosure": _mock_disclosure(state),
+        "research_intent": state.get("research_intent") or {},
+        "evidence_summary": _evidence_summary(state),
+        # 个性化防范建议草稿（知识库依据 + LLM；未经审核，非正式建议）
+        "response_advice": _response_advice,
+        # 用户上传图片（辅助证据；视觉识别能力如实标注）
+        "image_evidence": _image_evidence,
         "capability_limits": [
-            "region/analysis_time 仅记入任务上下文：Data Agent 当前不按这两个参数过滤数据，该能力尚未实现。",
-            "五灾种规则/模型均为 MOCK-v0.1 玩具实现，流程通过不代表地质灾害预测能力已经过专业验证。",
+            "历史案例是经验证据，不是当前实时风险，也不是模型训练标签；结论必须结合当前环境数据判读。",
+            "当前环境数据仅在平台真实接上的源（如外部降水腿/站点画像）可用时参与分析；不可用时已如实标注。",
+            "定量因子引擎权重为 MOCK-v0.1、R 为原型候选公式；定性路径为显式规则，均未经专业验证。",
         ],
         "summary_text": _summary_text(state, task_status, agent_status),
     }

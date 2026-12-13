@@ -105,9 +105,10 @@ class ManagerState(TypedDict, total=False):
     event_id: str  # 任务业务标识（同时用作 Checkpoint thread_id）
     trace_id: str  # 链路追踪号；经总线派单时随请求带下去，让闭环的每一步可归因
     user_request: str  # 用户原始输入文本
+    research_intent: dict  # 研究意图解析结果（focus/triggers/time_window/data_needs…）
     task_type: str  # 六类之一（空则按 full_analysis）
     hazard_type: str  # 标准灾种键（task_analyze 归一化后写入）
-    region: str  # 仅记入上下文（Data Agent 不按此过滤，报告中说明）
+    region: str  # 关注区域；Data Agent 据此对历史目录做真实文本过滤（见 real_data_source）
     analysis_time: str  # 仅记入上下文（同上）
     require_simulation: bool  # 用户明确要求模拟为强制环节（覆盖 SIMULATION_OPTIONAL）
     llm_polish: bool  # 最终报告是否启用 LLM 润色（默认关；失败自动兜底）
@@ -129,6 +130,8 @@ class ManagerState(TypedDict, total=False):
 
     # === Simulation 直传情景（集成测试确定性用；正常任务为空）===
     preset_scenario_configs: list
+    # === 用户上传图片（辅助证据；与监测数据/历史案例分列）===
+    image_ids: list
 
     # === 执行状态与日志 ===
     agent_status: dict  # agent -> 交付物 status 原值 / "provided" / "skipped"

@@ -55,7 +55,13 @@ def run_data(state: dict) -> dict:
     """Data Agent：返回最终平铺 State（全量保留 —— 下游就按平铺口径读取）。"""
     from aegis.agents.hazards.data_agent.main import run_data_agent
 
-    return run_data_agent(_task_desc(state, "获取并处理观测数据"), hazard_type=state["hazard_type"])
+    # region + research_intent 都是真实取数/证据聚合的输入（不再只是任务描述文本）。
+    return run_data_agent(
+        _task_desc(state, "获取并处理观测数据"),
+        hazard_type=state["hazard_type"],
+        region=str(state.get("region") or ""),
+        research_intent=state.get("research_intent") or {},
+    )
 
 
 def run_risk(state: dict) -> dict:
@@ -194,6 +200,10 @@ def bus_request_for(agent_name: str, state: dict) -> tuple[str, Action, dict[str
             fetch=True,
             task=task,
         )
+        # region 是真实取数过滤条件：契约里 field 名是 region_code，本体同时认 region/region_code。
+        payload["region"] = str(state.get("region") or "")
+        # 研究意图随取数请求下去：证据聚合要按用户问的触发因素标注历史印证强度。
+        payload["research_intent"] = state.get("research_intent") or {}
     elif agent_name == AGENT_RISK:
         payload = factor_risk_request(
             hazard_type=hazard_type,

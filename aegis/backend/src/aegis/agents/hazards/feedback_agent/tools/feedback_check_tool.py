@@ -107,13 +107,20 @@ _ISO_Z_RE = re.compile(r"Z$")
 
 
 def _parse_time(value):
-    """解析 ISO8601 时间字符串（兼容尾部 Z）；失败返回 None。"""
+    """解析 ISO8601 时间字符串（兼容尾部 Z）；失败返回 None。
+
+    统一补 UTC 时区：历史目录（真实事件）的时间串常不带时区（如 `2016-07-09T00:00:00`），
+    `fromisoformat` 会得到 naive datetime；与 `datetime.now(UTC)`（aware）相减会抛
+    `TypeError: can't subtract offset-naive and offset-aware datetimes`——数据过期检查
+    因此直接崩掉整条 Feedback 腿。缺时区即按 UTC 解释，与 `result_check_node._parse_iso` 同口径。
+    """
     if not value or not isinstance(value, str):
         return None
     try:
-        return datetime.fromisoformat(_ISO_Z_RE.sub("+00:00", value.strip()))
+        parsed = datetime.fromisoformat(_ISO_Z_RE.sub("+00:00", value.strip()))
     except Exception:
         return None
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
 
 
 def _issue(seq, category, agent, severity, fields, description, evidence, confidence=0.9, requires_human_review=False):
@@ -528,8 +535,13 @@ def _check_risk_block(seq, issues, hazard_key, risk_result, data_result):
                 )
             )
 
+    # 有限评估（真实历史目录缺监测因子）：Risk 标 success 但不产数值评分（R=None）、
+    # 也不走内部 validate。此时"success 却无 R / validation 未通过"是**既定的降级形态**，
+    # 不是自评矛盾——按矛盾报会把人引去查一个设计如此的东西。改为一条 info 说明。
+    limited = bool(risk_result.get("limited_assessment"))
+
     # 风险结果必须有计算依据：success 却无 R 值 / 无因子得分 → 依据缺失
-    if status == "success":
+    if status == "success" and not limited:
         if assessment.get("R") is None:
             issues.append(
                 _issue(
@@ -571,9 +583,9 @@ def _check_risk_block(seq, issues, hazard_key, risk_result, data_result):
                 )
             )
 
-    # 自评矛盾：validation 未通过但状态 success
+    # 自评矛盾：validation 未通过但状态 success（有限评估为既定降级形态，不算矛盾）
     validation = risk_result.get("validation") or {}
-    if status == "success" and validation.get("is_valid") is False:
+    if status == "success" and not limited and validation.get("is_valid") is False:
         issues.append(
             _issue(
                 seq(),

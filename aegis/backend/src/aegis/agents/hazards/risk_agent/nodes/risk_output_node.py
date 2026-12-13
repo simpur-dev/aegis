@@ -36,7 +36,8 @@ def risk_output_node(state: RiskAgentState) -> dict[str, Any]:
 
     # ---------- 判定最终状态 ----------
     if risk_result.get("limited_assessment"):
-        # real 历史目录缺监测因子的有限评估：保守等级 + 极低置信，标 success（有限）让闭环继续
+        # 定性路径：证据充分度决定状态；证据不足仍是"已尽力给出可读研判"，标 success 让闭环继续，
+        # 但等级明确是 undetermined（不是低风险），由下游如实呈现。
         status = "success"
     elif risk_result.get("needs_more_data") and not evidence:
         status = "insufficient_data"  # 没数据，让 Manager 决定是否回调 Data
@@ -62,8 +63,26 @@ def risk_output_node(state: RiskAgentState) -> dict[str, Any]:
     factor_scores = assessment.get("factor_scores", {})
     impact_factors = {k: v for k, v in factor_scores.items() if v.get("group") == "I"}
 
-    # ---------- 置信度（生产方自产：覆盖率 + 验证结果，mock 方法封顶 0.60）----------
-    confidence, confidence_basis = assess_confidence(assessment.get("completeness", {}), validation)
+    # ---------- 置信度 ----------
+    # 定量路径：覆盖率+验证推导（旧口径，仍是 MOCK 方法）。
+    # 定性路径：**不再输出虚假概率百分比**，改用"证据充分度"分级；
+    #   `confidence` 字段仅为平台契约兼容保留（契约强制 0..1），其值由证据充分度映射，
+    #   `confidence_basis` 明写"非概率标定"，展示层优先读 evidence_sufficiency。
+    qualitative = risk_result.get("qualitative") or {}
+    # 只有"纯定性路径"才用证据充分度替代置信度；定量路径（含双路径交叉验证）仍用覆盖率口径，
+    # 因为它的 completeness/validation 是真实算出来的。判据必须是 assessment_path，
+    # 不能用"有没有 qualitative 字典"——定量路径也会带一份 qualitative 做交叉验证。
+    is_qualitative = risk_result.get("assessment_path") == "qualitative"
+    if is_qualitative:
+        sufficiency = str(qualitative.get("evidence_sufficiency") or "insufficient")
+        # 映射仅用于契约兼容，不代表概率：sufficient→0.6 / partial→0.4 / insufficient→0.2
+        confidence = {"sufficient": 0.6, "partial": 0.4, "insufficient": 0.2}.get(sufficiency, 0.2)
+        confidence_basis = (
+            f"evidence_sufficiency={sufficiency}（非概率标定，仅契约兼容占位）；"
+            f"{qualitative.get('evidence_sufficiency_reason', '')}"
+        )[:200]
+    else:
+        confidence, confidence_basis = assess_confidence(assessment.get("completeness", {}), validation)
 
     # ---------- 数据出处（一等字段）：输入证据的 kind/sources + 本次研判的方法 ----------
     request_provenance = DataProvenance.from_payload(state.get("data_provenance"))
@@ -81,6 +100,21 @@ def risk_output_node(state: RiskAgentState) -> dict[str, Any]:
     final_output = {
         "status": status,
         "hazard_type": hazard_type,  # ★ 灾种标准键
+        # 有限评估标记：真实历史目录缺监测因子时 assess 走 `_limited_return`，标 success
+        # 但 assessment_status 仍是 insufficient_data。这个标记必须传给下游（Warning 据此
+        # 区分"有限但可用"与"引擎真评分"），否则 assess 放行的有限评估会在 Warning 门口
+        # 被 assessment_status 硬门再次拒绝——同一份结论两处口径打架。
+        "evidence_refs": [],  # 由 evidence 字段承载；此处保留契约键
+        "limited_assessment": bool(risk_result.get("limited_assessment")),
+        # 研判路径：quantitative（有真实监测因子）/ qualitative（条件证据）/ quantitative+qualitative
+        "assessment_path": risk_result.get("assessment_path", "quantitative"),
+        "qualitative": qualitative,
+        "cross_check": risk_result.get("cross_check") or None,
+        # 证据充分度（分级）：展示层优先读这两个键，不再读虚假置信度百分比
+        "evidence_sufficiency": risk_result.get("evidence_sufficiency") or qualitative.get("evidence_sufficiency"),
+        "evidence_sufficiency_label": risk_result.get("evidence_sufficiency_label") or qualitative.get("evidence_sufficiency_label"),
+        "scope": risk_result.get("scope") or ("hazard_only" if is_qualitative else "quantitative"),
+        "level_reason": risk_result.get("level_reason", ""),
         "risk_level": risk_result.get("risk_level", "unknown"),  # 引擎 MOCK 阈值的临时等级
         "provisional_level_status": assessment.get("provisional_level_status", "mock_thresholds"),  # ★ 等级阈值来源标记
         "risk_factors": state.get("risk_factors", []),

@@ -37,7 +37,7 @@ from aegis.agents.hazards.risk_agent.errors import AssessRejected
 from aegis.agents.hazards.risk_agent.evidence_pull import pull_evidence
 from aegis.agents.hazards.risk_agent.main import LEVEL_FROM_PROVISIONAL, SOURCE_MARK, run_risk_agent
 from aegis.domain.assess import CONTRACT_VERSION, AssessErrorCode, AssessRequest
-from aegis.domain.enums import Action
+from aegis.domain.enums import Action, RiskLevel
 from aegis.domain.messages import AgentMessage
 from aegis.errors import ErrorCode
 
@@ -175,7 +175,12 @@ class FactorAssessAgent(AgentKit):
             )
         provisional = str(result.get("risk_level") or "")
         level = LEVEL_FROM_PROVISIONAL.get(provisional)
-        if level is None:
+        # 证据不足（undetermined）不是"算出来是低风险"：平台 RiskLevel 没有"未知"档，
+        # 因此给向平台的那一格里**不冒充任何实际等级**——用 NONE 占位但 `human_review_suggested`
+        # 与 assessment.scope/evidence_sufficiency 明说"未定级、证据不足"；
+        # 闭环内部读 `native`，看到的仍是 risk_level="undetermined"。
+        undetermined = provisional == "undetermined"
+        if level is None and not undetermined:
             # "算不出来"不能落成平台 5（无风险）：宁可拒绝，也不做假定级。
             raise HazardRejected(
                 ErrorCode.INTERNAL,
@@ -184,12 +189,13 @@ class FactorAssessAgent(AgentKit):
             )
         events = (data_result.get("processed_data") or {}).get("events") or []
         region = str(events[0].get("region", "unknown")) if events and isinstance(events[0], dict) else "unknown"
+        contract_level = int(level) if level is not None else int(RiskLevel.NONE)
         return with_native(
             factor_risk_response(
                 {
                     "hazard_type": hazard_type,
                     "region_code": region,
-                    "risk_level": int(level),
+                    "risk_level": contract_level,
                     "confidence": float(result.get("confidence") or 0.0),
                     "confidence_basis": str(result.get("confidence_basis") or ""),
                     "rationale": str(result.get("reasoning") or ""),
