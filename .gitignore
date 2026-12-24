@@ -105,3 +105,5 @@ backend/src/aegis/agents/hazards/feedback_agent/memory/
 # 临时件与大体积参考件（不入库）
 /update-test.bundle
 *.bundle
+
+.commandcode/
