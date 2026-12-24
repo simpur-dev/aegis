@@ -21,6 +21,17 @@ _SCRATCH = Path(tempfile.gettempdir()) / "aegis-pytest" / _WORKER
 _SCRATCH.mkdir(parents=True, exist_ok=True)
 os.environ["AEGIS_HAZARD_FEEDBACK_MEMORY"] = str(_SCRATCH / "feedback_memory.json")
 os.environ["AEGIS_HAZARD_CHECKPOINT_DB"] = str(_SCRATCH / "manager_checkpoints.sqlite")
+# 单测默认不联网：在线降水/地形取数需要显式打开（真实网络验收单独跑）。
+os.environ.setdefault("AEGIS_PRECIP_LIVE_ENABLED", "0")
+os.environ.setdefault("AEGIS_WEATHER_LIVE_ENABLED", "0")
+os.environ.setdefault("AEGIS_SATELLITE_ENABLED", "0")
+os.environ.setdefault("AEGIS_LANDCOVER_ENABLED", "0")
+os.environ.setdefault("AEGIS_TERRAIN_ENABLED", "0")
+os.environ.setdefault("AEGIS_ZONES_ENABLED", "0")
+# 既有 Simulation 单测覆盖 MOCK-v0.1 回归路径；正式链路默认 professional。
+os.environ.setdefault("AEGIS_SIMULATION_MODE", "legacy")
+# 单测默认不联网检索文献（真实检索由专门的用例显式打开）。
+os.environ.setdefault("AEGIS_LITERATURE_ENABLED", "0")
 
 from aegis.bus.gateway import AgentGateway  # noqa: E402
 from aegis.bus.inmemory import InMemoryBus  # noqa: E402

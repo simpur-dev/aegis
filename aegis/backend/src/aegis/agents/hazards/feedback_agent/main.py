@@ -39,6 +39,8 @@ def run_feedback_agent(
     warning_result: dict | None = None,
     event_id: str = "",
     external_feedback=None,
+    research_result: dict | None = None,
+    advice_result: dict | None = None,
     max_iterations: int = 2,
     test_hooks: dict | None = None,
 ) -> dict:
@@ -51,6 +53,8 @@ def run_feedback_agent(
         risk_result       Risk Agent 最终 risk_result（只读）
         simulation_result 可选；Simulation Agent 最终 simulation_result（只读）
         warning_result    可选；Warning Agent 最终 warning_result（只读）
+        research_result   可选；研究腿交付物（只读；证据核查用）
+        advice_result     可选；建议草稿（只读；证据核查用）
         event_id          事件业务标识（缺省自动生成）
         external_feedback 可选；外部实际反馈记录（接口见 feedback_memory_tool）
         max_iterations    反思最大轮数（防无限循环），默认 2
@@ -65,6 +69,8 @@ def run_feedback_agent(
         "risk_result": risk_result or {},
         "simulation_result": simulation_result or {},
         "warning_result": warning_result or {},
+        "research_result": research_result or {},
+        "advice_result": advice_result or {},
         "external_feedback": external_feedback or {},
         "collected_context": {},
         "detected_issues": [],

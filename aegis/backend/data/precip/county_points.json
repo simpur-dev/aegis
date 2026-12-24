@@ -1,0 +1,600 @@
+{
+  "schema": "aegis.precip.county_points.v1",
+  "source_name": "DataV GeoAtlas 行政区划边界（阿里云）",
+  "source_urls": [
+    "https://geo.datav.aliyun.com/areas_v3/bound/540400_full.json",
+    "https://geo.datav.aliyun.com/areas_v3/bound/540200_full.json",
+    "https://geo.datav.aliyun.com/areas_v3/bound/540300_full.json"
+  ],
+  "fetched_at": "2026-12-13",
+  "point_kind": "administrative_center",
+  "note": "center 为行政区划中心点（县城/驻地），不是县域面积中心或面平均；centroid 为边界几何质心，仅供对照。别名只收录可核对的县名与驻地市名。",
+  "points": [
+    {
+      "adcode": "540202",
+      "name": "桑珠孜区",
+      "aliases": [
+        "桑珠孜区",
+        "桑珠孜",
+        "日喀则",
+        "Shigatse"
+      ],
+      "prefecture": "日喀则市",
+      "latitude": 29.267003,
+      "longitude": 88.88667,
+      "centroid": {
+        "latitude": 29.261615,
+        "longitude": 88.951233
+      },
+      "level": "district"
+    },
+    {
+      "adcode": "540221",
+      "name": "南木林县",
+      "aliases": [
+        "南木林县",
+        "南木林"
+      ],
+      "prefecture": "日喀则市",
+      "latitude": 29.680459,
+      "longitude": 89.099434,
+      "centroid": {
+        "latitude": 29.809477,
+        "longitude": 89.374655
+      },
+      "level": "district"
+    },
+    {
+      "adcode": "540222",
+      "name": "江孜县",
+      "aliases": [
+        "江孜县",
+        "江孜"
+      ],
+      "prefecture": "日喀则市",
+      "latitude": 28.908845,
+      "longitude": 89.605044,
+      "centroid": {
+        "latitude": 28.903864,
+        "longitude": 89.663374
+      },
+      "level": "district"
+    },
+    {
+      "adcode": "540223",
+      "name": "定日县",
+      "aliases": [
+        "定日县",
+        "定日"
+      ],
+      "prefecture": "日喀则市",
+      "latitude": 28.656667,
+      "longitude": 87.123887,
+      "centroid": {
+        "latitude": 28.47135,
+        "longitude": 86.993064
+      },
+      "level": "district"
+    },
+    {
+      "adcode": "540224",
+      "name": "萨迦县",
+      "aliases": [
+        "萨迦县",
+        "萨迦"
+      ],
+      "prefecture": "日喀则市",
+      "latitude": 28.901077,
+      "longitude": 88.023007,
+      "centroid": {
+        "latitude": 28.847156,
+        "longitude": 88.342235
+      },
+      "level": "district"
+    },
+    {
+      "adcode": "540225",
+      "name": "拉孜县",
+      "aliases": [
+        "拉孜县",
+        "拉孜"
+      ],
+      "prefecture": "日喀则市",
+      "latitude": 29.085136,
+      "longitude": 87.63743,
+      "centroid": {
+        "latitude": 29.172171,
+        "longitude": 87.851517
+      },
+      "level": "district"
+    },
+    {
+      "adcode": "540226",
+      "name": "昂仁县",
+      "aliases": [
+        "昂仁县",
+        "昂仁"
+      ],
+      "prefecture": "日喀则市",
+      "latitude": 29.294758,
+      "longitude": 87.23578,
+      "centroid": {
+        "latitude": 29.914846,
+        "longitude": 86.647755
+      },
+      "level": "district"
+    },
+    {
+      "adcode": "540227",
+      "name": "谢通门县",
+      "aliases": [
+        "谢通门县",
+        "谢通门"
+      ],
+      "prefecture": "日喀则市",
+      "latitude": 29.431597,
+      "longitude": 88.260517,
+      "centroid": {
+        "latitude": 29.909197,
+        "longitude": 88.075375
+      },
+      "level": "district"
+    },
+    {
+      "adcode": "540228",
+      "name": "白朗县",
+      "aliases": [
+        "白朗县",
+        "白朗"
+      ],
+      "prefecture": "日喀则市",
+      "latitude": 29.106627,
+      "longitude": 89.263618,
+      "centroid": {
+        "latitude": 28.811026,
+        "longitude": 89.098067
+      },
+      "level": "district"
+    },
+    {
+      "adcode": "540229",
+      "name": "仁布县",
+      "aliases": [
+        "仁布县",
+        "仁布"
+      ],
+      "prefecture": "日喀则市",
+      "latitude": 29.230299,
+      "longitude": 89.843207,
+      "centroid": {
+        "latitude": 29.217633,
+        "longitude": 89.969367
+      },
+      "level": "district"
+    },
+    {
+      "adcode": "540230",
+      "name": "康马县",
+      "aliases": [
+        "康马县",
+        "康马"
+      ],
+      "prefecture": "日喀则市",
+      "latitude": 28.554719,
+      "longitude": 89.683406,
+      "centroid": {
+        "latitude": 28.437105,
+        "longitude": 89.646821
+      },
+      "level": "district"
+    },
+    {
+      "adcode": "540231",
+      "name": "定结县",
+      "aliases": [
+        "定结县",
+        "定结",
+        "Dinggye"
+      ],
+      "prefecture": "日喀则市",
+      "latitude": 28.36409,
+      "longitude": 87.767723,
+      "centroid": {
+        "latitude": 28.230479,
+        "longitude": 87.90725
+      },
+      "level": "district"
+    },
+    {
+      "adcode": "540232",
+      "name": "仲巴县",
+      "aliases": [
+        "仲巴县",
+        "仲巴"
+      ],
+      "prefecture": "日喀则市",
+      "latitude": 29.768336,
+      "longitude": 84.032826,
+      "centroid": {
+        "latitude": 30.478688,
+        "longitude": 83.656298
+      },
+      "level": "district"
+    },
+    {
+      "adcode": "540233",
+      "name": "亚东县",
+      "aliases": [
+        "亚东县",
+        "亚东"
+      ],
+      "prefecture": "日喀则市",
+      "latitude": 27.482772,
+      "longitude": 88.906806,
+      "centroid": {
+        "latitude": 27.808115,
+        "longitude": 89.073416
+      },
+      "level": "district"
+    },
+    {
+      "adcode": "540234",
+      "name": "吉隆县",
+      "aliases": [
+        "吉隆县",
+        "吉隆"
+      ],
+      "prefecture": "日喀则市",
+      "latitude": 28.852416,
+      "longitude": 85.298349,
+      "centroid": {
+        "latitude": 28.86175,
+        "longitude": 85.299167
+      },
+      "level": "district"
+    },
+    {
+      "adcode": "540235",
+      "name": "聂拉木县",
+      "aliases": [
+        "聂拉木县",
+        "聂拉木"
+      ],
+      "prefecture": "日喀则市",
+      "latitude": 28.15595,
+      "longitude": 85.981953,
+      "centroid": {
+        "latitude": 28.592979,
+        "longitude": 86.060205
+      },
+      "level": "district"
+    },
+    {
+      "adcode": "540236",
+      "name": "萨嘎县",
+      "aliases": [
+        "萨嘎县",
+        "萨嘎"
+      ],
+      "prefecture": "日喀则市",
+      "latitude": 29.328194,
+      "longitude": 85.234622,
+      "centroid": {
+        "latitude": 29.397676,
+        "longitude": 85.076198
+      },
+      "level": "district"
+    },
+    {
+      "adcode": "540237",
+      "name": "岗巴县",
+      "aliases": [
+        "岗巴县",
+        "岗巴"
+      ],
+      "prefecture": "日喀则市",
+      "latitude": 28.274371,
+      "longitude": 88.518903,
+      "centroid": {
+        "latitude": 28.309025,
+        "longitude": 88.565972
+      },
+      "level": "district"
+    },
+    {
+      "adcode": "540302",
+      "name": "卡若区",
+      "aliases": [
+        "卡若区",
+        "卡若",
+        "昌都",
+        "Chamdo"
+      ],
+      "prefecture": "昌都市",
+      "latitude": 31.137035,
+      "longitude": 97.178255,
+      "centroid": {
+        "latitude": 31.442572,
+        "longitude": 97.238019
+      },
+      "level": "district"
+    },
+    {
+      "adcode": "540321",
+      "name": "江达县",
+      "aliases": [
+        "江达县",
+        "江达",
+        "Baxoi"
+      ],
+      "prefecture": "昌都市",
+      "latitude": 31.499534,
+      "longitude": 98.218351,
+      "centroid": {
+        "latitude": 31.803633,
+        "longitude": 98.035567
+      },
+      "level": "district"
+    },
+    {
+      "adcode": "540322",
+      "name": "贡觉县",
+      "aliases": [
+        "贡觉县",
+        "贡觉"
+      ],
+      "prefecture": "昌都市",
+      "latitude": 30.859206,
+      "longitude": 98.271191,
+      "centroid": {
+        "latitude": 30.741403,
+        "longitude": 98.488712
+      },
+      "level": "district"
+    },
+    {
+      "adcode": "540323",
+      "name": "类乌齐县",
+      "aliases": [
+        "类乌齐县",
+        "类乌齐"
+      ],
+      "prefecture": "昌都市",
+      "latitude": 31.213048,
+      "longitude": 96.601259,
+      "centroid": {
+        "latitude": 31.427845,
+        "longitude": 96.403052
+      },
+      "level": "district"
+    },
+    {
+      "adcode": "540324",
+      "name": "丁青县",
+      "aliases": [
+        "丁青县",
+        "丁青"
+      ],
+      "prefecture": "昌都市",
+      "latitude": 31.410681,
+      "longitude": 95.597748,
+      "centroid": {
+        "latitude": 31.665971,
+        "longitude": 95.315823
+      },
+      "level": "district"
+    },
+    {
+      "adcode": "540325",
+      "name": "察雅县",
+      "aliases": [
+        "察雅县",
+        "察雅"
+      ],
+      "prefecture": "昌都市",
+      "latitude": 30.653038,
+      "longitude": 97.565701,
+      "centroid": {
+        "latitude": 30.581063,
+        "longitude": 97.840509
+      },
+      "level": "district"
+    },
+    {
+      "adcode": "540326",
+      "name": "八宿县",
+      "aliases": [
+        "八宿县",
+        "八宿"
+      ],
+      "prefecture": "昌都市",
+      "latitude": 30.053408,
+      "longitude": 96.917893,
+      "centroid": {
+        "latitude": 30.158147,
+        "longitude": 96.876855
+      },
+      "level": "district"
+    },
+    {
+      "adcode": "540327",
+      "name": "左贡县",
+      "aliases": [
+        "左贡县",
+        "左贡"
+      ],
+      "prefecture": "昌都市",
+      "latitude": 29.671335,
+      "longitude": 97.840532,
+      "centroid": {
+        "latitude": 29.557968,
+        "longitude": 97.801161
+      },
+      "level": "district"
+    },
+    {
+      "adcode": "540328",
+      "name": "芒康县",
+      "aliases": [
+        "芒康县",
+        "芒康"
+      ],
+      "prefecture": "昌都市",
+      "latitude": 29.686615,
+      "longitude": 98.596444,
+      "centroid": {
+        "latitude": 29.614572,
+        "longitude": 98.61533
+      },
+      "level": "district"
+    },
+    {
+      "adcode": "540329",
+      "name": "洛隆县",
+      "aliases": [
+        "洛隆县",
+        "洛隆"
+      ],
+      "prefecture": "昌都市",
+      "latitude": 30.741947,
+      "longitude": 95.823418,
+      "centroid": {
+        "latitude": 30.731554,
+        "longitude": 95.907566
+      },
+      "level": "district"
+    },
+    {
+      "adcode": "540330",
+      "name": "边坝县",
+      "aliases": [
+        "边坝县",
+        "边坝"
+      ],
+      "prefecture": "昌都市",
+      "latitude": 30.933849,
+      "longitude": 94.707504,
+      "centroid": {
+        "latitude": 30.885255,
+        "longitude": 94.594782
+      },
+      "level": "district"
+    },
+    {
+      "adcode": "540402",
+      "name": "巴宜区",
+      "aliases": [
+        "巴宜区",
+        "巴宜",
+        "林芝",
+        "Nyingchi"
+      ],
+      "prefecture": "林芝市",
+      "latitude": 29.653732,
+      "longitude": 94.360987,
+      "centroid": {
+        "latitude": 29.77645,
+        "longitude": 94.375395
+      },
+      "level": "district"
+    },
+    {
+      "adcode": "540421",
+      "name": "工布江达县",
+      "aliases": [
+        "工布江达县",
+        "工布江达"
+      ],
+      "prefecture": "林芝市",
+      "latitude": 29.88447,
+      "longitude": 93.246515,
+      "centroid": {
+        "latitude": 30.018359,
+        "longitude": 93.236424
+      },
+      "level": "district"
+    },
+    {
+      "adcode": "540422",
+      "name": "米林县",
+      "aliases": [
+        "米林县",
+        "米林"
+      ],
+      "prefecture": "林芝市",
+      "latitude": 29.213811,
+      "longitude": 94.213679,
+      "centroid": {
+        "latitude": 29.242149,
+        "longitude": 94.010229
+      },
+      "level": "district"
+    },
+    {
+      "adcode": "540423",
+      "name": "墨脱县",
+      "aliases": [
+        "墨脱县",
+        "墨脱"
+      ],
+      "prefecture": "林芝市",
+      "latitude": 29.32573,
+      "longitude": 95.332245,
+      "centroid": {
+        "latitude": 28.723177,
+        "longitude": 95.003154
+      },
+      "level": "district"
+    },
+    {
+      "adcode": "540424",
+      "name": "波密县",
+      "aliases": [
+        "波密县",
+        "波密",
+        "Bomi",
+        "Bomê"
+      ],
+      "prefecture": "林芝市",
+      "latitude": 29.858771,
+      "longitude": 95.768151,
+      "centroid": {
+        "latitude": 30.11911,
+        "longitude": 95.549302
+      },
+      "level": "district"
+    },
+    {
+      "adcode": "540425",
+      "name": "察隅县",
+      "aliases": [
+        "察隅县",
+        "察隅"
+      ],
+      "prefecture": "林芝市",
+      "latitude": 28.660244,
+      "longitude": 97.465002,
+      "centroid": {
+        "latitude": 28.677849,
+        "longitude": 97.057384
+      },
+      "level": "district"
+    },
+    {
+      "adcode": "540426",
+      "name": "朗县",
+      "aliases": [
+        "朗县",
+        "朗"
+      ],
+      "prefecture": "林芝市",
+      "latitude": 29.0446,
+      "longitude": 93.073429,
+      "centroid": {
+        "latitude": 28.956601,
+        "longitude": 93.101244
+      },
+      "level": "district"
+    }
+  ]
+}

@@ -40,6 +40,8 @@ backend/data/*
 !/backend/data/precip/stations.csv
 !/backend/data/precip/stations.provenance.jsonl
 !/backend/data/precip/station_daily.csv
+# 县域坐标表：只保存可追溯的行政中心点（DataV 边界），支撑在线降水取数，属配置资产不是观测数据。
+!/backend/data/precip/county_points.json
 !/backend/data/precip/map_rain/
 /backend/data/precip/map_rain/*
 !/backend/data/precip/map_rain/20[0-9][0-9].json

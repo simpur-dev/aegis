@@ -18,6 +18,8 @@ from aegis.agents.hazards.manager_agent.state import (
     TASK_INSUFFICIENT_DATA,
 )
 
+from aegis.agents.hazards.manager_agent.progress import emit_progress
+
 log = logging.getLogger("aegis.agents.hazards.manager_agent.nodes.task_plan_node")
 
 
@@ -26,7 +28,7 @@ def task_plan_node(state: dict) -> dict:
     updates: dict = {"error_history": list(state.get("error_history") or [])}
 
     task_type = state.get("task_type", "full_analysis")
-    plan = planner.build_plan(task_type)
+    plan, rationale = planner.build_dynamic_plan(task_type, state)
     missing = planner.check_plan_dependencies(task_type, state)
 
     if missing:
@@ -40,6 +42,7 @@ def task_plan_node(state: dict) -> dict:
 
     updates["execution_plan"] = plan
     updates["pending_agents"] = list(plan)
+    updates["plan_rationale"] = rationale
     # 登记外部直供的上游交付物（不在计划内但已可用）
     agent_status = dict(state.get("agent_status") or {})
     provided = [a for a in AGENT_ORDER if a not in plan and (state.get(AGENT_RESULT_KEY[a], {}) or {})]
@@ -48,4 +51,8 @@ def task_plan_node(state: dict) -> dict:
     updates["agent_status"] = agent_status
 
     log.info(f"[Manager/Plan] task_type={task_type} → 执行计划={plan}" + (f" | 直供上游={provided}" if provided else ""))
+    emit_progress(
+        str(state.get("event_id") or ""),
+        {"type": "plan", "execution_plan": list(plan), "rationale": rationale, "task_type": task_type},
+    )
     return updates

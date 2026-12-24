@@ -71,6 +71,9 @@ export default defineConfig({
     environment: 'jsdom',
     globals: true,
     include: ['src/**/*.spec.ts'],
+    // Node 25 自带的实验性全局 localStorage 是残缺对象，会盖掉 jsdom 的实现；
+    // setup 里把它换回 window.localStorage（只修环境，不改任何用例）。
+    setupFiles: ['./src/vitest.setup.ts'],
     coverage: {
       provider: 'v8',
       reporter: ['text', 'json-summary'],

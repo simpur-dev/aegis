@@ -56,9 +56,9 @@ def _evidence_sufficiency(conditions: list[dict]) -> tuple[str, str]:
     if total == 0:
         return INSUFFICIENT, "没有可用的评价条件"
     if decisive and not decisive_known:
-        return INSUFFICIENT, f"决定性条件全部缺少数据（{len(decisive)} 项），无法研判"
+        return INSUFFICIENT, f"决定性条件均无法判定（{len(decisive)} 项：缺数据或缺可核验判据），无法研判"
     if len(known) == 0:
-        return INSUFFICIENT, "所有评价条件均缺少真实数据"
+        return INSUFFICIENT, "所有评价条件均无法判定（缺数据或缺可核验判据）"
     if decisive_known and len(decisive_known) == len(decisive) and len(known) >= total - 1:
         return SUFFICIENT, f"{len(known)}/{total} 项条件有真实数据支撑"
     return PARTIAL, f"{len(known)}/{total} 项条件有真实数据支撑，关键条件仍有缺失"
@@ -91,24 +91,147 @@ def _decide_level(conditions: list[dict], historical: dict) -> tuple[str, str]:
     # 3) 决定性条件全部得到支持
     if decisive and len(decisive_supported) == len(decisive):
         case_count = int((historical or {}).get("case_count") or 0)
-        if case_count > 0 and len(supporting_supported) >= max(1, len(supporting) // 2):
+        labels = "、".join(c["label"] for c in decisive_supported)
+        supporting_enough = len(supporting_supported) >= max(1, len(supporting) // 2)
+        if case_count > 0 and supporting_enough:
             return "medium", (
-                f"决定性条件全部具备（{'、'.join(c['label'] for c in decisive_supported)}），"
-                f"且本区有 {case_count} 条历史案例印证、多数支持性条件成立：判断为具备形成条件的中等危险性"
+                f"决定性条件全部具备（{labels}），且本区有 {case_count} 条历史案例印证、"
+                "多数支持性条件成立：判断为具备形成条件的中等危险性"
+            )
+        if case_count > 0:
+            missing_support = "、".join(c["label"] for c in supporting if c["status"] == "unknown")
+            return "medium", (
+                f"决定性条件全部具备（{labels}），本区有 {case_count} 条历史案例印证；"
+                f"但支持性条件多为缺数据（{missing_support or '若干'}），证据不足以支持更高判定，仅给中等危险性"
             )
         return "medium", (
-            f"决定性条件全部具备（{'、'.join(c['label'] for c in decisive_supported)}）："
-            "具备形成条件，但缺少历史印证或支持性证据不足，仅给中等危险性"
+            f"决定性条件全部具备（{labels}）：具备形成条件，但本区无历史案例印证、"
+            "支持性证据不足，仅给中等危险性"
         )
 
     # 4) 决定性条件部分具备
+    #    旧实现返回 "low"：其余决定性条件**无法判定**时把未知落成低风险，
+    #    与本模块"unknown 绝不落成 low"的红线冲突。改为 undetermined。
     if decisive_supported:
-        return "low", (
+        unresolved = "、".join(c["label"] for c in decisive if c["status"] == UNKNOWN)
+        return "undetermined", (
             f"仅部分决定性条件具备（{'、'.join(c['label'] for c in decisive_supported)}），"
-            "其余决定性条件缺数据：在现有证据下不足以判定更高危险性"
+            f"其余决定性条件无法判定（{unresolved or '若干'}）：证据不足，不以低风险代替未知"
         )
 
     return "undetermined", "没有形成可支撑等级判断的条件组合"
+
+
+def _attention_level(conditions: list[dict], historical: dict, danger_zones: dict, environment: dict) -> dict:
+    """风险关注程度（不是正式风险等级，无加权、无自拟阈值）。
+
+    - undetermined：决定性条件无数据，无法给出任何关注提示；
+    - priority_attention：决定性条件已具备 + 有历史印证/重点区域 + 当前有降雨触发信号；
+    - attention：决定性条件具备，但触发/历史/空间证据不齐；
+    - no_attention_signal：决定性条件被现有证据否定且其余决定性条件已知。
+    """
+    decisive = [c for c in conditions if c["role"] == ROLE_DECISIVE]
+    known = [c for c in decisive if c["status"] != UNKNOWN]
+    supported = [c for c in decisive if c["status"] == SUPPORTED]
+    negated = [c for c in decisive if c["status"] == NOT_SUPPORTED]
+    precip = (environment or {}).get("precipitation") or {}
+    rainfall_signal = bool(precip) and (
+        (precip.get("max_hourly_mm") or 0) > 0 or (precip.get("sum_window_mm") or 0) > 0
+    )
+    zone_counts = (danger_zones or {}).get("zone_counts") or {}
+    historical_cases = int((historical or {}).get("case_count") or 0)
+    zone_signal = int(zone_counts.get("historical") or 0) + int(zone_counts.get("terrain_focus") or 0)
+    # 只有"落在 DEM 窗口内、带地形证据"的历史聚集区才算空间印证；
+    # 仅按文本匹配到的远距事件不升级关注程度。
+    spatial_history = sum(
+        1
+        for z in ((danger_zones or {}).get("zones") or [])
+        if z.get("category") == "historical" and z.get("terrain_evidence")
+    )
+    flags = []
+    if supported:
+        flags.append("decisive_conditions_supported")
+    if historical_cases:
+        flags.append("historical_cases_in_region")
+    if spatial_history:
+        flags.append("historical_evidence_with_terrain")
+    if rainfall_signal:
+        flags.append("current_rainfall_signal")
+    if zone_signal:
+        flags.append("danger_zones_identified")
+    if any(c["status"] == UNKNOWN for c in decisive):
+        flags.append("decisive_conditions_unknown")
+    if negated:
+        flags.append("decisive_conditions_negated")
+
+    if decisive and not known:
+        level = "undetermined"
+        summary = "决定性条件均缺少真实数据，无法给出关注程度（不以低关注代替未知）。"
+    elif supported and spatial_history and rainfall_signal:
+        level = "priority_attention"
+        summary = "决定性形成条件已具备，且有落在分析窗口内的历史/地形证据与当前降雨信号；建议优先核查，但不构成风险等级。"
+    elif supported:
+        level = "attention"
+        summary = "决定性形成条件已具备，但触发信号/历史印证/空间证据不齐；建议关注并补充数据。"
+    elif negated and len(known) == len(decisive):
+        level = "no_attention_signal"
+        summary = "决定性条件被现有证据否定，暂未形成关注信号；仍受数据覆盖限制。"
+    else:
+        level = "undetermined"
+        summary = "决定性条件部分缺数据，无法判定关注程度。"
+    return {
+        "level": level,
+        "flags": flags,
+        "summary": summary,
+        "note": "关注程度用于人工排查排序，不是风险等级、不是发生概率、不得用于正式预警发布。",
+        "inputs": {
+            "historical_cases": historical_cases,
+            "danger_zone_counts": zone_counts,
+            "rainfall_available": bool(precip),
+            "rainfall_signal": rainfall_signal,
+        },
+    }
+
+
+def _historical_comparison(intent: dict, historical: dict, environment: dict) -> dict:
+    triggers = list((intent or {}).get("triggers") or [])
+    profile = (historical or {}).get("trigger_profile") or {}
+    matched = [t for t in triggers if profile.get(t)]
+    similarities = []
+    differences = []
+    if matched:
+        similarities.append(
+            "研究关注触发与历史案例触发一致：" + "、".join(f"{t}({profile[t]}条)" for t in matched)
+        )
+    elif triggers:
+        differences.append("研究关注触发在历史案例触发分布中没有对应记录。")
+    precip = (environment or {}).get("precipitation") or {}
+    if precip:
+        similarities.append(
+            f"当前有可用降雨窗口（{precip.get('window_hours')}h，累计 {precip.get('sum_window_mm')} mm，"
+            f"覆盖 {'完整' if precip.get('complete') else '不完整'}）"
+        )
+    else:
+        differences.append("当前没有可用降雨数据，无法比较触发条件。")
+    if (historical or {}).get("case_count"):
+        differences.append("历史案例的地形/岩性/物源条件未随目录返回，无法逐案对比当前坡体/沟道条件。")
+    else:
+        differences.append("本区域没有历史案例，缺少本地经验对照。")
+    # 跨区域相似案例（阶段 2）：只作机理参考的陈述，**不参与等级判定**。
+    analogs = list((historical or {}).get("cross_region_analogs") or [])
+    if analogs:
+        top = analogs[0]
+        similarities.append(
+            f"跨区域相似案例 {len(analogs)} 条（is_local=false，仅供机理参考）："
+            f"最相近一条来自 {top.get('country') or top.get('region') or '未知地区'}"
+            f"（相似度 {top.get('similarity_score')}，比对特征 {top.get('features_used')}）"
+        )
+        differences.append("跨区域案例的地质/气候背景与本区不同，不能据此推断本区发生概率。")
+    return {
+        "similarities": similarities,
+        "differences": differences,
+        "basis": "基于研究意图触发词与历史案例触发分布、当前降雨窗口、跨区域相似案例；不代表因果或概率。",
+    }
 
 
 def qualitative_assessment(
@@ -118,15 +241,21 @@ def qualitative_assessment(
     intent: dict,
     *,
     region: str = "",
+    danger_zones: dict | None = None,
+    terrain: dict | None = None,
+    user_provided: dict | None = None,
 ) -> dict:
     """证据化定性研判：返回条件清单、证据充分度、危险性等级与依据。"""
     historical = historical or {}
     environment = environment or {}
     intent = intent or {}
 
-    conditions = build_conditions(hazard_type, historical, environment, intent)
+    # 传入 DEM 地形：坡度/沟道比降是真实数据，判据据此才能从 unknown 走向有依据
+    conditions = build_conditions(hazard_type, historical, environment, intent, terrain, user_provided)
     sufficiency, sufficiency_reason = _evidence_sufficiency(conditions)
     level, level_reason = _decide_level(conditions, historical)
+    attention = _attention_level(conditions, historical, danger_zones or {}, environment)
+    comparison = _historical_comparison(intent, historical, environment)
 
     # 依据链：把每条条件原样摊开，便于人工复核"凭什么"
     basis = [
@@ -157,14 +286,30 @@ def qualitative_assessment(
 
     return {
         "method": "qualitative_evidence",
-        "method_version": "QUALITATIVE-v0.2",
+        "method_version": "QUALITATIVE-v1.0",
         "hazard_type": hazard_type,
         "hazard_cn": _cn(hazard_type),
         "region": region,
         "mechanism": MECHANISM.get(hazard_type, ""),
-        # 等级（undetermined = 证据不足，不是低风险）
+        # 兼容字段：条件组合信号。**不是正式风险等级**，正式等级由 professional 层保留 undetermined。
         "risk_level": level,
+        "risk_level_semantics": "qualitative_condition_signal（非正式风险等级，无标准分级依据）",
         "level_reason": level_reason,
+        # 关注程度：人工排查用的排序提示，不是等级/概率
+        "attention": attention,
+        "historical_comparison": comparison,
+        "danger_zone_evidence": {
+            "available": bool((danger_zones or {}).get("available")),
+            "counts": (danger_zones or {}).get("zone_counts") or {},
+            "top_zone_ids": [z.get("area_id") for z in ((danger_zones or {}).get("zones") or [])][:8],
+            "note": "重点区域是候选片区，不是已确认的高风险区。",
+        },
+        "terrain_evidence": {
+            "available": bool((terrain or {}).get("available")),
+            "elevation": ((terrain or {}).get("elevation_statistics") or {}).get("elevation_m") or {},
+            "slope_mean_deg": (((terrain or {}).get("terrain_features") or {}).get("slope") or {}).get("mean_deg"),
+            "basin_area_km2": (((terrain or {}).get("hydrological_features") or {}).get("basin") or {}).get("area_km2"),
+        },
         # 证据充分度（替代虚假置信度百分比）
         "evidence_sufficiency": sufficiency,
         "evidence_sufficiency_label": {"sufficient": "证据充分", "partial": "证据一般", "insufficient": "证据不足"}[sufficiency],
@@ -179,6 +324,18 @@ def qualitative_assessment(
         "decisive_missing": decisive_missing,
         "uncertainties": uncertainties,
         "evidence_refs": [f"case:{c.get('event_id')}" for c in (historical.get("reference_cases") or []) if c.get("event_id")][:16],
+        # 阶段 20：本次研判是否用了用户提供的数据（模拟数据必须明示）
+        "user_provided": {
+            "provided": bool((user_provided or {}).get("provided")),
+            "is_simulated": bool((user_provided or {}).get("is_simulated")),
+            "fields": (user_provided or {}).get("fields") or {},
+            "caveats": (user_provided or {}).get("caveats") or [],
+            "note": (
+                "本次研判使用了用户提供的模拟/构造数据，不代表真实观测；结论仅在该假设下成立。"
+                if (user_provided or {}).get("is_simulated")
+                else ("本次研判使用了用户提供的数据（未经平台核验）。" if (user_provided or {}).get("provided") else "")
+            ),
+        },
         "is_mock": False,
         "disclaimer": (
             "定性研判：依据分灾种形成条件清单（逐条带专业依据）、真实历史案例与可用当前环境数据，"

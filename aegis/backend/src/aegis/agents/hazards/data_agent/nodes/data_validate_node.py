@@ -13,7 +13,7 @@ DataValidate 节点（面向西藏五类山地地质灾害）
 
 from typing import Any
 
-from aegis.agents.hazards.data_agent.state import DataAgentState
+from aegis.agents.hazards.data_agent.state import STATIC_CATALOG_SOURCES, DataAgentState
 from aegis.agents.hazards.data_agent.tools import data_validate_tool
 from aegis.agents.hazards.data_agent.tools.hazard_data_registry import get_hazard_data_requirements
 from aegis.agents.hazards.hazard_registry import UnsupportedHazardError, normalize_hazard_type
@@ -57,12 +57,16 @@ def data_validate_node(state: DataAgentState) -> dict[str, Any]:
                 missing_data.append(f"异常值: {len(quality_report['anomalies'])} 处")
 
         is_valid = quality_report.get("is_valid", False)  # ★ 用 .get，避免键缺失时 KeyError
-        next_step = "data_output" if is_valid else "data_retrieve"
+        # 静态目录（历史事件目录 / 目录文件缺失）缺监测字段是数据源性质：
+        # 不计入重试次数，也不回环重取（重取同一批文件不会有不同结果）。
+        source = str(processed_data.get("data_source") or "") if isinstance(processed_data, dict) else ""
+        static_catalog = source in STATIC_CATALOG_SOURCES
+        next_step = "data_output" if (is_valid or static_catalog) else "data_retrieve"
 
         return {
             "data_quality": quality_report,
             "missing_data": missing_data,
-            "retry_count": retry_count + 1 if not is_valid else retry_count,
+            "retry_count": retry_count + 1 if (not is_valid and not static_catalog) else retry_count,
             "next": next_step,
         }
 

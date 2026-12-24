@@ -361,18 +361,23 @@ def test_14_manager_contract():
     assert not missing, f"feedback_result 缺少 Manager 所需字段: {missing}"
     assert fb["status"] in ("no_issues", "issues_found", "needs_review", "insufficient_evidence", "failed")
     assert fb["metadata"]["iterations_used"] <= fb["metadata"]["max_iterations"]
+    from aegis.agents.hazards.feedback_agent.tools.feedback_check_tool import ALL_CATEGORIES
+
+    # 阶段 18 起分类词表多了七类证据核查问题、归属环节多了研究腿；
+    # 这里改为查唯一词表，同时保留"原八类必须仍在册"的守卫（不因扩充而放松）。
+    assert {
+        "data_quality_issue",
+        "risk_calculation_issue",
+        "simulation_issue",
+        "warning_consistency_issue",
+        "hazard_type_mismatch",
+        "model_version_issue",
+        "insufficient_evidence",
+        "workflow_error",
+    } <= set(ALL_CATEGORIES)
     for item in fb["feedback_items"]:
-        assert item["category"] in {
-            "data_quality_issue",
-            "risk_calculation_issue",
-            "simulation_issue",
-            "warning_consistency_issue",
-            "hazard_type_mismatch",
-            "model_version_issue",
-            "insufficient_evidence",
-            "workflow_error",
-        }
-        assert item["agent"] in ("data", "risk", "simulation", "warning", "manager")
+        assert item["category"] in ALL_CATEGORIES, item["category"]
+        assert item["agent"] in ("data", "research", "risk", "simulation", "warning", "manager")
         assert item["severity"] in ("info", "minor", "major", "critical")
     for act in fb["manager_actions"]:
         assert act["recommended_action"] in (

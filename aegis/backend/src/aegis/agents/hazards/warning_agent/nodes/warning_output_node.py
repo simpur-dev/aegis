@@ -62,15 +62,36 @@ def warning_output_node(state: WarningAgentState) -> dict[str, Any]:
     hazard_type = normalize_hazard_type(hazard_raw) or hazard_raw
 
     # ---------- status 判定 ----------
-    if not decision.get("can_warn", False):
+    research_mode = bool(decision.get("research_mode"))
+    if not decision.get("can_warn", False) and not research_mode:
         status = "insufficient_data"
+    elif not decision.get("can_warn", False) and research_mode:
+        status = "draft"  # 研究性风险提示也是待审草稿，不是正式预警
     elif validation.get("is_valid"):
         status = "draft"
     else:
         status = "validation_failed"
 
     # ---------- 组装交付物 ----------
-    if status == "insufficient_data":
+    if status == "draft" and research_mode:
+        from aegis.agents.hazards.warning_agent.research_advisory import build_research_advisory
+
+        advisory = build_research_advisory(state)
+        warning_result = {
+            "status": "draft",
+            "hazard_type": hazard_type,
+            "hazard_type_cn": HAZARD_CN_NAME.get(hazard_type, hazard_type),
+            **advisory,
+            "checks": decision.get("checks", {}),
+            "reasons": decision.get("reasons", []),
+            "cap": {"status": "skipped", "reason": "研究性风险提示不生成 CAP 正式预警消息"},
+            "metadata": {
+                "note": "研究性风险提示（research_advisory），未经人工审核，不得作为正式预警发布",
+                "retry_count": retry_count,
+                "error_message": error_message,
+            },
+        }
+    elif status == "insufficient_data":
         warning_result = {
             "status": status,
             "hazard_type": hazard_type,
@@ -86,10 +107,22 @@ def warning_output_node(state: WarningAgentState) -> dict[str, Any]:
             },
         }
     else:
+        from aegis.agents.hazards.warning_agent.research_advisory import collect_enrichment
+
+        enrichment = collect_enrichment(state)
         warning_result = {
             "status": status,  # draft / validation_failed
-            "hazard_type": hazard_type,
             "hazard_type_cn": HAZARD_CN_NAME.get(hazard_type, hazard_type),
+            **enrichment,
+            "warning_type": "rule_based_draft",  # 规则映射为草稿，不是政府正式预警
+            "official_warning_level": None,  # 当前映射为 MOCK 规则，不能冒充正式等级
+            "warning_status": status,
+            "prevention_advice": [],
+            "advice_sources": [],
+            "unsupported_claims": [],
+            "review_status": "draft",
+            "review_history": [],
+            "is_mock": bool((alert or {}).get("mock_only", True)),
             "alert": alert,  # ★ 结构化预警对象（生命周期字段齐全）
             "explanation": explanation,  # ★ 可读说明（含 used_llm 标记）
             "validation": validation,

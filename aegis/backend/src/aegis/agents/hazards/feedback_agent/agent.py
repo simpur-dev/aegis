@@ -79,6 +79,8 @@ class ChainAuditAgent(AgentKit):
                 payload.get("simulation_result") or None,
                 payload.get("warning_result") or None,
                 event_id=str(payload.get("event_id") or ""),
+                research_result=payload.get("research_result") or None,
+                advice_result=payload.get("advice_result") or None,
             )
         except Exception as exc:
             log.warning("链内审计异常", extra={"err": f"{type(exc).__name__}: {exc}"[:200]})

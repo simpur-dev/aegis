@@ -127,7 +127,7 @@ def _empty_engine_envelope(profile: dict) -> dict:
 
 
 def _limited_return(
-    hazard_key: str, hazard_raw: str, profile: dict, assessment: dict, *, qualitative: dict
+    hazard_key: str, hazard_raw: str, profile: dict, assessment: dict, *, qualitative: dict, engine_gate: dict | None = None
 ) -> dict:
     """真实历史目录缺监测因子时的**证据化定性研判**。
 
@@ -136,7 +136,8 @@ def _limited_return(
     用条件组合 + 证据充分度给出结论。**没有加权分数、没有自拟阈值**；
     决定性条件全部缺数据时返回 `undetermined`（不以 low 代替未知）。
     """
-    risk_level = str(qualitative.get("risk_level") or "undetermined")
+    risk_level = "undetermined"
+    condition_signal = str(qualitative.get("risk_level") or "undetermined")
     return {
         "hazard_type": hazard_key or hazard_raw,
         "risk_factors": list(profile.get("risk_factors", [])),
@@ -144,8 +145,14 @@ def _limited_return(
         "evidence": [],
         "risk_result": {
             "hazard_type": hazard_key or hazard_raw,
+            # 正式等级：没有标准定量方法/阈值 → undetermined；条件组合信号单独保留，不冒充等级。
             "risk_level": risk_level,
-            "level_reason": qualitative.get("level_reason", ""),
+            "risk_level_semantics": "formal_risk_level=undetermined（无经核实的定量方法与阈值）；condition_signal 仅作关注程度，不是风险等级",
+            "condition_signal_level": condition_signal,
+            "level_reason": (
+                f"正式等级未定（undetermined）：{qualitative.get('level_reason', '')}；"
+                f"条件组合信号={condition_signal}（仅用于关注程度，不是风险等级）"
+            ),
             "reasoning": (
                 "定性研判（证据化）：定量因子引擎因缺监测矩阵字段（降雨/坡度等）无法数值评分，"
                 "改按分灾种形成条件清单 + 真实历史案例 + 可用当前环境判断。"
@@ -153,6 +160,8 @@ def _limited_return(
             ),
             "needs_more_data": False,
             "limited_assessment": True,  # >>> risk_output / warning 据此区分"定性研判"与"引擎真评分"
+            # 定量引擎门控结论（阶段 5）：为什么没跑引擎，可核验
+            "quantitative_gate": engine_gate or {"blocked": False, "reasons": []},
             "assessment_path": "qualitative",
             # 证据充分度（分级，替代虚假置信度百分比）
             "evidence_sufficiency": qualitative.get("evidence_sufficiency"),
@@ -196,8 +205,27 @@ def risk_assess_node(state: RiskAgentState) -> dict[str, Any]:
 
     profile = get_hazard_risk_profile(hazard_key)
 
-    # ---------- 情况A：证据包没有观测 ----------
-    if not observations:
+    # ---------- 定量引擎门控（阶段 5）----------
+    # 闭环路径显式传入两个键：
+    #   · quantitative_ready=False → Data Agent 判定当前没有真实监测因子；
+    #   · method_ready=False       → 定量方法未通过准入（未标定/未验证/缺输入，见 calibration_registry）。
+    # 任一为 False 就不跑因子引擎（它的权重/阈值是 MOCK-v0.1），改走证据化定性研判。
+    # 平台 assess.v1 路径不传这两个键（None）→ 保持既有行为：引擎作为异构第二意见，产出全程带 mock 标记。
+    engine_gate = {
+        "quantitative_ready": state.get("quantitative_ready"),
+        "method_ready": state.get("method_ready"),
+        "blocked": False,
+        "reasons": [],
+    }
+    if state.get("quantitative_ready") is False:
+        engine_gate["blocked"] = True
+        engine_gate["reasons"].append("Data Agent 判定当前没有真实监测因子")
+    if state.get("method_ready") is False:
+        engine_gate["blocked"] = True
+        engine_gate["reasons"].append("定量方法未通过准入（未标定/未验证/缺输入数据）")
+
+    # ---------- 情况A：证据包没有观测 / 引擎被门控拦下 ----------
+    if not observations or engine_gate["blocked"]:
         # 真实历史目录场景（含"该区域 0 条命中"）：没有监测因子是数据源性质，
         # 不能因此直接判 insufficient_data —— 仍应按形成条件清单做**证据化定性研判**，
         # 把"哪些条件缺数据"如实告诉用户，而不是让整条链在 Risk 段断掉。
@@ -213,13 +241,24 @@ def risk_assess_node(state: RiskAgentState) -> dict[str, Any]:
                 state.get("environment") or {},
                 state.get("research_intent") or {},
                 region=str(state.get("region_code") or ""),
+                danger_zones=state.get("danger_zones") or {},
+                terrain=state.get("terrain") or {},
+                user_provided=state.get("user_provided") or {},
             )
+            if engine_gate["blocked"]:
+                qualitative = {
+                    **qualitative,
+                    "uncertainties": list(qualitative.get("uncertainties") or [])
+                    + [f"定量引擎未运行：{'；'.join(engine_gate['reasons'])}"],
+                }
             log.info(
-                "[RiskAssess] 无监测观测 → 定性研判 level=%s suff=%s",
+                "[RiskAssess] 无监测观测/引擎门控 → 定性研判 level=%s suff=%s",
                 qualitative.get("risk_level"),
                 qualitative.get("evidence_sufficiency"),
             )
-            return _limited_return(hazard_key, hazard_raw, profile, assessment, qualitative=qualitative)
+            return _limited_return(
+                hazard_key, hazard_raw, profile, assessment, qualitative=qualitative, engine_gate=engine_gate
+            )
         log.info("[RiskAssess] 数据不足，跳过因子引擎，标记 insufficient_data")
         return _insufficient_return(
             hazard_key,
@@ -262,6 +301,9 @@ def risk_assess_node(state: RiskAgentState) -> dict[str, Any]:
                 state.get("environment") or {},
                 state.get("research_intent") or {},
                 region=str(state.get("region_code") or ""),
+                danger_zones=state.get("danger_zones") or {},
+                terrain=state.get("terrain") or {},
+                user_provided=state.get("user_provided") or {},
             )
             log.info(
                 "[RiskAssess] 定量不可用 → 定性研判 level=%s conf=%.2f 证据维度=%s",
@@ -329,6 +371,10 @@ def risk_assess_node(state: RiskAgentState) -> dict[str, Any]:
         state.get("environment") or {},
         state.get("research_intent") or {},
         region=str(state.get("region_code") or ""),
+        # 交叉验证用的定性研判同样要看到地形与重点区域证据：
+        # 缺这两项会让它的关注程度与证据面比降级路径窄一截，两条路径不可比。
+        danger_zones=state.get("danger_zones") or {},
+        terrain=state.get("terrain") or {},
     )
     quantitative_level = assessment["provisional_level"]
     qualitative_level = qualitative.get("risk_level")

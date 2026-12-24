@@ -15,8 +15,10 @@ Feedback Agent 确定性检查工具（全项目结构化质量检查引擎）
 【诚实声明 / 重要红线】
   1. 本工具只检查【结构与声明一致性】，不重新计算风险、不评判专业模型效力；
   2. 不认定"专业模型计算错误"——只报告可由证据核验的不一致/缺失；
-  3. Mock 数据时间戳固定为历史值属于已知约定（见 data_validate_node 注释），
-     processed_data.is_mock=True 时跳过过期检查，避免虚假问题；
+  3. 时效与监测字段齐备性**按数据口径区分**（见 `classify_data_kind`）：
+     只有实时观测口径才判过期、才要求监测矩阵字段齐备；历史事件目录的时间是史实
+     时刻、再分析/静态环境数据同理，且目录天然不含降雨/位移等字段——把它们判成
+     "数据过期/数据异常"是系统性误报，会错误触发整链返工。Mock 沿用既有跳过约定；
   4. 检查规则全部从既有灾种注册表读取，不在本文件另造权重/阈值。
 
 【对外契约】
@@ -61,6 +63,14 @@ ALL_CATEGORIES = [
     CATEGORY_MODEL_VERSION,
     CATEGORY_INSUFFICIENT_EVIDENCE,
     CATEGORY_WORKFLOW_ERROR,
+    # 阶段 18 的证据核查专有类（见 evidence_audit.py）
+    "evidence_support_issue",
+    "fabricated_reference",
+    "historical_as_current",
+    "cross_region_as_local",
+    "unknown_as_low",
+    "level_exceeds_data",
+    "advice_factor_mismatch",
 ]
 
 # 各 Agent 状态合法枚举（与各 main/graph 输出约定一致）
@@ -71,6 +81,54 @@ VALID_STATUS = {
     "warning": {"draft", "validation_failed", "insufficient_data", ""},
 }
 VALID_WARNING_LEVELS = {"none", "advisory", "watch", "warning", ""}
+
+# ------------------------------------------------------------
+# 数据口径分类（决定"该不该按监测数据口径检查"）
+# ------------------------------------------------------------
+# 历史目录的事件时间是"历史上发生的时刻"，不是"当前监测时刻"；再分析与静态环境
+# 数据同理。把它们按监测时效判过期、把目录天然不含的监测字段判成数据异常，
+# 会在真实链路上稳定产出误报（并触发整链返工）。
+
+DATA_KIND_HISTORICAL_CATALOG = "historical_catalog"
+DATA_KIND_OBSERVATION = "observation"
+DATA_KIND_REANALYSIS = "reanalysis"
+DATA_KIND_STATIC = "static_environment"
+DATA_KIND_MOCK = "mock"
+DATA_KIND_UNKNOWN = "unknown"
+
+#: 目录/静态口径：不做监测字段齐备性检查（目录天然不含监测矩阵字段）。
+#: Mock 不在此列——它沿用既有逐字段检查行为，不因本次修复而放宽。
+_NON_MONITORING_KINDS = {DATA_KIND_HISTORICAL_CATALOG, DATA_KIND_STATIC}
+
+#: 定性研判路径声明的规则版本（与 `risk_agent/nodes/risk_output_node.py` 的
+#: `model_info.rule_version` 同源）。它与因子引擎注册表的 MOCK-v0.1 是**两套方法**，
+#: 拿它去和注册表比会在每条定性研判上稳定报"版本不匹配"。
+QUALITATIVE_RULE_VERSION = "QUALITATIVE-v1.0"
+
+
+def classify_data_kind(processed: dict) -> str:
+    """按 processed_data 的来源标注判定数据口径（只读，不修改交付物）。
+
+    只依据交付物自带的 `data_source` / `is_mock`；判不出来就返回 unknown，
+    由调用方发一条"无法核验"的提示，而不是默认按监测口径判它过期。
+    """
+    if not isinstance(processed, dict):
+        return DATA_KIND_UNKNOWN
+    source = str(processed.get("data_source") or "").strip().lower()
+    if processed.get("is_mock") is True or source == "mock":
+        return DATA_KIND_MOCK
+    if source == "catalog_missing":
+        # 目录文件缺失是部署问题，单独报，不套任何数据口径。
+        return DATA_KIND_UNKNOWN
+    if source == "historical_catalog" or any(k in source for k in ("catalog", "glc", "glof", "pangaea")):
+        return DATA_KIND_HISTORICAL_CATALOG
+    if any(k in source for k in ("station", "gauge", "sensor", "monitor", "telemetry")):
+        return DATA_KIND_OBSERVATION
+    if any(k in source for k in ("era5", "reanalysis", "open-meteo", "openmeteo", "chm_pre", "model")):
+        return DATA_KIND_REANALYSIS
+    if any(k in source for k in ("profile", "dem", "srtm", "static")):
+        return DATA_KIND_STATIC
+    return DATA_KIND_UNKNOWN
 
 # "把 Mock 说成真实"的声明性关键词与否定词（句级扫描，否定词防误报：
 # 例如"本结果非真实预测"不得被误判为冒充真实）
@@ -152,8 +210,16 @@ def run_deterministic_checks(
     warning_result: dict | None = None,
     external_feedback=None,
     data_max_age_hours: float = 72.0,
+    research_result: dict | None = None,
+    advice_result: dict | None = None,
 ) -> list:
-    """执行全部确定性检查，返回 issue 清单（不修改任何入参对象）。"""
+    """执行全部确定性检查，返回 issue 清单（不修改任何入参对象）。
+
+    阶段 18 起包含**证据核查**（`evidence_audit.run_evidence_checks`）：
+    结构审计之外，再查证据支持、编造引用、历史当现状、跨区当本地、unknown→low、
+    等级超出数据、建议与危险因素对应。`research_result` / `advice_result` 缺省时
+    相关核查按"没有这项交付物"处理，不会假装核过。
+    """
     simulation_result = simulation_result or {}
     warning_result = warning_result or {}
     data_result = data_result or {}
@@ -228,6 +294,35 @@ def run_deterministic_checks(
 
     # ---------- 5. 灾种差异化检查 ----------
     _check_hazard_specific(seq, issues, hazard_key, data_result, risk_result)
+
+    # ---------- 5b. 证据核查（阶段 18：产品要求的七项） ----------
+    try:
+        from aegis.agents.hazards.feedback_agent.tools.evidence_audit import run_evidence_checks
+
+        run_evidence_checks(
+            seq,
+            issues,
+            hazard_key=hazard_key,
+            data_result=data_result,
+            risk_result=risk_result,
+            research_result=research_result or {},
+            advice_result=advice_result or {},
+            warning_result=warning_result,
+        )
+    except Exception as exc:  # 核查本身跑不起来必须如实报，不能静默当成"无问题"
+        issues.append(
+            _issue(
+                seq(),
+                CATEGORY_INSUFFICIENT_EVIDENCE,
+                "manager",
+                "major",
+                ["evidence_audit"],
+                f"证据核查未能执行（{type(exc).__name__}），本次复核不构成『证据已核查』",
+                [str(exc)[:300]],
+                confidence=0.95,
+                requires_human_review=True,
+            )
+        )
 
     # ---------- 6. 外部反馈接口（格式核验，不做真伪判断） ----------
     if external_feedback:
@@ -409,18 +504,38 @@ def _check_data_block(seq, issues, hazard_key, data_result, max_age_hours):
 
     quality = data_result.get("data_quality") or {}
     if quality and quality.get("is_valid") is False:
-        issues.append(
-            _issue(
-                seq(),
-                CATEGORY_DATA_QUALITY,
-                "data",
-                "major",
-                ["data_result.data_quality.is_valid"],
-                "数据质量检查未通过：" + str(quality.get("validation_reason") or quality.get("reason") or "未给出原因"),
-                [f"is_valid={quality.get('is_valid')}", f"missing_fields_summary={quality.get('missing_fields_summary', {})}"],
-                confidence=0.9,
+        if classify_data_kind(processed) in _NON_MONITORING_KINDS:
+            # 历史目录/静态环境数据本来就不含监测矩阵字段，按"监测完整度 80%"口径必然不通过。
+            # 这是数据源性质，不是数据异常——按 major 报会把人引去查一个设计如此的东西，
+            # 并把整单推向人工复核（实测真实闭环每跑一次都报）。
+            issues.append(
+                _issue(
+                    seq(),
+                    CATEGORY_DATA_QUALITY,
+                    "data",
+                    "info",
+                    ["data_result.data_quality.is_valid"],
+                    "该数据源不含监测矩阵字段，按监测完整度口径的质量校验必然不通过：属数据源性质，不计入数据异常",
+                    [
+                        f"validation_reason={quality.get('validation_reason')}",
+                        f"data_kind={classify_data_kind(processed)}",
+                    ],
+                    confidence=0.9,
+                )
             )
-        )
+        else:
+            issues.append(
+                _issue(
+                    seq(),
+                    CATEGORY_DATA_QUALITY,
+                    "data",
+                    "major",
+                    ["data_result.data_quality.is_valid"],
+                    "数据质量检查未通过：" + str(quality.get("validation_reason") or quality.get("reason") or "未给出原因"),
+                    [f"is_valid={quality.get('is_valid')}", f"missing_fields_summary={quality.get('missing_fields_summary', {})}"],
+                    confidence=0.9,
+                )
+            )
 
     sufficiency = data_result.get("data_sufficiency") or {}
     if data_result.get("status") == "success" and sufficiency.get("sufficient") is False:
@@ -438,18 +553,96 @@ def _check_data_block(seq, issues, hazard_key, data_result, max_age_hours):
         )
 
     if processed and not events:
-        issues.append(
-            _issue(
-                seq(),
-                CATEGORY_DATA_QUALITY,
-                "data",
-                "critical",
-                ["data_result.processed_data.events"],
-                "processed_data 存在但 events 记录为空，下游风险评估无原始依据",
-                ["events 为空列表"],
-                confidence=0.95,
+        # events 为空有三种成因，必须分开——旧实现一律判 critical，
+        # 于是"该区域历史上没有记录"会触发高置信 rerun_suggested，
+        # Manager 据此清空五份交付物整链重跑（feedback_review_node 的返工闭包）。
+        source = str(processed.get("data_source") or "")
+        catalog_status = str(processed.get("catalog_status") or "")
+        region_filter = processed.get("region_filter") or {}
+        if source == "catalog_missing" or catalog_status == "missing":
+            # 目录文件根本没装：真问题，但重跑修不好 → major + 人工复核（不触发自动返工）。
+            issues.append(
+                _issue(
+                    seq(),
+                    CATEGORY_DATA_QUALITY,
+                    "data",
+                    "major",
+                    ["data_result.processed_data.data_source"],
+                    "历史事件目录文件缺失（catalog_missing）：本次没有读到任何目录文件，"
+                    "不能当作『该区域无历史记录』",
+                    [
+                        f"catalog_status={catalog_status}",
+                        f"unavailable={processed.get('unavailable')}",
+                        f"note={str(processed.get('observation_note') or '')[:160]}",
+                    ],
+                    confidence=0.95,
+                    requires_human_review=True,
+                )
             )
-        )
+        elif (
+            isinstance(region_filter, dict)
+            and region_filter.get("applied")
+            and int(region_filter.get("catalog_candidates") or 0) > 0
+            and int(region_filter.get("matched") or 0) == 0
+        ):
+            # 区域检索零命中：证据稀缺，不是数据异常 → info（不进入 actionable，不触发返工）。
+            issues.append(
+                _issue(
+                    seq(),
+                    CATEGORY_DATA_QUALITY,
+                    "data",
+                    "info",
+                    ["data_result.processed_data.region_filter"],
+                    f"区域检索零命中：历史目录中该区域没有同类事件"
+                    f"（目录候选 {region_filter.get('catalog_candidates')} 条，命中 0），"
+                    "属证据稀缺而非数据异常",
+                    [
+                        f"region={region_filter.get('region')}",
+                        f"tokens={region_filter.get('tokens')}",
+                        f"catalog_status={catalog_status or 'unknown'}",
+                    ],
+                    confidence=0.9,
+                )
+            )
+        elif (
+            isinstance(region_filter, dict)
+            and region_filter.get("applied")
+            and int(region_filter.get("catalog_candidates") or 0) == 0
+        ):
+            # 区域过滤已生效、但**当前口径（scope）下该灾种目录本来就没有候选记录**
+            # （实测：冰岩雪崩在中国范围内 GLC 记录为 0）。这是目录覆盖范围问题，
+            # 不是数据异常，也不是"区域零命中"——按 info 记，不推向人工复核。
+            issues.append(
+                _issue(
+                    seq(),
+                    CATEGORY_DATA_QUALITY,
+                    "data",
+                    "info",
+                    ["data_result.processed_data.region_filter"],
+                    f"当前数据口径下该灾种历史目录没有候选记录（区域『{region_filter.get('region')}』"
+                    "过滤前候选 0 条）：属目录覆盖范围限制，不是数据异常；本区历史依据缺失已由研判层如实标注",
+                    [
+                        f"region={region_filter.get('region')}",
+                        f"catalog_candidates={region_filter.get('catalog_candidates')}",
+                        f"catalog_status={catalog_status or 'unknown'}",
+                    ],
+                    confidence=0.9,
+                )
+            )
+        else:
+            issues.append(
+                _issue(
+                    seq(),
+                    CATEGORY_DATA_QUALITY,
+                    "data",
+                    "minor",
+                    ["data_result.processed_data.events"],
+                    "历史事件目录存在但没有任何事件记录（目录为空或全部被过滤），下游缺少历史依据",
+                    ["events 为空列表", f"catalog_status={catalog_status or 'unknown'}", f"data_source={source}"],
+                    confidence=0.85,
+                    requires_human_review=True,
+                )
+            )
 
     # 必需观测字段齐备性（字段清单来自 hazard_data_registry，不另造）
     if events:
@@ -457,25 +650,43 @@ def _check_data_block(seq, issues, hazard_key, data_result, max_age_hours):
 
         req = get_hazard_data_requirements(hazard_key)
         required = req["required_fields"]  # 公共必需 + 灾种必需观测字段
-        for field in required:
-            if not any(e.get(field) is not None for e in events):
-                issues.append(
-                    _issue(
-                        seq(),
-                        CATEGORY_DATA_QUALITY,
-                        "data",
-                        "major",
-                        [f"processed_data.events[*].{field}"],
-                        f"全部观测记录均缺失必需字段 '{field}'（{req['observation_fields'].get(field, {}).get('desc', '灾种必需观测项')}）",
-                        [f"灾种={hazard_key}", f"required_fields={required}"],
-                        confidence=0.9,
-                    )
+        kind = classify_data_kind(processed)
+        if kind in _NON_MONITORING_KINDS:
+            # 历史目录/静态环境数据天然不含监测矩阵字段（降雨/位移/含水率等）：
+            # 这是数据源性质，不是数据异常。旧实现对真实历史目录逐字段报 major，
+            # 等于每次真实运行都判"数据不合格"。
+            issues.append(
+                _issue(
+                    seq(),
+                    CATEGORY_DATA_QUALITY,
+                    "data",
+                    "info",
+                    ["processed_data.events[*]"],
+                    "该数据源不含监测矩阵字段（降雨/位移/含水率等），属数据源性质，不计入数据异常",
+                    [f"data_kind={kind}", f"data_source={processed.get('data_source')}", f"required_fields={required}"],
+                    confidence=0.9,
                 )
+            )
+        else:
+            for field in required:
+                if not any(e.get(field) is not None for e in events):
+                    issues.append(
+                        _issue(
+                            seq(),
+                            CATEGORY_DATA_QUALITY,
+                            "data",
+                            "major",
+                            [f"processed_data.events[*].{field}"],
+                            f"全部观测记录均缺失必需字段 '{field}'（{req['observation_fields'].get(field, {}).get('desc', '灾种必需观测项')}）",
+                            [f"灾种={hazard_key}", f"required_fields={required}", f"data_kind={kind}"],
+                            confidence=0.9,
+                        )
+                    )
 
-        # 数据过期检查：Mock 数据时间戳固定为历史值属已知约定，跳过；
-        # 非 Mock（接入真实数据源）时按 max_age_hours 核验
-        is_mock = processed.get("is_mock", processed.get("data_source") == "mock")
-        if not is_mock:
+        # 时效检查：**只对实时观测口径生效**。
+        # 历史目录的 events[*].time 是"事件发生时刻"（几年前的史实），再分析/静态
+        # 环境数据同理——按监测时效判它们过期是系统性误报。Mock 沿用既有跳过约定。
+        if kind == DATA_KIND_OBSERVATION:
             now = datetime.now(UTC)
             fresh_times = [t for t in (_parse_time(e.get("time")) for e in events) if t]
             if fresh_times:
@@ -490,7 +701,7 @@ def _check_data_block(seq, issues, hazard_key, data_result, max_age_hours):
                             "major",
                             ["processed_data.events[*].time"],
                             f"最新观测数据距今约 {age_h:.0f} 小时，超过时效阈值 {max_age_hours:.0f} 小时（数据过期）",
-                            [f"最新时间={newest.isoformat()}", f"is_mock={is_mock}", f"阈值={max_age_hours}"],
+                            [f"最新时间={newest.isoformat()}", f"data_kind={kind}", f"阈值={max_age_hours}"],
                             confidence=0.85,
                         )
                     )
@@ -502,12 +713,27 @@ def _check_data_block(seq, issues, hazard_key, data_result, max_age_hours):
                         "data",
                         "minor",
                         ["processed_data.events[*].time"],
-                        "非 Mock 数据但时间字段全部无法解析，无法核验时效",
-                        ["events[*].time 解析失败"],
+                        "实时观测数据但时间字段全部无法解析，无法核验时效",
+                        ["events[*].time 解析失败", f"data_kind={kind}"],
                         confidence=0.6,
                         requires_human_review=True,
                     )
                 )
+        elif kind == DATA_KIND_UNKNOWN:
+            # 判不出口径时不默认按监测时效判过期（宁可留提示，不制造误报）。
+            issues.append(
+                _issue(
+                    seq(),
+                    CATEGORY_DATA_QUALITY,
+                    "data",
+                    "info",
+                    ["data_result.processed_data.data_source"],
+                    "无法判定数据口径（data_source 未标注或不可识别），未做时效核验",
+                    [f"data_source={processed.get('data_source')}", f"is_mock={processed.get('is_mock')}"],
+                    confidence=0.6,
+                    requires_human_review=True,
+                )
+            )
 
 
 # ============================================================
@@ -605,7 +831,16 @@ def _check_risk_block(seq, issues, hazard_key, risk_result, data_result):
 
         profile = get_hazard_risk_profile(hazard_key)
         declared_rule = model_info.get("rule_version", "")
-        if declared_rule and declared_rule != profile.get("rule_version"):
+        # 定性研判（limited_assessment / assessment_path=qualitative）用的是
+        # QUALITATIVE-v1.0 这套方法，期望版本与定量因子引擎不同；拿注册表的
+        # MOCK-v0.1 去比会在每条定性研判上误报版本问题。
+        is_qualitative = (
+            bool(risk_result.get("limited_assessment"))
+            or str(risk_result.get("assessment_path") or "") == "qualitative"
+            or str(model_info.get("implementation_status") or "") == "qualitative"
+        )
+        expected_rule = QUALITATIVE_RULE_VERSION if is_qualitative else profile.get("rule_version")
+        if declared_rule and declared_rule != expected_rule:
             issues.append(
                 _issue(
                     seq(),
@@ -613,8 +848,14 @@ def _check_risk_block(seq, issues, hazard_key, risk_result, data_result):
                     "risk",
                     "major",
                     ["risk_result.model_info.rule_version"],
-                    f"Risk 结果 rule_version'{declared_rule}'与灾种注册表'{profile.get('rule_version')}'不匹配",
-                    [f"registry={profile.get('rule_version')}", f"declared={declared_rule}"],
+                    f"Risk 结果 rule_version'{declared_rule}'与期望版本'{expected_rule}'不匹配"
+                    f"（{'定性研判路径' if is_qualitative else '因子引擎注册表'}）",
+                    [
+                        f"expected={expected_rule}",
+                        f"declared={declared_rule}",
+                        f"assessment_path={risk_result.get('assessment_path', '')}",
+                        f"limited_assessment={bool(risk_result.get('limited_assessment'))}",
+                    ],
                     confidence=0.9,
                 )
             )
@@ -900,10 +1141,21 @@ def _check_warning_block(seq, issues, hazard_key, warning_result, risk_result, d
             log.warning("链内审计分支跳过", extra={"err": f"{type(exc).__name__}: {exc}"[:200]})
 
         # 区域一致性（预警目标区域 vs 观测区域）
-        events = (data_result.get("processed_data") or {}).get("events") or []
+        # 历史目录按"区域+描述文本包含"匹配（region_filter.applied），事件自带的是英文行政区名，
+        # 而预警目标区域是用户输入的中文——两者结构性不一致，不是错误，不报。
+        processed = (data_result.get("processed_data") or {})
+        events = processed.get("events") or []
         regions = {e.get("region") for e in events if e.get("region")}
         target = alert.get("target_region", "")
-        if regions and target and target != "未标注区域" and not any(target in r or r in target for r in regions):
+        region_filter_applied = bool((processed.get("region_filter") or {}).get("applied"))
+        text_matched_catalog = classify_data_kind(processed) in _NON_MONITORING_KINDS or region_filter_applied
+        if (
+            not text_matched_catalog
+            and regions
+            and target
+            and target != "未标注区域"
+            and not any(target in r or r in target for r in regions)
+        ):
             issues.append(
                 _issue(
                     seq(),
@@ -990,22 +1242,40 @@ def _check_hazard_specific(seq, issues, hazard_key, data_result, risk_result):
         return
 
     # 5a. 关注字段完全未出现在观测数据中 → 该灾种触发路径未被处理
-    for field in focus["key_fields"]:
-        if not any(field in e for e in events):
-            issues.append(
-                _issue(
-                    seq(),
-                    CATEGORY_DATA_QUALITY,
-                    "data",
-                    "minor",
-                    [f"processed_data.events[*].{field}"],
-                    f"【{hazard_key} 差异化检查】关注观测字段 '{field}'"
-                    f"（{focus['field_desc'].get(field, '')}）未出现在任何观测记录中；"
-                    f"灾种关注项：{focus['focus_note']}",
-                    [f"重点字段={focus['key_fields']}"],
-                    confidence=0.8,
-                )
+    #     历史目录/静态环境数据天然不含监测字段：逐字段报 minor 是系统性误报
+    #     （实测真实闭环一次报 7 条），改为一条 info 说明。
+    kind = classify_data_kind((data_result.get("processed_data") or {}))
+    if kind in _NON_MONITORING_KINDS:
+        issues.append(
+            _issue(
+                seq(),
+                CATEGORY_DATA_QUALITY,
+                "data",
+                "info",
+                ["processed_data.events[*]"],
+                f"【{hazard_key} 差异化检查】该数据源不含灾种关注观测字段"
+                f"（{'、'.join(focus['key_fields'][:6])} 等），属数据源性质，不计入数据异常",
+                [f"data_kind={kind}", f"重点字段={focus['key_fields']}"],
+                confidence=0.9,
             )
+        )
+    else:
+        for field in focus["key_fields"]:
+            if not any(field in e for e in events):
+                issues.append(
+                    _issue(
+                        seq(),
+                        CATEGORY_DATA_QUALITY,
+                        "data",
+                        "minor",
+                        [f"processed_data.events[*].{field}"],
+                        f"【{hazard_key} 差异化检查】关注观测字段 '{field}'"
+                        f"（{focus['field_desc'].get(field, '')}）未出现在任何观测记录中；"
+                        f"灾种关注项：{focus['focus_note']}",
+                        [f"重点字段={focus['key_fields']}"],
+                        confidence=0.8,
+                    )
+                )
 
     # 5b. 分类路由因子取值合法性（枚举来自注册表 allowed 集合）
     for field, allowed in focus["class_fields"].items():

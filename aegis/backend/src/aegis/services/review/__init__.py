@@ -2,6 +2,7 @@
 
 from aegis.services.review.store import (
     DRAFT,
+    PENDING,
     PUBLISHED,
     REJECTED,
     REVIEWED,
@@ -11,6 +12,7 @@ from aegis.services.review.store import (
 
 __all__ = [
     "DRAFT",
+    "PENDING",
     "PUBLISHED",
     "REJECTED",
     "REVIEWED",

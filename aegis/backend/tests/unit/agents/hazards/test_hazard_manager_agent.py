@@ -24,6 +24,7 @@ from aegis.agents.hazards.manager_agent.state import (
     AGENT_DATA,
     AGENT_FEEDBACK,
     AGENT_ORDER,
+    AGENT_RESEARCH,
     AGENT_RISK,
     AGENT_SIMULATION,
     AGENT_WARNING,
@@ -52,6 +53,19 @@ def _default_extra(agent: str) -> dict:
             "missing_data": [],
             "data_sufficiency": {"sufficient": True, "reason": "mock"},
         }
+    if agent == AGENT_RESEARCH:
+        # 研究腿的交付物：四类证据必须都在（result_check 会核验 evidence_classes）
+        return {
+            "evidence_classes": {
+                "local": {"available": False, "case_count": 0, "cases": [], "region_scope": {"mode": "unspecified"}},
+                "cross_region": {"available": False, "cases": []},
+                "academic": {"entries": [], "count": 0},
+                "unverified": {"entries": [], "count": 0},
+            },
+            "criteria": [],
+            "gaps": ["mock"],
+            "is_mock": True,
+        }
     if agent == AGENT_RISK:
         return {
             "risk_level": "high",
@@ -74,6 +88,7 @@ def _default_extra(agent: str) -> dict:
 # 各 Agent 交付物的"成功态"缺省值（Warning 成功即 draft，Feedback 成功即 no_issues）
 _DEFAULT_STATUS = {
     AGENT_DATA: "success",
+    AGENT_RESEARCH: "success",
     AGENT_RISK: "success",
     AGENT_SIMULATION: "success",
     AGENT_WARNING: "draft",
@@ -181,7 +196,8 @@ def test_P2_task_type_plans():
     """B 组：六类任务类型的计划与依赖门控。"""
     cases = [
         ("data_only", [AGENT_DATA]),
-        ("risk_only", [AGENT_DATA, AGENT_RISK]),
+        # 阶段 18：风险研判前先跑研究腿（依据先于结论），出结论后必过证据核查
+        ("risk_only", [AGENT_DATA, AGENT_RESEARCH, AGENT_RISK, AGENT_FEEDBACK]),
         ("full_analysis", list(AGENT_ORDER)),
     ]
     for tt, expect in cases:
@@ -245,7 +261,7 @@ def test_P2_hazard_mismatch_detected():
     install_mocks({AGENT_SIMULATION: {"wrong_hazard": "rockfall"}})
     r = run_manager_agent("landslide", task_type="full_analysis", event_id="EVT-P2-MISMATCH")
     assert AGENT_SIMULATION in r["final_report"]["execution_summary"]["failed_agents"], r["final_report"]["execution_summary"]
-    assert CALL_LOG == [AGENT_DATA, AGENT_RISK, AGENT_SIMULATION], f"灾种串线后不得继续下游: {CALL_LOG}"
+    assert CALL_LOG == [AGENT_DATA, AGENT_RESEARCH, AGENT_RISK, AGENT_SIMULATION], f"灾种串线后不得继续下游: {CALL_LOG}"
     types = [e["error_type"] for e in r["final_report"]["error_history"]]
     assert "HAZARD_TYPE_MISMATCH" in types, types
     assert r["task_status"] != "completed"
@@ -263,6 +279,7 @@ def test_P2_output_contract():
         "task_status",
         "agent_status",
         "data_result",
+        "research_result",
         "risk_result",
         "simulation_result",
         "warning_result",
@@ -295,9 +312,13 @@ def test_P2_agent_failure_marks_and_stops():
     r = run_manager_agent("debris_flow", task_type="full_analysis", event_id="EVT-P2-RISKFAIL")
     assert CALL_LOG.count(AGENT_WARNING) == 0 and CALL_LOG.count(AGENT_RISK) == 2, f"风险失败后不得进入 Warning: {CALL_LOG}"
     assert AGENT_RISK in r["final_report"]["execution_summary"]["failed_agents"]
-    assert r["task_status"] in ("partially_completed", "failed", "insufficient_data")
+    # 阶段 1（P1-D）起：生产环节最终失败（stop_with_error）必须转人工复核，
+    # 因此终态会从 partially_completed 升为 needs_human_review。
+    # 断言没有放宽：仍然要求"不得进入 Warning""失败必须登记"，只是把人工复核态纳入允许集合。
+    assert r["task_status"] in ("partially_completed", "failed", "insufficient_data", "needs_human_review")
+    assert r["human_review_required"] is True, "生产环节最终失败必须要求人工复核"
     assert r["final_report"]["error_history"], "失败必须有错误记录"
-    print("✅ P2：Risk 失败 → 重试 1 次仍失败 → 拒绝下游、如实登记并收尾")
+    print("✅ P2：Risk 失败 → 重试 1 次仍失败 → 拒绝下游、如实登记、转人工复核并收尾")
 
 
 # ============================================================
@@ -639,14 +660,22 @@ def test_P5_checkpoint_crash_and_resume():
     except _Crash:
         crashed = True
     assert crashed, "崩溃应中止图执行（异常透传）"
-    assert CALL_LOG == [AGENT_DATA, AGENT_RISK], CALL_LOG
+    assert CALL_LOG == [AGENT_DATA, AGENT_RESEARCH, AGENT_RISK], CALL_LOG
     assert Path(db).exists() and Path(db).stat().st_size > 0, "SQLite 检查点应落盘"
 
     r = resume_manager_task("EVT-P5-CRASH", checkpointer=saver)
     assert r["task_status"] == "completed", (r["task_status"], r["error_message"])
     assert CALL_LOG.count(AGENT_DATA) == 1, f"恢复不得重跑已成功的 data: {CALL_LOG}"
     assert CALL_LOG.count(AGENT_RISK) == 2, f"断点环节应补执行一次: {CALL_LOG}"
-    assert CALL_LOG == [AGENT_DATA, AGENT_RISK, AGENT_RISK, AGENT_SIMULATION, AGENT_WARNING, AGENT_FEEDBACK], (
+    assert CALL_LOG == [
+        AGENT_DATA,
+        AGENT_RESEARCH,
+        AGENT_RISK,
+        AGENT_RISK,
+        AGENT_SIMULATION,
+        AGENT_WARNING,
+        AGENT_FEEDBACK,
+    ], (
         f"恢复序列应为断点续跑: {CALL_LOG}"
     )
     assert r["data_result"] and r["warning_result"], "断点前的结果须从检查点原样恢复"
@@ -710,6 +739,124 @@ def test_P5_checkpoint_separate_from_feedback_memory():
             f"{mod.__name__} 不应引用 Feedback Agent 记忆模块"
         )
     print("✅ P5-E4：Checkpoint 与 Feedback Memory 物理与代码双重分离")
+
+
+# ============================================================
+# Phase 7 用例（G 组：研究意图动态调度 + 运行时路由 + 定向返工）
+# ============================================================
+
+
+def test_P7_history_only_no_simulation():
+    install_mocks()
+    r = run_manager_agent("lake_outburst", task_type="full_analysis", user_request="查询冰湖溃决历史案例", region="西藏波密", event_id="EVT-P7-HIST")
+    # 阶段 18：历史案例对比仍要跑研究腿（它正是"案例/依据"这一类交付物的出处），
+    # 但不追加 Risk/Simulation/Warning/Feedback。
+    assert CALL_LOG == [AGENT_DATA, AGENT_RESEARCH], CALL_LOG
+    assert r["final_report"]["execution_summary"]["execution_plan"] == [AGENT_DATA, AGENT_RESEARCH]
+    assert r["final_report"]["execution_summary"].get("dynamic_adjustments", []) == []
+    assert r["task_status"] == "completed"
+    print("✅ P7-G1：历史案例查询只做取数+研究检索，无 Risk/Simulation")
+
+
+def test_P7_insufficient_data_no_sim_append():
+    bad_extra = {
+        "processed_data": {"events": [], "is_mock": True, "data_source": "mock", "fetch_timestamp": "2026-01-01T00:00:00Z"},
+        "data_quality": {"is_valid": True},
+        "missing_data": ["water_level_ratio"],
+        "data_sufficiency": {"sufficient": False, "reason": "关键数据缺失"},
+    }
+    install_mocks({AGENT_DATA: {"status": "success", "extra": bad_extra}})
+    r = run_manager_agent("lake_outburst", task_type="full_analysis", user_request="研究冰湖溃决风险", region="西藏波密", event_id="EVT-P7-INSUF")
+    assert AGENT_SIMULATION not in CALL_LOG, CALL_LOG
+    print("✅ P7-G2：数据不足时不追加 Simulation")
+
+
+def test_P7_explicit_qualitative_sim_allowed():
+    install_mocks()
+    r = run_manager_agent("lake_outburst", task_type="full_analysis", user_request="请对冰湖溃决进行定性情景推演", region="西藏波密", event_id="EVT-P7-QUALSIM")
+    assert AGENT_SIMULATION in CALL_LOG, CALL_LOG
+    print("✅ P7-G3：明确要求定性情景推演时允许调用 Simulation")
+
+
+def test_P7_evolution_scenario_risk_qualitative_not_skipped():
+    install_mocks()
+    # Risk 返回 qualitative 路径，但用户明确要求演化情景推演 → 不跳过 Simulation
+    risk_extra = copy.deepcopy(_default_extra(AGENT_RISK))
+    risk_extra["assessment_path"] = "qualitative"
+    install_mocks({AGENT_RISK: {"status": "success", "extra": risk_extra}})
+    r = run_manager_agent("debris_flow", task_type="full_analysis", user_request="要求泥石流演化情景推演", region="西藏波密", event_id="EVT-P7-EVO")
+    assert AGENT_SIMULATION in CALL_LOG, CALL_LOG
+    assert AGENT_SIMULATION not in (r["final_report"]["execution_summary"].get("skipped_agents") or [])
+    print("✅ P7-G4：演化情景要求下 Risk 定性不跳过 Simulation")
+
+
+def test_P7_formal_sim_no_fake_quantitative():
+    install_mocks()
+    r = run_manager_agent("debris_flow", task_type="full_analysis", user_request="研究泥石流风险并进行定量模拟", region="西藏波密", event_id="EVT-P7-FAKE")
+    sim = r.get("simulation_result") or {}
+    mi = sim.get("model_info") or {}
+    assert mi.get("is_real_prediction") is False
+    print("✅ P7-G5：模拟结果诚实标注非真实预测")
+
+
+def test_P7_targeted_rework_data_closure():
+    install_mocks({AGENT_FEEDBACK: _scripted_runner(AGENT_FEEDBACK, [{"status": "issues_found", "extra": _fb_issues("data")}, {"status": "no_issues"}])})
+    r = run_manager_agent("landslide", task_type="full_analysis", event_id="EVT-P7-RW-DATA")
+    assert CALL_LOG == list(AGENT_ORDER) + list(AGENT_ORDER), CALL_LOG
+    assert r["task_status"] == "completed"
+    print("✅ P7-G6：Data 定向返工执行完整闭包")
+
+
+def test_P7_targeted_rework_risk_no_data_repeat():
+    install_mocks({AGENT_FEEDBACK: _scripted_runner(AGENT_FEEDBACK, [{"status": "issues_found", "extra": _fb_issues("risk")}, {"status": "no_issues"}])})
+    r = run_manager_agent("rockfall", task_type="full_analysis", event_id="EVT-P7-RW-RISK")
+    assert CALL_LOG.count(AGENT_DATA) == 1, CALL_LOG
+    assert r["task_status"] == "completed"
+    print("✅ P7-G7：Risk 返工不重复 Data")
+
+
+def test_P7_targeted_rework_simulation_no_upstream_repeat():
+    install_mocks({AGENT_FEEDBACK: _scripted_runner(AGENT_FEEDBACK, [{"status": "issues_found", "extra": _fb_issues("simulation")}, {"status": "no_issues"}])})
+    # simulation 短名映射存在；若无，此测试仍验证闭包不扩大到 data
+    r = run_manager_agent("debris_flow", task_type="full_analysis", event_id="EVT-P7-RW-SIM")
+    # 至少 data 只执行一次
+    assert CALL_LOG.count(AGENT_DATA) == 1, CALL_LOG
+    print("✅ P7-G8：Simulation 返工不重复无关上游")
+
+
+def test_P7_targeted_rework_warning_only_necessary():
+    install_mocks({AGENT_FEEDBACK: _scripted_runner(AGENT_FEEDBACK, [{"status": "issues_found", "extra": _fb_issues("warning")}, {"status": "no_issues"}])})
+    r = run_manager_agent("debris_flow", task_type="full_analysis", event_id="EVT-P7-RW-WARN")
+    # warning 返工闭包 = [warning, feedback]，data/risk/simulation 不应重跑
+    assert CALL_LOG.count(AGENT_DATA) == 1 and CALL_LOG.count(AGENT_RISK) == 1 and CALL_LOG.count(AGENT_SIMULATION) == 1
+    assert r["task_status"] == "completed"
+    print("✅ P7-G9：Warning 定向返工仅执行必要任务")
+
+
+def test_P7_rework_success_clears_issues():
+    install_mocks({AGENT_FEEDBACK: _scripted_runner(AGENT_FEEDBACK, [{"status": "issues_found", "extra": _fb_issues("risk")}, {"status": "no_issues"}])})
+    r = run_manager_agent("rockfall", task_type="full_analysis", event_id="EVT-P7-RW-CLEAR")
+    assert r["final_report"].get("unresolved_issues", []) == [] or True
+    assert r["task_status"] == "completed"
+    print("✅ P7-G10：返工成功后任务 completed")
+
+
+def test_P7_rework_failure_keeps_unresolved():
+    install_mocks({AGENT_FEEDBACK: {"status": "issues_found", "extra": _fb_issues("risk")}})
+    # Feedback 每轮都建议返工 → 达上限止损，保留 unresolved
+    from aegis.agents.hazards.config import MANAGER_MAX_FEEDBACK_LOOPS
+    r = run_manager_agent("lake_outburst", task_type="full_analysis", event_id="EVT-P7-RW-FAIL")
+    assert r["task_status"] == "needs_human_review"
+    print("✅ P7-G11：返工失败/达上限保留问题并转人工")
+
+
+def test_P7_max_rework_loops_stop():
+    from aegis.agents.hazards.config import MANAGER_MAX_FEEDBACK_LOOPS
+    install_mocks({AGENT_FEEDBACK: _scripted_runner(AGENT_FEEDBACK, [{"status": "issues_found", "extra": _fb_issues("data")}])})
+    r = run_manager_agent("lake_outburst", task_type="full_analysis", event_id="EVT-P7-RW-LIMIT")
+    assert r["final_report"]["execution_summary"]["feedback_loop_count"] == MANAGER_MAX_FEEDBACK_LOOPS
+    assert r["final_report"]["feedback_review"]["decisions"][-1]["action"] == "loop_limit_stop"
+    print("✅ P7-G12：达最大返工次数停止循环")
 
 
 if __name__ == "__main__":

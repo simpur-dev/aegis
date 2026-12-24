@@ -1,4 +1,4 @@
-"""专业防灾知识库（条目检索，供建议生成与人工审核引用）。
+"""专业防灾知识库（灾种模块内置条目的检索，供建议生成与人工审核引用）。
 
 【职责】
   从 `data/response_kb.json` 读取分灾种的防灾措施条目，按 **灾种 + 关键词** 做确定性检索，
@@ -20,7 +20,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-_KB_PATH = Path(__file__).resolve().parent / "data" / "response_kb.json"
+_KB_PATH = Path(__file__).resolve().parent / "response_kb.json"
 
 #: 检索时用于加分的关键词表（中文词 → 权重）。命中越多排序越靠前。
 _KEYWORD_HINTS = ("降雨", "暴雨", "裂缝", "位移", "水位", "冰川", "冰崩", "雪", "气温",
@@ -44,9 +44,12 @@ def _score(entry: dict, query: str) -> int:
     text = " ".join(
         [
             str(entry.get("scenario") or ""),
+            str(entry.get("applicable_scenario") or ""),
             str(entry.get("measure") or ""),
             " ".join(map(str, entry.get("conditions") or [])),
+            " ".join(map(str, entry.get("applicable_conditions") or [])),
             " ".join(map(str, entry.get("monitoring_focus") or [])),
+            " ".join(map(str, entry.get("monitoring_indicators") or [])),
             " ".join(map(str, entry.get("targets") or [])),
             " ".join(map(str, entry.get("hazard_types") or [])),
         ]
@@ -86,15 +89,33 @@ def as_reference(entry: dict) -> dict[str, Any]:
     """转成报告/审核用的引用块（只保留可核验字段）。"""
     return {
         "id": str(entry.get("id") or ""),
+        "knowledge_id": str(entry.get("knowledge_id") or entry.get("id") or ""),
+        "hazard_type": str(entry.get("hazard_type") or (entry.get("hazard_types") or [""])[0]),
         "hazard_types": list(entry.get("hazard_types") or []),
+        "disaster_stage": str(entry.get("disaster_stage") or ""),
         "scenario": str(entry.get("scenario") or ""),
+        "applicable_scenario": str(entry.get("applicable_scenario") or entry.get("scenario") or ""),
+        "applicable_conditions": list(entry.get("applicable_conditions") or entry.get("conditions") or []),
         "measure": str(entry.get("measure") or ""),
-        "monitoring_focus": list(entry.get("monitoring_focus") or []),
+        "prevention_measures": list(entry.get("prevention_measures") or ([entry["measure"]] if entry.get("measure") else [])),
+        "monitoring_focus": list(entry.get("monitoring_focus") or entry.get("monitoring_indicators") or []),
+        "monitoring_indicators": list(entry.get("monitoring_indicators") or entry.get("monitoring_focus") or []),
         "targets": list(entry.get("targets") or []),
+        "applicable_region": str(entry.get("applicable_region") or ""),
         "source_type": str(entry.get("source_type") or ""),
         "source_name": str(entry.get("source_name") or ""),
+        "source_document": str(entry.get("source_document") or entry.get("source_name") or ""),
+        "source_url": str(entry.get("source_url") or ""),
+        "publication_date": str(entry.get("publication_date") or ""),
         "version": str(entry.get("version") or ""),
+        "limitations": str(entry.get("limitations") or entry.get("note") or ""),
+        "verification_status": str(entry.get("verification_status") or ""),
         "note": str(entry.get("note") or ""),
+        # 阶段 4 新增：条文/表号定位、证据类型、适用限制、核验日期（原样透传，不改写）
+        "clause": str(entry.get("clause") or ""),
+        "evidence_type": str(entry.get("evidence_type") or ""),
+        "applicable_limits": str(entry.get("applicable_limits") or ""),
+        "last_verified": str(entry.get("last_verified") or ""),
     }
 
 

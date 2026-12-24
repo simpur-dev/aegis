@@ -348,11 +348,25 @@ def test_status_failed_maps_to_failed(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_unmappable_level_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
-    """内部档位无法映射（unknown）→ E_ASSESS_BAD_LEVEL，绝不做假定级。"""
-    _patch_graph(monkeypatch, _state(risk_result={"risk_level": "unknown", "reasoning": "r", "assessment": {}}))
+    """真正无法映射的档位 → E_ASSESS_BAD_LEVEL，绝不做假定级。
+
+    阶段 19 / P4 起的口径变化：`unknown` / `undetermined` 不再算"档位异常"，
+    它们是**证据不足、无法判断**（E_ASSESS_INSUFFICIENT）——见下一条用例。
+    """
+    _patch_graph(monkeypatch, _state(risk_result={"risk_level": "banana", "reasoning": "r", "assessment": {}}))
     with pytest.raises(AssessRejected) as exc_info:
         run_risk_agent(AssessRequest(region_code=REGION, window="60m", hazard_type="debris_flow"), _evidence())
     assert exc_info.value.error_code == AssessErrorCode.BAD_LEVEL
+
+
+@pytest.mark.parametrize("level", ["unknown", "undetermined"])
+def test_undetermined_is_insufficient_not_bad_level(monkeypatch: pytest.MonkeyPatch, level: str) -> None:
+    """未定级 = 证据不足、无法判断：既不是"无风险"，也不是"研判失败"。"""
+    _patch_graph(monkeypatch, _state(risk_result={"risk_level": level, "reasoning": "r", "assessment": {}}))
+    with pytest.raises(AssessRejected) as exc_info:
+        run_risk_agent(AssessRequest(region_code=REGION, window="60m", hazard_type="debris_flow"), _evidence())
+    assert exc_info.value.error_code == AssessErrorCode.INSUFFICIENT
+    assert "无法判断" in exc_info.value.message
 
 
 # ============================================================
@@ -477,7 +491,7 @@ async def test_dedicated_pool_bounds_concurrent_graph_runs(monkeypatch: pytest.M
 
 async def test_pool_propagates_request_context(monkeypatch: pytest.MonkeyPatch) -> None:
     """专用池像 asyncio.to_thread 一样带上下文进线程：日志 trace_id 不丢。"""
-    from aegis.logging import trace_id_var
+    from aegis.logutil import trace_id_var  # 平台日志的 trace_id 上下文（`aegis.logging` 已不存在）
 
     seen: list[str | None] = []
 

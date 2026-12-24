@@ -54,6 +54,20 @@ data = [
     "polars>=1.0",
     "pandera>=0.20",
 ]
+# 栅格/矢量运行时（阶段 3 引入）：rasterio 读 COG/GeoTIFF、numpy 做波段运算、pyshp 读 SHP+DBF。
+# **依赖就绪 ≠ 源已接入**：`spatial_data_registry` 里河网/冰川/土地覆盖仍如实标 not_ingested。
+geospatial = [
+    "numpy>=1.26",
+    "rasterio>=1.4",
+    "pyshp>=2.3",
+]
+# 土壤水力参数估算（阶段 15，用户授权安装）：USDA-ARS 的 ROSETTA 土壤传递函数。
+# **它是 pedotransfer 统计估算，不是实测，也不是已标定参数**；输出必须带 stdev 做敏感性分析。
+# CC0、仅依赖 numpy、神经网络权重随包分发（可离线运行）。没装时
+# `physical_parameters.soil_hydraulic_parameters()` 如实返回 unavailable，不影响其余链路。
+soil-params = [
+    "rosetta-soil>=0.3.2",
+]
 # 灾种闭环模块（`aegis.agents.hazards`，2026-11-09 并入自 hazard-landslide-agent）：
 # LangGraph 图编排 + OpenAI 兼容客户端 + 结构化输出。**可选腿**：没装这层时灾种那六个本体
 # 装配不上（平台如实留痕跳过），平台自建五段内环不受影响。

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
@@ -83,8 +84,11 @@ def _complete_data_state(task: str, hazard_type: str) -> dict[str, Any]:
     她的 mock 数据源故意留了一条缺 `time` 的记录（用来验证缺失标记路径），那份数据
     会被数据质量门判为"不足以支撑评估"，闭环于是停在第一步——那是对的，但验不了后面
     四步。这里换一份完整的，好把五步全走一遍。
+
+    【阶段 5 起的口径变化】定量方法未通过准入（未标定/未验证）时，闭环**不再运行
+    MOCK 因子引擎**，改走证据化定性研判；而定性路径要求输入不是 Mock 且带证据输入。
+    因此本夹具按真实链路口径给：非 Mock 历史目录 + 历史/环境证据。
     """
-    # 因子字段要齐：因子引擎按"覆盖度"拒答，缺因子它宁可不给分也不填 0。
     from aegis.agents.hazards.risk_agent.tools.hazard_risk_registry import get_hazard_risk_profile
 
     profile = get_hazard_risk_profile(hazard_type)
@@ -95,14 +99,22 @@ def _complete_data_state(task: str, hazard_type: str) -> dict[str, Any]:
             "latitude": 29.6 + index * 0.01,
             "longitude": 95.3 + index * 0.01,
             "region": "西藏林芝",
-            "source": "mock",
+            "source": "historical_catalog",
             **profile.get("sample_values", {}),
         }
         for index in range(1, 4)
     ]
     return {
         "hazard_type": hazard_type,
-        "processed_data": {"events": events, "data_source": "mock", "hazard_type": hazard_type, "is_mock": True},
+        "processed_data": {
+            "events": events,
+            "data_source": "historical_catalog",
+            "hazard_type": hazard_type,
+            "is_mock": False,
+            # 取数时间必须是"刚刚"：result_check 有 72h 时效门，写死日期会让这条用例
+            # 在某一天突然变红（实测 2026-12-23 就因为写死 12-20 而被判过期）。
+            "fetch_timestamp": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+        },
         "data_quality": {
             "is_valid": True,
             "completeness_ratio": 1.0,
@@ -114,6 +126,19 @@ def _complete_data_state(task: str, hazard_type: str) -> dict[str, Any]:
         "data_sufficiency": {"sufficient": True, "reason": "数据质量合格"},
         "status": "success",
         "error_message": "",
+        "research_intent": {},
+        "historical_evidence": {
+            "case_count": 2,
+            "trigger_profile": {"rainfall": 2},
+            "reference_cases": [{"event_id": "E-1", "region": "西藏林芝", "source_name": "目录", "source_link": ""}],
+            # 阶段 18 起真实取数交付物必带区域口径（data_output_node 写入）；
+            # 缺了它，证据核查会如实报"案例口径不明却被当本地史实"。
+            "region_scope": {"mode": "spatial", "region": "540121"},
+        },
+        "environment": {"available": True, "factors": {}, "precipitation": {}, "unavailable": []},
+        "terrain": {"available": False, "reason": "测试夹具未提供地形"},
+        "danger_zones": {"available": False, "zones": []},
+        "quantitative_ready": False,
     }
 
 
@@ -143,7 +168,7 @@ async def test_闭环五步都经总线派单(
     monkeypatch.setattr(
         data_main,
         "run_data_agent",
-        lambda task, hazard_type: _complete_data_state(task, hazard_type),
+        lambda task, hazard_type, **_kwargs: _complete_data_state(task, hazard_type),
     )
 
     await gateway.start()
@@ -225,7 +250,7 @@ async def test_生产路径闭环在容量1的腿池上不死锁(
     monkeypatch.setattr(
         data_main,
         "run_data_agent",
-        lambda task, hazard_type: _complete_data_state(task, hazard_type),
+        lambda task, hazard_type, **_kwargs: _complete_data_state(task, hazard_type),
     )
 
     configure_pool(1)  # 腿池最小容量：历史缺陷在此配置下必然死锁

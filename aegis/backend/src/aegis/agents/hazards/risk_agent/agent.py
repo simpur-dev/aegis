@@ -144,6 +144,11 @@ class FactorAssessAgent(AgentKit):
                 "assessment": result.assessment,
                 "data_provenance": result.data_provenance.model_dump(mode="json"),
                 "status": "success",
+                # 隔离标记：方法面是否为 mock/未标定（平台边界会校验）
+                "is_mock": bool(result.data_provenance.is_mock),
+                "quantitative_gate": (result.assessment or {}).get("quantitative_gate")
+                if isinstance(result.assessment, dict)
+                else None,
             }
         )
 
@@ -157,7 +162,13 @@ class FactorAssessAgent(AgentKit):
         data_result = payload.get("data_result") or {}
         task = str(payload.get("task") or "评估灾害风险")
         try:
-            result = await run_blocking(run_risk_agent_legacy, task, data_result, hazard_type)
+            result = await run_blocking(
+                run_risk_agent_legacy,
+                task,
+                data_result,
+                hazard_type,
+                revision_requests=payload.get("revision_requests") or None,
+            )
         except Exception as exc:
             log.warning("因子研判（闭环路径）异常", extra={"err": f"{type(exc).__name__}: {exc}"[:200]})
             raise HazardRejected(
@@ -207,6 +218,12 @@ class FactorAssessAgent(AgentKit):
                     "data_provenance": result.get("data_provenance") or {},
                     "status": "success",
                     "risk_factors": result.get("risk_factors") or [],
+                    # 闭环路径同样如实标方法面（定性路径用真实证据时不是 mock）
+                    "is_mock": bool((result.get("model_info") or {}).get("is_mock", True)),
+                    "quantitative_gate": result.get("quantitative_gate"),
+                    # 阶段 19 / P4：未定级时平台等级只是**占位**（不是"无风险"）
+                    "assessment_outcome": result.get("assessment_outcome") or {},
+                    "level_is_placeholder": bool(undetermined),
                 }
             ),
             result,

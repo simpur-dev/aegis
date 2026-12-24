@@ -14,6 +14,7 @@ DataKind = Literal["observed", "derived", "reported", "mock", "demo", "mixed", "
 MethodKind = Literal[
     "telemetry_rule",
     "factor_engine_mock",
+    "qualitative_evidence",
     "llm",
     "report_parse",
     "mock_agent",

@@ -123,8 +123,13 @@ class DataQualityAgent(AgentKit):
             "research_intent": state.get("research_intent") or {},
             "historical_evidence": state.get("historical_evidence") or {},
             "environment": state.get("environment") or {},
+            "terrain": state.get("terrain") or {},
+            "danger_zones": state.get("danger_zones") or {},
             "quantitative_ready": bool(state.get("quantitative_ready")),
             "region": str(state.get("region") or ""),
+            # 阶段 20：用户在研究内容里给出的数据——必须随 native 带回来，
+            # 否则走总线时 Risk 拿不到（白名单漏一个键，用户的输入就白写了）。
+            "user_provided": state.get("user_provided") or {},
         }
         # 区域过滤事实随应答上行：闭环报告顶层要能读到"按区域筛过、命中几条"，
         # 否则前端只能看见事件数，看不出这个数是不是按用户填的区域筛出来的。

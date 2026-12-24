@@ -90,6 +90,12 @@ const routes: RouteRecordRaw[] = [
     meta: { title: '流程编排', workspace: 'research', immersive: true },
   },
   {
+    path: '/reviews',
+    name: 'reviews',
+    component: () => import('./views/ReviewsView.vue'),
+    meta: { title: '人工审核', workspace: 'research' },
+  },
+  {
     path: '/metrics',
     name: 'metrics',
     component: () => import('./views/MetricsView.vue'),

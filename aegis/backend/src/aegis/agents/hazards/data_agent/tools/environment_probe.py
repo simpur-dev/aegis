@@ -4,11 +4,14 @@
 
     {available: bool, factors: {...}, sources: [...], unavailable: [...], notes: [...]}
 
-数据来源（按顺序，全部只读、不联网）：
-1. **外部逐小时降水腿**（Open-Meteo CSV，`AEGIS_PRECIP_HOURLY_FILE`）：真实雨强，
-   只取最新整点，超 6 小时滞后视为源停更（`connectors/precip_hourly.py` 同口径）。
-2. **站点画像**（`AEGIS_SITE_PROFILE_FILE` / 运行态库）：静态孕灾属性（坡度/汇水面积等），
+数据来源（按顺序）：
+1. **在线降水支路**（`live_precipitation`，Open-Meteo `past_days`）：**模型近期回算**，
+   不是雨量计实测、也不是预报；不可用时回退本地 CSV（`AEGIS_PRECIP_HOURLY_FILE`）。
+2. **在线气象支路**（`live_weather`，同一接口）：气温/新雪/雪深等，同样是模型近期回算；
+   只把注册表已声明的 `air_temp_c` / `snow_depth_cm` / `new_snow_24h_cm` 写进 `factors`。
+3. **站点画像**（`AEGIS_SITE_PROFILE_FILE` / 运行态库）：静态孕灾属性（坡度/汇水面积等），
    逐条带来源与勘测时间；`is_mock=True` 的演示画像**不当作真实观测**。
+4. **气候背景**（CHM_PRE 派生日降水表）：只作背景，不进 `factors`。
 
 【红线】
 1. 只报"文件里/库里真有什么"，缺就列进 `unavailable` 并写明原因；**绝不补数**。
@@ -84,24 +87,21 @@ def _parse_hour(raw: str) -> datetime | None:
     return moment if moment.tzinfo is not None else moment.replace(tzinfo=UTC)
 
 
-def _config_path(field: str) -> str:
-    """从平台唯一配置面（`aegis.config.Settings`）取路径。
+def _env_path(name: str) -> str:
+    """从**进程环境变量**取路径（灾种模块不 import L4 的 `aegis.config`）。
 
-    不能直接读 `os.environ`：pydantic-settings 只把 `.env` 读进 Settings，**不写回**
-    进程环境变量——用 `os.environ` 会永远读不到 `.env` 里配的路径，探测恒报"未配置"。
-    环境变量仍优先（Settings 本身就这样解析），所以两条来源都被覆盖。
+    `.env` → 进程环境变量由平台装配层在启动时完成（`api/app.py`）。
     """
-    try:
-        from aegis.config import get_settings
-
-        return str(getattr(get_settings(), field, "") or "").strip()
-    except Exception:  # 配置面不可用时退回环境变量（纯 stdlib 场景）
-        return (os.environ.get(f"AEGIS_{field.upper()}") or "").strip()
+    return (os.environ.get(name) or "").strip()
 
 
-def _probe_precip_hourly(region: str) -> dict:
-    """探测小时降水腿：返回该项的可用性与读数（只取最新整点、只取命中区域）。"""
-    raw_path = _config_path("precip_hourly_file")
+def _probe_precip_hourly(region: str, window_hours: int = 0) -> dict:
+    """探测小时降水腿：返回该项的可用性与读数（只取命中区域）。
+
+    window_hours > 0 时，取"最新整点往前 window_hours 小时"窗口内的最大雨强与样本数；
+    仍先做停更判定——数据源停更时窗口内数据同样不可当作当前环境。
+    """
+    raw_path = _env_path("AEGIS_PRECIP_HOURLY_FILE")
     if not raw_path:
         return {"name": "precip_hourly", "available": False, "reason": "未配置 AEGIS_PRECIP_HOURLY_FILE"}
     path = Path(raw_path)
@@ -143,9 +143,19 @@ def _probe_precip_hourly(region: str) -> dict:
             "latest_observed_at": latest.isoformat(),
         }
 
-    picked = [(station, value) for moment, code, station, value in rows if moment == latest and code in codes]
+    window_start = latest - timedelta(hours=window_hours) if window_hours > 0 else latest
+    picked = [
+        (station, value)
+        for moment, code, station, value in rows
+        if moment >= window_start and moment <= latest and code in codes
+    ]
     if not picked:
-        return {"name": "precip_hourly", "available": False, "reason": "最新整点没有命中区域站点的读数", "latest_observed_at": latest.isoformat()}
+        return {
+            "name": "precip_hourly",
+            "available": False,
+            "reason": "窗口内没有命中区域站点的读数",
+            "latest_observed_at": latest.isoformat(),
+        }
 
     values = [value for _, value in picked]
     return {
@@ -154,6 +164,8 @@ def _probe_precip_hourly(region: str) -> dict:
         "factor": "rainfall_mm_h",
         "value": round(max(values), 2),
         "samples": len(values),
+        "window_hours": window_hours,
+        "window_start": window_start.isoformat(),
         "stations": sorted({station for station, _ in picked})[:8],
         "observed_at": latest.isoformat(),
         "source": "open-meteo.hourly",
@@ -281,13 +293,69 @@ def _probe_climate_background(region: str) -> dict:
     }
 
 
-def probe_current_environment(region: str) -> dict:
-    """探测当前区域可用的真实环境数据，返回诚实可用性清单。"""
-    probes = [_probe_precip_hourly(region), _probe_site_profile(region), _probe_climate_background(region)]
+def probe_current_environment(region: str, window_hours: int = 0) -> dict:
+    """探测当前区域可用的真实环境数据，返回诚实可用性清单。
+
+    降雨支路优先在线取数（`live_precipitation`，近期逐小时、按窗口算累计）；
+    在线不可用时回退本地 CSV，并把"在线为什么失败"一并列出。
+    window_hours 为 0 时按 72h 口径（同时给出 24h/72h 指标）。
+    """
+    from aegis.agents.hazards.data_agent.tools.live_precipitation import probe_live_precipitation
+    from aegis.agents.hazards.data_agent.tools.live_weather import probe_live_weather
+
+    hours = int(window_hours or 72)
+    live = probe_live_precipitation(region, window_hours=hours)
+    extra_unavailable: list[dict] = []
+    if live.get("available"):
+        probes = [live, _probe_site_profile(region), _probe_climate_background(region)]
+    else:
+        extra_unavailable.append({"name": "precip_hourly_live", "reason": live.get("reason", "")})
+        probes = [_probe_precip_hourly(region, window_hours=window_hours), _probe_site_profile(region), _probe_climate_background(region)]
+
+    # 气象支路（气温/新雪/雪深等）：与降雨各自独立取数，失败如实进 unavailable。
+    try:
+        probes.append(probe_live_weather(region, window_hours=hours))
+    except Exception as exc:  # 防御：气象取数异常不阻断环境探测
+        extra_unavailable.append({"name": "weather_live", "reason": f"气象探测失败：{type(exc).__name__}: {exc}"})
+        log.warning("[EnvProbe] 气象探测失败: %s", exc)
+
+    # 矢量支路（河网/冰川）：只读上次探测缓存（廉价，不触发扫描）；
+    # 只提供空间证据，不构成灾害结论。
+    if os.environ.get("AEGIS_VECTOR_ENABLED", "0").strip().lower() not in ("0", "false", "off", "no"):
+        try:
+            from aegis.agents.hazards.data_agent.tools.vector_probe import load_vector_status
+
+            probes.append({"name": "vectors", "available": True, "vectors": load_vector_status()})
+        except Exception as exc:
+            extra_unavailable.append({"name": "vectors", "reason": f"矢量状态读取失败：{type(exc).__name__}: {exc}"})
+
+    # 土地覆盖支路（ESA WorldCover 2021 v200）：只给类别占比，不设阈值、不做风险判断。
+    try:
+        from aegis.agents.hazards.data_agent.tools.landcover_probe import probe_land_cover
+
+        probes.append(probe_land_cover(region))
+    except Exception as exc:
+        extra_unavailable.append({"name": "land_cover", "reason": f"土地覆盖探测失败：{type(exc).__name__}: {exc}"})
+        log.warning("[EnvProbe] 土地覆盖探测失败: %s", exc)
+
+    # 遥感支路（Sentinel-2 L2A 光学，阶段 8）：只给分布统计与产品分类占比，不设阈值。
+    try:
+        from aegis.agents.hazards.data_agent.tools.satellite_probe import probe_satellite
+
+        probes.append(probe_satellite(region))
+    except Exception as exc:
+        extra_unavailable.append({"name": "satellite_optical", "reason": f"遥感探测失败：{type(exc).__name__}: {exc}"})
+        log.warning("[EnvProbe] 遥感探测失败: %s", exc)
+
     factors: dict[str, object] = {}
     sources: list[dict] = []
     unavailable: list[dict] = []
     background: dict[str, object] = {}
+    weather: dict[str, object] = {}
+    remote_sensing: dict[str, object] = {}
+    vectors: dict[str, object] = {}
+    land_cover: dict[str, object] = {}
+    precipitation: dict[str, object] = dict(live.get("precipitation") or {})
 
     for probe in probes:
         if probe.get("available"):
@@ -301,16 +369,33 @@ def probe_current_environment(region: str) -> dict:
                 background = dict(probe["background"])
                 background["proxy"] = bool(probe.get("proxy"))
                 background["note"] = str(probe.get("note") or "")
+            if probe.get("precipitation"):
+                precipitation = dict(probe["precipitation"])
+            if probe.get("weather"):
+                weather = dict(probe["weather"])
+            if probe.get("remote_sensing"):
+                remote_sensing = dict(probe["remote_sensing"])
+            if probe.get("vectors"):
+                vectors = dict(probe["vectors"])
+            if probe.get("land_cover"):
+                land_cover = dict(probe["land_cover"])
         else:
             unavailable.append({"name": probe["name"], "reason": probe.get("reason", "")})
+    unavailable = extra_unavailable + unavailable
 
     return {
         "region": region,
         "available": bool(factors),
+        "window_hours": window_hours,
         "factors": factors,
         "sources": sources,
         "unavailable": unavailable,
         "background": background,
+        "weather": weather,
+        "remote_sensing": remote_sensing,
+        "vectors": vectors,
+        "land_cover": land_cover,
+        "precipitation": precipitation,
         "notes": (
             ["环境数据不可用项："] + [f"{u.get('name')}（{u.get('reason')}）" for u in unavailable] if unavailable else []
         ),

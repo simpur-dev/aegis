@@ -266,6 +266,9 @@ function reset(): void {
       <ul v-if="outcome.chain.errors.length" class="verbatim" data-testid="chain-errors">
         <li v-for="line in outcome.chain.errors" :key="line">{{ line }}</li>
       </ul>
+      <ul v-if="outcome.chain.degradations?.length" class="verbatim" data-testid="chain-degradations">
+        <li v-for="line in outcome.chain.degradations" :key="line">{{ line }}</li>
+      </ul>
     </div>
   </div>
 </template>

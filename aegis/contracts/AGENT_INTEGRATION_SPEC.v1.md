@@ -69,7 +69,7 @@ Stream 配置约定：`DATA`（subjects `data.>`，max_age 7d）、`AGENT_IN`、
 | `assess.hazard` | platform→perceive/assess | in→request | `region_code`,`window`,`hazard_type`（assess 侧必填） | 请求灾种识别。perceive 侧可附 `readings`（本批读数）；应答为 `trigger_hits`；assess 侧 payload 为 `assess.v1` 请求（见 §9），应答为 `assess.risk_level` / `assess.v1` 响应 |
 | `assess.risk_level` | assess | out→response | `hazard_type`,`region_code`,`risk_level`(1-5),`confidence`,`rationale`,`evidence_refs` | 定级结论（**形状说明**：目前没有独立的派发点，定级结论由 `assess.hazard` / `assess.factor_risk` 的应答承载） |
 | `assess.data_quality` | platform→assess | in→request | `region_code`,`window`,`evidence` | 证据质量门：拿平台推送的证据包判"够不够研判"（不够就别花 LLM 预算）。应答 `{is_valid,completeness_ratio,validation_reason,sufficient,reason,missing_data[]}` |
-| `assess.factor_risk` | platform→assess | in→request | `region_code`,`window`,`hazard_type`,`evidence` | 因子引擎的**异构第二意见**：与主研判并行跑的确定性定级，不烧 LLM。应答同 `assess.v1` 响应 |
+| `assess.factor_risk` | platform→assess | in→request | `region_code`,`window`,`hazard_type`,`evidence` | 因子引擎的**异构第二意见**：与主研判并行跑的确定性定级，不烧 LLM。**应答不是 `assess.v1` 响应**（字段不同，且平台边界强制校验隔离标记）：必须带 `result_class=heterogeneous_second_opinion`、`advisory_only=true`、`is_mock`、`quantitative_gate`；自称非 mock 的定量结果必须通过定量准入闸门，否则平台不作交叉参考。**永远不是主结论** |
 | `assess.scenario_sim` | assess→assess | in→request | `hazard_type`,`task`,`data_result`,`risk_result` | 情景仿真（灾种链）。**只跑在闭环/演练路径**，产出全程带 mock 标记，不进生产预警文案 |
 | `plan.stu` | platform→plan | in→request | `event_id`,`risk`,`objective`,`constraints` | 请求任务拆解 |
 | `plan.stu_result` | plan | out→response | `task_units`(STU 数组，须过 stu.v1 校验) | 返回标准化任务单元集 |

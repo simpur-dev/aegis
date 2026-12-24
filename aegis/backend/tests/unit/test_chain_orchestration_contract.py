@@ -132,8 +132,11 @@ BASELINE: dict[str, dict[str, Any]] = {
         ],
         # 这两条是替身智能体的既有形状：它自报的通道结果没有平台凭证，反馈结论也不合契约。
         # 记在基线里是因为退役前后都该一模一样——把它们"修没"才是事故。
+        # 阶段 19 / P3 新增第三条：预警素材建立在**模拟/未标定的因子信封**（第二意见）上，
+        # 必须落一条降级，不能让它被当成正式依据——这是有意的口径变化，不是回归。
         "degradations": [
             "执行智能体自报 3 条通道结果未采信（无 dispatcher 凭证）：触达证据只认平台交付腿回执",
+            "预警素材基于模拟/未标定的因子信封（第二意见），仅作草稿，不作发布依据",
         ],
         "errors": [],
         "reference_cases": ["case_df_gully_evacuate", "case_df_night_rain_patrol", "case_df_road_closure_dispatch"],

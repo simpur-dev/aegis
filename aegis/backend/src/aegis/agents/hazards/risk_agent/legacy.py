@@ -1,8 +1,9 @@
-"""Risk Agent 的旧入口（events 口径）——**仅供未接线的 manager 内部使用，待退役**。
+"""Risk Agent 的 events 口径入口（闭环/演练路径）。
 
-平台的研判路径已经统一走 `assess.v1`（见 `main.run_risk_agent`）；这里保留旧形状，
-只是因为 `manager_agent` / `data_agent` 还没接线（ADR-0012 记录的已知限制）。
-它不是平台适配层：平台路径不引用本模块，任何新代码也不应引用。
+平台的研判路径走 `assess.v1`（见 `main.run_risk_agent`）；本模块保留 events 形状，
+**当前仍被闭环 Manager 实际使用**（`manager_agent/dispatcher.py:run_risk` 与
+`risk_agent/agent.py:_assess_from_data_result` 都调它）——它不是"未接线"的死代码，
+改造闭环时必须一并考虑。它也不是平台适配层：平台路径不引用本模块。
 
 本模块把旧 `data_result.processed_data.events`（扁平的灾种事件）转成统一证据包的
 `FactorObservation` 列表——`data_kind="unknown"`，如实说明这批数据的出处不可考。
@@ -76,7 +77,14 @@ def _observations_from_events(events: list) -> list[dict]:
     return rows
 
 
-def run_risk_agent_legacy(task: str, data_result: dict, hazard_type: str, max_retries: int = 3) -> dict:
+def run_risk_agent_legacy(
+    task: str,
+    data_result: dict,
+    hazard_type: str,
+    max_retries: int = 3,
+    revision_requests: list | None = None,
+    user_provided: dict | None = None,
+) -> dict:
     """旧形状入口：返回 Risk 最终 `risk_result` dict（未接线的 manager 读它）。
 
     【两条路径的输入都从这里下去】
@@ -87,15 +95,27 @@ def run_risk_agent_legacy(task: str, data_result: dict, hazard_type: str, max_re
     hazard = normalize_hazard_type(hazard_type) or hazard_type
     processed = data_result.get("processed_data") or {}
     events = processed.get("events") or []
+    # 定量准入（阶段 5）：把"能不能跑定量引擎"作为显式状态传下去，
+    # 未通过准入（未标定/未验证/缺输入）时引擎不运行，改走证据化定性研判。
+    from aegis.agents.hazards.risk_agent.calibration_registry import method_readiness
+
+    terrain = data_result.get("terrain") or {}
+    precipitation = (data_result.get("environment") or {}).get("precipitation") or {}
+    available_inputs: list[str] = []
+    if terrain.get("available"):
+        available_inputs += ["DEM", "slope_profile", "slope_angle"]
+    if precipitation:
+        available_inputs.append("rainfall_time_series")
+    readiness = method_readiness(hazard, available_indicators=available_inputs)
     region = str(data_result.get("region") or "") or (
         str(events[0].get("region", "unknown")) if events and isinstance(events[0], dict) else "unknown"
     )
     provenance = DataProvenance(
-        data_kind="unknown",
-        sources=["legacy_events"],
+        data_kind="mock" if bool(processed.get("is_mock")) else "reported",
+        sources=[str(processed.get("data_source") or "historical_catalog")],
         method="unknown",
         is_mock=bool(processed.get("is_mock")),
-        disclaimer="legacy 入口（未接线 manager 内部使用），数据出处不可考",
+        disclaimer="输入来自 Data Agent 的真实历史目录/环境聚合；方法出处由 Risk 输出节点改写",
     )
     initial_state: RiskAgentState = {
         "task": task,
@@ -120,9 +140,25 @@ def run_risk_agent_legacy(task: str, data_result: dict, hazard_type: str, max_re
         "environment": data_result.get("environment") or {},
         "research_intent": data_result.get("research_intent") or state_intent(data_result),
         "quantitative_ready": bool(data_result.get("quantitative_ready")),
+        "method_ready": bool(readiness["ready"]),
+        "terrain": data_result.get("terrain") or {},
+        "danger_zones": data_result.get("danger_zones") or {},
+        # 阶段 20：用户在研究内容里给出的数据（由 Data 腿解析并随交付物带下来）
+        "user_provided": user_provided or data_result.get("user_provided") or {},
     }
     final_state = create_risk_agent().invoke(initial_state)
-    return final_state.get("risk_result", {})
+    result = final_state.get("risk_result", {})
+    if isinstance(result, dict):
+        from aegis.agents.hazards.assessment_outcome import derive_outcome
+
+        result["assessment_outcome"] = derive_outcome(result, data_result)
+    if revision_requests:
+        # 阶段 18：返工意见必须真的进到 Risk——按意见收紧交付物并给出逐条回执，
+        # 而不是用同样的输入盲目重跑一遍。
+        from aegis.agents.hazards.risk_agent.revision import apply_revision_requests
+
+        result = apply_revision_requests(result, revision_requests, data_result)
+    return result
 
 
 def state_intent(data_result: dict) -> dict:

@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING
 
 from aegis.agents.hazards.bus_context import reset_bus_context, set_bus_context
 from aegis.agents.hazards.manager_agent.graph import create_manager_graph
+from aegis.agents.hazards.manager_agent.progress import emit_progress
 from aegis.agents.hazards.manager_agent.state import (
     AGENT_ORDER,
     AGENT_RESULT_KEY,
@@ -82,6 +83,8 @@ def run_manager_agent(
         "require_simulation": bool(require_simulation),
         "llm_polish": bool(llm_polish),
         "execution_plan": [],
+        "plan_rationale": "",
+        "dynamic_adjustments": [],
         "pending_agents": [],
         "current_agent": "",
         "completed_agents": [],
@@ -92,6 +95,7 @@ def run_manager_agent(
         "simulation_result": simulation_result or {},
         "warning_result": warning_result or {},
         "feedback_result": {},
+        "superseded_results": {},
         "preset_scenario_configs": list(preset_scenario_configs or []),
         "image_ids": list(image_ids or []),
         "agent_status": {},
@@ -114,12 +118,23 @@ def run_manager_agent(
     if checkpointer is not None:
         config["configurable"] = {"thread_id": tid or "mgr-thread"}
 
+    emit_progress(event_id, {"type": "workflow_start", "hazard_type": hazard_type, "task_type": task_type, "region": region})
     token = set_bus_context(bus)
     try:
         final_state = agent.invoke(initial_state, config or None)
     finally:
         reset_bus_context(token)
-    return _build_payload(final_state)
+    payload = _build_payload(final_state)
+    emit_progress(
+        event_id,
+        {
+            "type": "workflow_finished",
+            "task_status": payload.get("task_status", ""),
+            "agent_status": payload.get("agent_status", {}),
+            "payload": payload,
+        },
+    )
+    return payload
 
 
 def _build_payload(final_state: dict) -> dict:
@@ -136,6 +151,8 @@ def _build_payload(final_state: dict) -> dict:
     }
     for a in AGENT_ORDER:
         payload[AGENT_RESULT_KEY[a]] = final_state.get(AGENT_RESULT_KEY[a], {})
+    # 返工替换下来的上一版交付物（仅供审计，不作为本轮结论）；返工失败时靠它找回成果。
+    payload["superseded_results"] = final_state.get("superseded_results", {}) or {}
     # 区域过滤事实提到顶层：它是"这次取数按你填的区域筛过、命中几条"的直接答案，
     # 前端展示与排障都先看这一格，不必再往 data_result.processed_data 里翻。
     # 来源有两处（本地直调写进 processed_data；总线应答另在 region_filter 顶层键），都收。

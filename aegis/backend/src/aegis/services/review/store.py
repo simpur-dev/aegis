@@ -22,8 +22,9 @@ DRAFT = "ai_draft"
 REVIEWED = "reviewed"
 PUBLISHED = "published"
 REJECTED = "rejected"
+PENDING = "pending_more_evidence"
 
-_VALID_ACTIONS = {"approve", "modify", "reject", "regenerate", "publish"}
+_VALID_ACTIONS = {"approve", "modify", "reject", "regenerate", "publish", "request_more_evidence"}
 
 
 def _now() -> str:
@@ -119,6 +120,9 @@ class ReviewStore:
         elif action == "regenerate":
             # 要求重新生成：回到草稿但保留历史；真正的再生成由调用方触发
             item["status"] = DRAFT
+        elif action == "request_more_evidence":
+            # 证据不足：保留草稿内容，状态转"待补证据"，不可发布
+            item["status"] = PENDING
         elif action == "publish":
             # 只有已审核（reviewed）才能发布；草稿直接发布 → 拒绝
             if prev_status != REVIEWED:
@@ -159,4 +163,4 @@ def get_review_store() -> ReviewStore:
     return _review_store
 
 
-__all__ = ["DRAFT", "PUBLISHED", "REJECTED", "REVIEWED", "ReviewStore", "get_review_store"]
+__all__ = ["DRAFT", "PENDING", "PUBLISHED", "REJECTED", "REVIEWED", "ReviewStore", "get_review_store"]

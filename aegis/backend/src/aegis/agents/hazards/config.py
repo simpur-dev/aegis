@@ -46,6 +46,12 @@ def _env(name: str, default: str = "") -> str:
 
     旧名命中时记一条 deprecation 日志（每个变量只记一次）：现网 `.env` 不会因为改名
     直接失效，但运维会看到"该换了"的明确提示。
+
+    【为什么这里不直接读 `aegis.config.Settings`】
+    灾种模块是"总线上的一条独立服务"，依赖白名单只允许契约面（domain/bus/errors/
+    agentkit/core），不许 import L4 的 `aegis.config`。`.env` → 进程环境变量这一步
+    由平台装配层完成（`api/app.py` 启动时把 hazard_llm_* 导出到 os.environ），
+    本模块只做纯环境变量读取。
     """
     new_name = _NEW_PREFIX + name
     value = os.environ.get(new_name, "").strip()
@@ -97,6 +103,7 @@ LLM_BREAKER_COOLDOWN_SECONDS = float(_env("LLM_BREAKER_COOLDOWN_SECONDS", "60") 
 # 与各 Agent 内部自带的小重试相互独立）
 MANAGER_RETRY_CONFIG = {
     "data_agent": 2,
+    "research_agent": 1,
     "risk_agent": 1,
     "simulation_agent": 1,
     "warning_agent": 1,

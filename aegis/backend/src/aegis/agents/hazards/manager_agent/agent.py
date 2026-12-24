@@ -195,6 +195,9 @@ class HazardWorkflowAgent(AgentKit):
             # 用户上传图片证据（辅助证据，与监测数据/历史案例分列）
             "image_evidence": report.get("image_evidence") or {},
             "data_result": report.get("data_result") or {},
+            # 阶段 18：研究腿交付物（四类依据）必须在契约白名单里，否则报告里的
+            # "依据从哪来"在总线路径上会被整段丢掉。
+            "research_result": report.get("research_result") or {},
             "risk_result": report.get("risk_result") or {},
             "simulation_result": report.get("simulation_result") or {},
             "warning_result": report.get("warning_result") or {},

@@ -26,7 +26,7 @@ class AdviceItemIn(BaseModel):
 
 
 class ReviewActionIn(BaseModel):
-    action: str = Field(pattern="^(approve|modify|reject|regenerate|publish)$")
+    action: str = Field(pattern="^(approve|modify|reject|regenerate|publish|request_more_evidence)$")
     reviewer: str = Field(min_length=1, max_length=64)
     advice: list[AdviceItemIn] | None = None
     note: str = Field(default="", max_length=600)

@@ -51,6 +51,23 @@ def risk_validate_node(state: RiskAgentState) -> dict[str, Any]:
             "next": "output",
         }
 
+    # 定性研判（limited_assessment / assessment_path=qualitative）没有因子证据可验：
+    # LLM 校验只会空转并产生噪声（实测真实闭环每跑一次都触发 3 次 LLM 调用失败），
+    # 且结论本就由条件清单 + 真实证据给出。按既定降级形态直接放行。
+    if risk_result.get("limited_assessment") or risk_result.get("assessment_path") == "qualitative":
+        log.info("[RiskValidate] 定性研判（无因子证据可验），跳过 LLM 校验")
+        return {
+            "validation_result": {
+                "is_valid": True,
+                "evidence_sufficient": str(risk_result.get("evidence_sufficiency") or "") in ("sufficient", "partial"),
+                "consistency_ok": True,
+                "issues": [],
+                "recommendation": "proceed",
+                "skipped": "qualitative_path",
+            },
+            "next": "output",
+        }
+
     llm = get_risk_llm()
     structured_llm = llm.with_structured_output(RiskValidationOutput)
     try:

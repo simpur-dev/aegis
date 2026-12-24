@@ -31,7 +31,7 @@ from aegis.agents.hazards.data_agent.nodes import (
     data_retrieve_node,
     data_validate_node,
 )
-from aegis.agents.hazards.data_agent.state import DataAgentState
+from aegis.agents.hazards.data_agent.state import STATIC_CATALOG_SOURCES, DataAgentState
 
 
 def route_after_plan(state: DataAgentState) -> str:
@@ -66,6 +66,12 @@ def route_after_validate(state: DataAgentState) -> str:
 
     # 数据合格，输出
     if data_quality.get("is_valid", False):
+        return "data_output"
+
+    # 静态目录（真实历史事件目录 / 目录文件缺失）：重试不会改变结果，
+    # 直接输出并如实标注，不做无意义回环（见 state.STATIC_CATALOG_SOURCES）。
+    raw_data = state.get("raw_data") or {}
+    if isinstance(raw_data, dict) and str(raw_data.get("data_source") or "") in STATIC_CATALOG_SOURCES:
         return "data_output"
 
     # 超过最大重试次数，强制输出

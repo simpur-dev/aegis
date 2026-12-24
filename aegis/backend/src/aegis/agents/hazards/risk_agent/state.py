@@ -44,6 +44,11 @@ class RiskAgentState(TypedDict):
     environment: dict  # 当前环境数据探测（可用因子 + 不可用项）
     research_intent: dict  # 研究意图（focus/triggers/time_window/data_needs）
     quantitative_ready: bool  # 定量路径是否具备真实监测因子（Data 侧判定）
+    method_ready: bool  # 定量方法是否通过准入（标定/验证/输入齐备，见 calibration_registry）
+    terrain: dict  # 共享 DEM 地形指标（上一阶段）
+    danger_zones: dict  # 重点危险区域识别结果（上一阶段）
+    # 阶段 20：用户在研究内容里给出的数据（解析结果；LangGraph 只保留 schema 里声明过的键）
+    user_provided: dict
 
     # === 评估阶段（risk_assess 节点写入）===
     risk_factors: list  # 识别出的风险因素列表

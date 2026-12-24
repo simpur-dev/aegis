@@ -9,7 +9,9 @@ Data Agent 灾种数据需求注册表（五类山地灾害，因子来源可追
 【诚实声明 / 重要红线】
   1. valid_ranges 是"物理合理范围"（数据质量口径），【不是】灾害风险阈值；
      风险阈值属于 Risk Agent 的因子注册表。
-  2. 五个数据源工具当前均为 Mock 构造器（is_mock=True），不是真实监测数据。
+  2. 默认数据源是**真实历史事件目录**（`DATA_SOURCE_MODE="real"`，is_mock=False）；
+     五个 Mock 构造器仅在 `AEGIS_HAZARD_DATA_SOURCE_MODE=mock` 时启用。
+     历史目录不含监测矩阵字段（降雨/位移/含水率等）——缺字段是数据源性质，不是数据异常。
   3. 分类字段的 allowed 取值集合为演示用映射，分级依据待专业核实。
   4. 灾种标准键与别名来自根目录 hazard_registry.py；不包含地震。
 
@@ -130,9 +132,9 @@ HAZARD_DATA_REQUIREMENTS: dict[str, dict[str, Any]] = {
             },
         ],
         "missing_capabilities": [
-            "未接入真实雨量站/气象局降雨数据（当前为 Mock 构造）",
-            "无 InSAR/GNSS 地表位移观测（位移字段为 Mock）",
-            "无钻孔地下水位监测（埋深字段为 Mock）",
+            "未接入雨量站/气象局降雨实测（历史目录不含监测字段）",
+            "无 InSAR/GNSS 地表位移观测（历史目录不含该字段）",
+            "无钻孔地下水位监测（历史目录不含该字段）",
             "顺层斜坡、软弱结构面、岩体破碎等勘察类因子未数字化（pending）",
         ],
     },
@@ -172,7 +174,7 @@ HAZARD_DATA_REQUIREMENTS: dict[str, dict[str, Any]] = {
             },
         ],
         "missing_capabilities": [
-            "未接入危岩专业巡检数据库（当前为 Mock 构造）",
+            "未接入危岩专业巡检数据库（历史目录仅含事件点，不含危岩体调查）",
             "无三维激光扫描/摄影测量点云数据",
             "结构面产状、风化程度等勘察因子未数字化（pending）",
         ],
@@ -214,9 +216,9 @@ HAZARD_DATA_REQUIREMENTS: dict[str, dict[str, Any]] = {
             },
         ],
         "missing_capabilities": [
-            "未接入水文站/雨量站真实数据（当前为 Mock 构造）",
+            "未接入水文站/雨量站实测数据（历史目录不含监测字段）",
             "沟道物源储量详查缺失",
-            "历史泥石流事件档案缺失",
+            "历史事件目录（NASA GLC + PANGAEA）不含实时监测字段",
         ],
     },
     ICE_ROCK_SNOW_AVALANCHE: {
@@ -260,9 +262,9 @@ HAZARD_DATA_REQUIREMENTS: dict[str, dict[str, Any]] = {
             },
         ],
         "missing_capabilities": [
-            "未接入气象站气温/降雪实况数据（当前为 Mock 构造）",
+            "未接入气象站气温/降雪实况数据（历史目录不含监测字段）",
             "无雪层剖面与弱层专业观测（弱层因子 pending）",
-            "无历史雪崩编目数据库",
+            "历史雪崩目录仅接入 NASA GLC 子集（SLF 达沃斯/瑞士事故等目录尚未接入检索）",
         ],
     },
     GLACIAL_LAKE_OUTBURST: {
@@ -295,7 +297,7 @@ HAZARD_DATA_REQUIREMENTS: dict[str, dict[str, Any]] = {
             },
         ],
         "missing_capabilities": [
-            "未接入卫星遥感湖面动态监测（当前为 Mock 构造）",
+            "未接入卫星遥感湖面动态监测（历史目录仅含溃决事件点）",
             "无冰碛坝物质组成与渗透性勘察数据（坝体结构因子 pending）",
             "无下游河谷断面与承灾体分布数据",
         ],

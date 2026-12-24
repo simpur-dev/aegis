@@ -38,6 +38,7 @@ def warning_decision_node(state: WarningAgentState) -> dict[str, Any]:
     checks = {}
     reasons = []
     can_warn = True
+    research_mode = False
 
     # ---------- 1) 灾种 ----------
     hazard_key = normalize_hazard_type(hazard_raw)
@@ -64,11 +65,21 @@ def warning_decision_node(state: WarningAgentState) -> dict[str, Any]:
     # `undetermined` 表示"证据不足，无法判定危险性"，它**不是低风险**。
     # 把未知当成"没事"会漏报；这里明确拒绝，并把"缺哪些关键数据"写进 reasons。
     risk_level_raw = str(risk_result.get("risk_level") or "")
-    if risk_level_raw == "undetermined":
+    if not risk_level_raw or risk_level_raw == "undetermined":
         can_warn = False
         missing = "；".join(str(m) for m in (risk_result.get("missing_info") or [])[:6])
+        # 正式等级未定 ≠ 丢弃研究结果：若已有真实历史/环境/空间/情景证据，
+        # 转入"研究性风险提示"路径（绝不生成正式预警等级）。
+        has_research_evidence = bool(
+            (data_result.get("historical_evidence") or {}).get("case_count")
+            or (data_result.get("environment") or {}).get("precipitation")
+            or (data_result.get("danger_zones") or {}).get("available")
+            or (simulation_result.get("scenario_definitions") or [])
+        )
+        research_mode = bool(hazard_key) and has_research_evidence
         reasons.append(
-            "Risk 研判为未定级（undetermined，证据不足），不生成预警"
+            "Risk 研判为未定级（undetermined，证据不足），不生成正式预警"
+            + ("；转入研究性风险提示" if research_mode else "")
             + (f"；缺失关键数据：{missing}" if missing else "")
         )
     checks["risk_level"] = {"value": risk_level_raw, "ok": risk_level_raw != "undetermined"}
@@ -127,6 +138,7 @@ def warning_decision_node(state: WarningAgentState) -> dict[str, Any]:
 
     decision_result = {
         "can_warn": can_warn,
+        "research_mode": research_mode,
         "reasons": reasons,
         "checks": checks,
         "decided_by": "deterministic_rules (no LLM)",

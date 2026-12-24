@@ -766,15 +766,22 @@ class HazardStages:
             message = getattr(factor_reply, "message", None) or str(factor_reply)
             result.degradations.append(f"因子交叉验证降级: {message}")
         elif factor_reply is not None:
-            factor = self._parse_factor_assessment(factor_reply.payload)
+            factor = self._parse_factor_assessment(
+                factor_reply.payload,
+                expected_region=request.region_code,
+                expected_hazards={hazard.value for hazard in candidates},
+            )
             if factor is None:
-                result.degradations.append("因子交叉验证结论不合契约，不作交叉参考")
+                result.degradations.append(
+                    "因子交叉验证结论不合契约或未通过隔离校验（不是第二意见/冒充真实定量/区域灾种不符），不作交叉参考"
+                )
             else:
                 result.stage_notes["assess.factor_risk"] = factor
                 if int(factor.get("risk_level") or 0) != int(assessed.risk_level):
+                    qualifier = "模拟/未标定第二意见，不作结论" if factor.get("is_mock") else "第二意见，不作结论"
                     result.degradations.append(
-                        f"因子引擎与主研判分歧：主研判 {int(assessed.risk_level)} 级、因子引擎 "
-                        f"{int(factor.get('risk_level') or 0)} 级，留待人工复核"
+                        f"因子引擎（{qualifier}）与主研判分歧：主研判 {int(assessed.risk_level)} 级、"
+                        f"因子引擎 {int(factor.get('risk_level') or 0)} 级，留待人工复核"
                     )
         # 双盲是增强腿：它失败时主结论照用第一遍，但这件事必须落在台账上——
         # 不落的后果是"双盲没做成"被读成"双盲做成了且一致"（铁律 7：降级要看得见）。
@@ -849,13 +856,38 @@ class HazardStages:
         }
 
     @staticmethod
-    def _parse_factor_assessment(payload: dict[str, Any]) -> dict[str, Any] | None:
+    def _parse_factor_assessment(
+        payload: dict[str, Any],
+        *,
+        expected_region: str | None = None,
+        expected_hazards: set[str] | None = None,
+    ) -> dict[str, Any] | None:
         """回收因子引擎应答：定级相关的字段缺一不可。
 
         这条腿的应答**不是** `assess.v1`（它有自己的动作），所以不拿 `AssessResponse`
         去校验——那份 DTO 是主研判的契约，套上来会逼这条腿去扮演另一个角色。
+
+        阶段 19 / P3 的**隔离校验**（不满足就不作交叉参考，宁可少一条参考也不放行）：
+          · 必须自报 `result_class=heterogeneous_second_opinion` 且 `advisory_only=True`；
+          · 自称**非 mock** 的定量结果必须**通过定量准入闸门**——否则就是拿未标定方法冒充真实模型；
+          · 区域与灾种必须与本次请求一致。
         """
         if not isinstance(payload, dict):
+            return None
+        if payload.get("result_class") != "heterogeneous_second_opinion" or payload.get("advisory_only") is not True:
+            return None
+        # 阶段 19 / P4：未定级的"占位等级"不是结论，不作交叉参考（不能拿它和主研判比高低）
+        if payload.get("level_is_placeholder") is True:
+            return None
+        gate = payload.get("quantitative_gate")
+        gate = gate if isinstance(gate, dict) else {}
+        if payload.get("is_mock") is not True:
+            # 声称是真实定量结果：必须真的过了闸门（applied 且未 blocked），否则拒绝
+            if not (gate.get("applied") is True and gate.get("blocked") is not True):
+                return None
+        if expected_region is not None and str(payload.get("region_code") or "") != expected_region:
+            return None
+        if expected_hazards is not None and str(payload.get("hazard_type") or "") not in expected_hazards:
             return None
         for key in ("hazard_type", "region_code", "risk_level", "confidence"):
             if key not in payload:
@@ -878,6 +910,13 @@ class HazardStages:
             "source": str(payload.get("source") or ""),
             "assessed_by": str(payload.get("assessed_by") or ""),
             "human_review_suggested": bool(payload.get("human_review_suggested")),
+            # 隔离标记随台账一起留痕（不再只藏在 data_provenance 里被丢掉）
+            "result_class": str(payload.get("result_class") or ""),
+            "advisory_only": bool(payload.get("advisory_only")),
+            "is_mock": bool(payload.get("is_mock", True)),
+            "quantitative_gate": gate,
+            "assessment_outcome": payload.get("assessment_outcome") if isinstance(payload.get("assessment_outcome"), dict) else {},
+            "data_provenance": payload.get("data_provenance") if isinstance(payload.get("data_provenance"), dict) else {},
             # 因子信封原样带出：执行段的预警素材腿以 `assessment_status=scored` 为前提，
             # 而这个信封只有因子引擎给得出——它是研判段与执行段之间唯一的桥。
             "assessment": payload.get("assessment") if isinstance(payload.get("assessment"), dict) else {},
@@ -1224,6 +1263,9 @@ class HazardStages:
                         result.degradations.append("预警素材不合契约，不作素材采用")
                     else:
                         result.stage_notes["execute.warn_content"] = material
+                        if material.get("is_mock") is True:
+                            # 素材建立在模拟/未标定的因子信封上：如实落一条降级，别让它被当成正式依据
+                            result.degradations.append("预警素材基于模拟/未标定的因子信封（第二意见），仅作草稿，不作发布依据")
             except AegisError as exc:
                 result.degradations.append(f"执行智能体失败，文案回落平台模板: {exc.message}")
         if replay:
@@ -1283,6 +1325,10 @@ class HazardStages:
         factor = result.stage_notes.get("assess.factor_risk") or {}
         envelope = factor.get("assessment") if isinstance(factor, dict) else {}
         payload["assessment"] = envelope if isinstance(envelope, dict) else {}
+        # 阶段 19 / P3：素材腿必须知道这个信封是**第二意见**来的、是不是模拟的
+        payload["assessment_source"] = "factor_engine_second_opinion"
+        payload["second_opinion_only"] = True
+        payload["assessment_is_mock"] = bool(factor.get("is_mock", True)) if isinstance(factor, dict) else True
         return payload
 
     @staticmethod

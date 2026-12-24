@@ -116,7 +116,7 @@ def analyze_research_intent(
         data_needs.extend(["air_temp_c", "snow_depth_cm"])
     if "outburst" in triggers:
         data_needs.extend(["water_level_ratio", "lake_volume_m3"])
-    if hazard_type in ("landslide", "rockfall", "debris_flow") and "case_comparison" in focus:
+    if hazard_type in ("landslide", "rockfall", "debris_flow") and focus == "case_comparison":
         data_needs.extend(["catchment_area_km2", "channel_gradient"])
 
     summary = text or "（未提供研究请求）"

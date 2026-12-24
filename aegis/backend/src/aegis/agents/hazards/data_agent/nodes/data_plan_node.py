@@ -124,6 +124,15 @@ def data_plan_node(state: DataAgentState) -> dict[str, Any]:
     state_region = (state.get("region") or "").strip()
     params["region"] = state_region
 
+    # 阶段 18：把用户输入的地区解析成**明确的研究区**（中心点 + 半径），作为目录过滤的主口径。
+    # 用户没填地区时不传研究区——保持"不按区域过滤"的既有语义，但由下游如实标注为"全国目录"，
+    # 不得表述成"该区域的历史案例"。
+    if state_region:
+        from aegis.agents.hazards.data_agent.tools.request_area import resolve_study_area
+
+        study_area = resolve_study_area(state_region)
+        params["study_area"] = study_area.as_dict()
+
     data_requirement = {
         "hazard_type": hazard_key,
         "hazard_type_cn": req["hazard_type_cn"],

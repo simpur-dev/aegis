@@ -99,13 +99,16 @@ class ScenarioSimAgent(AgentKit):
         return {
             "hazard_type": hazard_type,
             "status": str(result.get("status") or ""),
+            "simulation_mode": str(result.get("simulation_mode") or model_info.get("simulation_mode") or ""),
             "simulation_results": result.get("simulation_results") or [],
             "comparison": result.get("comparison") or {},
             "missing_inputs": list(result.get("missing_inputs") or [])[:32],
             "unsupported_reason": str(result.get("unsupported_reason") or ""),
             "model_info": model_info,
-            "is_mock": True,
+            "is_mock": bool(model_info.get("is_mock", True)),
             "is_real_prediction": bool(model_info.get("is_real_prediction", False)),
+            "qualitative_scenarios": result.get("scenario_definitions") or [],
+            "simulation_status": str(result.get("simulation_status") or ""),
         }
 
 
