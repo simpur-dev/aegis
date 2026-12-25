@@ -196,6 +196,11 @@ async def test_能力面按角色返回动作清单(container: PlatformContainer
         assert by_action["warning.list"]["allowed"] is True
         assert by_action["drill.start"]["allowed"] is False
         assert anonymous["llm_configured"] is False
+        assert anonymous["strong_auth"] is False
+        assert anonymous["key_verified"] is False
+        assert by_action["warning.list"]["needs_confirm"] is False
+        assert by_action["task.claim"]["needs_confirm"] is True
+        assert by_action["notify.lead"]["needs_confirm"] is True
 
         duty = (await client.get("/api/v1/assistant/capabilities", headers=DUTY_HEADERS)).json()
         allowed = {row["action"] for row in duty["actions"] if row["allowed"]}
@@ -319,6 +324,34 @@ async def test_动作资源可查状态且撤销按可逆性与席位如实拒�
 
         missing = await client.get("/api/v1/assistant/actions/act_deadbeef0000")
         assert missing.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_聊天提案追问执行状态保持帧类型与编号且不回显原文(container: PlatformContainer) -> None:
+    async with _client(container) as client:
+        first = await client.post(
+            "/api/v1/assistant/chat",
+            headers=DUTY_HEADERS,
+            json={"message": f"上报 540121 {REPORT_NOTE}", "idempotency_key": "chat_status_regression"},
+        )
+        proposal = next(frame for frame in _frames(first.text) if frame["type"] == "proposal")
+        action_id = proposal["action_id"]
+        for status in ("proposed", "revoked"):
+            if status == "revoked":
+                cancelled = await client.post(f"/api/v1/assistant/actions/{action_id}/cancel", headers=DUTY_HEADERS)
+                assert cancelled.status_code == 200
+            reply = await client.post(
+                "/api/v1/assistant/chat",
+                headers=DUTY_HEADERS,
+                json={"message": "刚才提案的状态怎么样了", "session_id": proposal["session_id"]},
+            )
+            frames = _frames(reply.text)
+            result = next(frame for frame in frames if frame["type"] == "result")
+            assert result["action"] == "action.status"
+            assert result["record"]["action_id"] == action_id
+            assert result["record"]["status"] == status
+            assert REPORT_NOTE not in reply.text and "chat_status_regression" not in reply.text
+            assert frames[-1]["type"] == "done"
 
 
 @pytest.mark.asyncio

@@ -147,8 +147,12 @@ def build_router() -> APIRouter:
         service = _assistant(ctn)
         # 能力面与写动作同一条身份解析：只看声明头会把"带了令牌的人"读成另一个角色，
         # 页面据此灰掉的按钮与执行器实际判定就对不上了。
-        operator, _ = await _identity(ctn, x_operator, x_operator_key)
-        return service.capabilities(None if operator is None else operator.role)
+        operator, identity_kind = await _identity(ctn, x_operator, x_operator_key)
+        return {
+            **service.capabilities(None if operator is None else operator.role),
+            "strong_auth": bool(ctn.operator_auth and ctn.operator_auth.enabled),
+            "key_verified": identity_kind == "key",
+        }
 
     @router.post("/chat")
     async def chat(

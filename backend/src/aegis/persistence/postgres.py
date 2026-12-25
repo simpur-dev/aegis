@@ -19,7 +19,7 @@ from __future__ import annotations
 import hashlib
 import importlib
 import logging
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Iterable, Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -29,6 +29,7 @@ import orjson
 from aegis.config import Settings, get_settings
 from aegis.domain.messages import StandardizedTaskUnit, TelemetryReading, WarningRecord, utc_now
 from aegis.domain.operator import Operator
+from aegis.domain.overview_source import overview_source
 from aegis.domain.site import SiteProfile
 from aegis.persistence import (
     accuracy,
@@ -217,8 +218,17 @@ class _TelemetryFacade:
         since: datetime | str | None = None,
         until: datetime | str | None = None,
         limit: int = 500,
+        field_only: bool = False,
     ) -> list[TelemetryReading]:
-        return self._inner.query(station_id=station_id, metric=metric, region_code=region_code, since=since, until=until, limit=limit)
+        return self._inner.query(
+            station_id=station_id,
+            metric=metric,
+            region_code=region_code,
+            since=since,
+            until=until,
+            limit=limit,
+            field_only=field_only,
+        )
 
     def overview_readings(
         self,
@@ -623,6 +633,19 @@ class PostgresStore:
     async def urgent_alert_counts(self, *, as_of: datetime) -> tuple[int, int]:
         return await alerts.urgent_alert_counts(await self.connect(), as_of=as_of)
 
+    async def overview_urgent_alerts(self, as_of: datetime) -> AsyncGenerator[dict[str, Any], None]:
+        async with self.acquire() as conn, conn.transaction(readonly=True):
+            async for row in alerts.overview_urgent_rows(conn, as_of):
+                yield {
+                    "warning_id": row["warning_id"],
+                    "title": row["title_zh"] or "",
+                    "region_code": row["region_code"],
+                    "level": row["level"],
+                    "status": row["status"],
+                    "created_at": row["created_at"],
+                    "source": overview_source(row["risk"], drill=row["drill"], replay=row["replay"] is True),
+                }
+
     async def ack_alert(self, alert_id: str, operator_id: str) -> dict[str, Any] | None:
         return await alerts.ack_alert(await self.connect(), alert_id, operator_id)
 
@@ -650,11 +673,12 @@ class PostgresStore:
         if capped == 0:
             return {"warnings": 0, "tasks": 0}
         pool = await self.connect()
-        warning_rows = await pool.fetch("SELECT * FROM warnings ORDER BY generated_at DESC LIMIT $1", capped)
-        for row in warning_rows:
-            await self._read.warnings.put(rows.warning_from_row(row))
-        task_rows = await pool.fetch("SELECT * FROM standardized_task_units ORDER BY created_at DESC LIMIT $1", capped)
-        await self._read.tasks.put_many([rows.task_from_row(row) for row in task_rows])
+        # 两个内存视图都从队尾取最近记录。按时间正序回填，同时保留派生送达状态需要的回执。
+        warning_rows, _ = await self.search_warnings(WarningFilter(), limit=capped, offset=0)
+        for warning in reversed(warning_rows):
+            await self._read.warnings.put(warning)
+        task_rows = await pool.fetch("SELECT * FROM standardized_task_units ORDER BY created_at DESC, task_unit_id DESC LIMIT $1", capped)
+        await self._read.tasks.put_many([rows.task_from_row(row) for row in reversed(task_rows)])
         return {"warnings": len(warning_rows), "tasks": len(task_rows)}
 
     @property
@@ -865,12 +889,22 @@ class PostgresStore:
               AND ($4::text IS NULL OR $4 = ANY(channels))
               AND ($5::text = '' OR strpos(lower(concat_ws(' ', warning_id, title_zh,
                     hazard_type, array_to_string(region_codes, ' '))), lower($5)) > 0)
+              AND ($6::boolean IS NULL OR (released_at IS NOT NULL) = $6)
+              AND ($7::text IS NULL OR status = $7)
         """
-        args = (filters.region_code, filters.hazard_type, filters.risk_level, filters.channel, filters.search)
+        args = (
+            filters.region_code,
+            filters.hazard_type,
+            filters.risk_level,
+            filters.channel,
+            filters.search,
+            filters.released,
+            filters.status,
+        )
         async with self.acquire() as conn, conn.transaction(isolation="repeatable_read", readonly=True):
             total = await conn.fetchval(f"SELECT count(*) {clauses}", *args)
             page = await conn.fetch(
-                f"SELECT * {clauses} ORDER BY generated_at DESC, warning_id DESC LIMIT $6 OFFSET $7",
+                f"SELECT * {clauses} ORDER BY generated_at DESC, warning_id DESC LIMIT $8 OFFSET $9",
                 *args,
                 limit,
                 offset,
@@ -900,6 +934,13 @@ class PostgresStore:
                     LEFT JOIN assistant_alerts a USING (warning_id)
                     WHERE c.risk IS NOT NULL
                       AND ($1::text IS NULL OR c.risk ->> 'region_code' = $1)
+                      AND NOT c.stages @> '[{"note":"历史预警草稿，未发布"}]'::jsonb
+                      AND NOT EXISTS (
+                          SELECT 1 FROM jsonb_array_elements_text(
+                              CASE WHEN jsonb_typeof(c.risk #> '{data_provenance,sources}') = 'array'
+                                  THEN c.risk #> '{data_provenance,sources}' ELSE '[]'::jsonb END
+                          ) AS provenance(source) WHERE source LIKE 'replay:%'
+                      )
                       AND CASE
                           WHEN a.drill OR c.risk #>> '{data_provenance,is_mock}' = 'true'
                               OR c.risk #>> '{data_provenance,data_kind}' IN ('mock', 'demo')
@@ -917,12 +958,75 @@ class PostgresStore:
             )
         return [dict(record) for record in records]
 
+    async def overview_chains(self, traces: list[str]) -> dict[tuple[str, str], dict[str, Any]]:
+        if not traces:
+            return {}
+        async with self.acquire() as conn:
+            records = await conn.fetch(
+                """
+                SELECT c.trace_id, c.event_id, c.risk, a.drill,
+                       c.stages @> '[{"note":"历史预警草稿，未发布"}]'::jsonb AS replay
+                FROM chain_runs c LEFT JOIN assistant_alerts a USING (warning_id)
+                WHERE c.trace_id = ANY($1::text[])
+                """,
+                traces,
+            )
+        by_key = {(row["trace_id"], row["event_id"]): dict(row) for row in records}
+        for key, chain in (await self._read.overview_chains(traces)).items():
+            stored = by_key.get(key, {})
+            by_key[key] = {**stored, **chain, "drill": stored.get("drill") or chain.get("drill")}
+        return by_key
+
     async def load_tasks_by_event(self, event_id: str) -> list[StandardizedTaskUnit]:
         async with self.acquire() as conn:
             fetched = await conn.fetch(f"SELECT * FROM {TASKS_TABLE} WHERE event_id = $1 ORDER BY created_at, task_unit_id", event_id)
         tasks = {record["task_unit_id"]: rows.task_from_row(record) for record in fetched}
         tasks.update((unit.task_unit_id, unit) for unit in self.tasks.by_event(event_id))
         return list(tasks.values())
+
+    async def load_task_units(
+        self, *, task_id: str | None = None, region_code: str | None = None, limit: int = 20
+    ) -> list[StandardizedTaskUnit]:
+        """按业务编号或区划查询归档任务，不依赖启动时回填的数量。"""
+        async with self.acquire() as conn:
+            fetched = await conn.fetch(
+                """SELECT * FROM standardized_task_units
+                   WHERE ($1::text IS NULL OR task_unit_id = $1) AND ($2::text IS NULL OR region_code = $2)
+                   ORDER BY created_at DESC, task_unit_id DESC LIMIT $3""",
+                task_id,
+                region_code,
+                max(1, min(limit, 100)),
+            )
+        return [rows.task_from_row(row) for row in fetched]
+
+    async def read_chain_runs(
+        self,
+        *,
+        limit: int,
+        region_code: str | None = None,
+        trace_id: str | None = None,
+        event_ids: list[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """按需只读台账，含演练标志。列表及批量关联只读摘要，单次解读才加载阶段详情。"""
+        async with self.acquire() as conn:
+            records = await conn.fetch(
+                """
+                SELECT c.trace_id, c.event_id, c.ok, c.acted, c.risk, c.warning_id, a.drill,
+                       c.finished_at, c.degradations, c.task_unit_ids AS task_units,
+                       CASE WHEN $5 THEN c.stages END AS stages, CASE WHEN $5 THEN c.errors END AS errors
+                FROM chain_runs c LEFT JOIN assistant_alerts a USING (warning_id)
+                WHERE ($1::text IS NULL OR c.risk ->> 'region_code' = $1)
+                  AND ($2::text IS NULL OR c.trace_id = $2)
+                  AND ($3::text[] IS NULL OR c.event_id = ANY($3))
+                ORDER BY c.finished_at DESC, c.trace_id DESC, c.event_id DESC LIMIT $4
+                """,
+                region_code,
+                trace_id,
+                event_ids,
+                max(1, min(limit, 100)),
+                limit == 1 and (trace_id is not None or bool(event_ids)),
+            )
+        return [{**dict(row), "finished_at": row["finished_at"].isoformat()} for row in records]
 
     async def load_chain_audit(self, trace_id: str) -> list[dict[str, Any]]:
         """链路审计直读面：按 trace 取回库里的台账行（含各段的模型与 Prompt 凭证）。

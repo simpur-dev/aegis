@@ -207,15 +207,22 @@ class Test读动作不受影响:
                 response = await client.get("/api/v1/assistant/capabilities")
             assert response.status_code == 200
             assert "actions" in response.json()
+            assert response.json()["strong_auth"] is True
+            assert response.json()["key_verified"] is False
         finally:
             await ctn.shutdown()
 
     async def test_capabilities_只带席位头也可读(self) -> None:
-        ctn, _ = await _build(key_auth=True)
+        ctn, key = await _build(key_auth=True)
         try:
             async with _client(ctn) as client:
                 response = await client.get("/api/v1/assistant/capabilities", headers={"X-Aegis-Operator": "duty-01"})
+                verified = await client.get("/api/v1/assistant/capabilities", headers={"X-Aegis-Operator-Key": key})
             assert response.status_code == 200
+            assert response.json()["key_verified"] is False
+            assert verified.json()["strong_auth"] is True
+            assert verified.json()["key_verified"] is True
+            assert key not in verified.text
         finally:
             await ctn.shutdown()
 

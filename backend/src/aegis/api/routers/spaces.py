@@ -103,7 +103,25 @@ def build_router() -> APIRouter:
     ) -> dict[str, Any]:
         collab = _collab(ctn)
         detail = await _translated(collab.space_detail(space_id, limit=limit))
-        return {**detail, "persistent": collab.persistent}
+        # 处置记录只有 STU 编号。按本次预警的事件一次补齐任务目的，不能要求值班员凭编号认领。
+        warning_id = detail["space"]["warning_id"]
+        warning = ctn.store.warnings.get(warning_id) or await ctn.store.load_warning(warning_id)
+        warning_context = None
+        if warning is not None:
+            warning_context = {
+                "title": warning.title_zh,
+                "region_codes": warning.region_codes,
+                "risk_level": int(warning.risk_level),
+                "generated_at": warning.generated_at,
+                "released_at": warning.released_at,
+                "revoked_at": warning.revoked_at,
+            }
+            units = {unit.task_unit_id: unit for unit in await ctn.store.load_tasks_by_event(warning.event_id)}
+            detail["tasks"] = [
+                {**task, "objective": unit.objective, "sla_seconds": unit.sla_seconds} if (unit := units.get(task["stu_id"])) else task
+                for task in detail["tasks"]
+            ]
+        return {**detail, "warning": warning_context, "persistent": collab.persistent}
 
     async def _write(
         ctn: PlatformContainer,

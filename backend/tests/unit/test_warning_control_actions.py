@@ -199,11 +199,26 @@ async def test_有交付腿时dispatch与广播各一次且回执写回同一记
     gateway = FakeGateway()
     publisher = WarningPublisher(dispatcher=dispatcher, gateway=gateway)  # type: ignore[arg-type]
 
-    result = await publisher.release(warning(), drill=True)
+    result = await publisher.release(warning(), drill=False)
 
     assert dispatcher.calls == 1
     assert len(gateway.sent) == 1
     assert result.status == "delivered"
+    assert result.deliveries == delivered()
+    assert gateway.sent[0][1].payload["drill"] is False
+    assert publisher.dispatcher_available is True
+
+
+@pytest.mark.asyncio
+async def test_演练只广播站内事件且即使有交付腿也不外发() -> None:
+    dispatcher = FakeDispatcher()
+    gateway = FakeGateway()
+    publisher = WarningPublisher(dispatcher=dispatcher, gateway=gateway)  # type: ignore[arg-type]
+    result = await publisher.release(warning(), drill=True)
+
+    assert dispatcher.calls == 0
+    assert result.status == "released" and not result.deliveries
+    assert len(gateway.sent) == 1
     assert gateway.sent[0][1].payload["drill"] is True
     assert publisher.dispatcher_available is True
 

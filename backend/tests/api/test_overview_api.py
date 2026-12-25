@@ -63,8 +63,32 @@ async def test_overview_empty_and_invalid_scope(client: httpx.AsyncClient) -> No
     for key in ("inbox", "monitoring", "map", "risk"):
         assert body[key]["status"] == "empty"
         assert body[key]["as_of"] == body["generated_at"]
-    assert body["inbox"]["data"]["alerts"]["data"] == {"urgent_count": 0, "urgent_drill_count": 0}
+    empty_counts = {"drill": 0, "field": 0, "unverified": 0, "replay": 0}
+    assert body["inbox"]["data"]["alerts"]["data"] == {
+        "urgent_count": 0,
+        "urgent_drill_count": 0,
+        "source_counts": empty_counts,
+        "field_level": None,
+    }
+    assert body["inbox"]["data"]["workflows"]["data"]["source_counts"] == empty_counts
+    assert (await client.get("/api/v1/overview/inbox?kind=alerts&source=unknown")).status_code == 422
     assert (await client.get("/api/v1/overview", params={"region_code": "nearby"})).status_code == 422
+
+
+async def test_monitor_history_applies_field_scope_before_limit(client: httpx.AsyncClient, container: PlatformContainer) -> None:
+    observed = _reading("sensor", "2026-01-01T00:00:00Z", 0)
+    await container.store.telemetry.add(
+        [
+            observed,
+            observed.model_copy(update={"source": "simulator", "value": 80}),
+            observed.model_copy(update={"source": "replay:rain", "value": 20}),
+        ]
+    )
+    params = {"limit": 1, "field_only": True}
+    live = (await client.get("/api/v1/telemetry", params=params)).raise_for_status().json()
+    assert [item["value"] for item in live["items"]] == [0]
+    all_sources = (await client.get("/api/v1/telemetry")).raise_for_status().json()
+    assert all_sources["count"] == 3
 
 
 async def test_overview_uses_observed_and_ingested_order_and_keeps_station_catalog(
@@ -143,10 +167,99 @@ async def test_overview_counts_uncapped_actionable_alerts(client: httpx.AsyncCli
     await container.alerts.snooze(snooze_row["alert_id"], 15)
     await container.alerts.raise_from_broadcast({"warning_id": "wrn_noturgent01234", "risk_level": 3, "regions": ["540121"]})
     body = (await client.get("/api/v1/overview", params={"region_code": "540221"})).raise_for_status().json()
+    drills = 103 - ack_row["drill"] - snooze_row["drill"]
     assert body["inbox"]["data"]["alerts"]["data"] == {
         "urgent_count": 203,
-        "urgent_drill_count": 103 - ack_row["drill"] - snooze_row["drill"],
+        "urgent_drill_count": drills,
+        "field_level": None,
+        "source_counts": {"field": 0, "drill": drills, "replay": 0, "unverified": 203 - drills},
     }
+    preview = (await client.get("/api/v1/overview/inbox?kind=alerts&source=drill")).raise_for_status().json()
+    assert preview["data"]["total"] == drills
+    assert len(preview["data"]["items"]) == 5
+    for item in preview["data"]["items"]:
+        assert item["source"] == "drill"
+        assert item["id"] not in (ack_row["warning_id"], snooze_row["warning_id"])
+
+
+async def test_overview_mixed_sources_and_exact_warning(
+    client: httpx.AsyncClient,
+    container: PlatformContainer,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert container.alerts is not None
+    waiting = []
+    for index, source in enumerate(("field", "drill", "replay", "unverified")):
+        warning = WarningRecord(
+            warning_id=f"wrn_{index:016x}",
+            trace_id=f"trace-{index}",
+            event_id=f"event-{index}",
+            hazard_type="debris_flow",
+            region_codes=["540121"],
+            risk_level=RiskLevel.ORANGE,
+            title_zh="监测预警",
+            body_zh="监测记录",
+            released_at="2026-02-01T12:01:00Z",
+        )
+        if source != "unverified":
+            await container.store.record_chain(
+                ChainResult(
+                    trace_id=warning.trace_id,
+                    event_id=warning.event_id,
+                    warning=warning,
+                    verdict=RiskVerdict(
+                        hazard_type=HazardType.DEBRIS_FLOW,
+                        region_code="540121",
+                        risk_level=RiskLevel.ORANGE,
+                        confidence=0.8,
+                        rationale="实测依据",
+                        data_provenance=DataProvenance(data_kind="observed", is_mock=False),
+                    ),
+                    stage_notes={"data.replay": source == "replay", "data.drill": source == "drill"},
+                )
+            )
+        await container.alerts.raise_from_broadcast(
+            {
+                "warning_id": warning.warning_id,
+                "risk_level": 2,
+                "regions": ["540121"],
+                "drill": source == "drill",
+            }
+        )
+        waiting.append(
+            {
+                "instance_id": f"instance-{index}",
+                "workflow_id": "wf",
+                "trace_id": warning.trace_id,
+                "title": "核签",
+                "created_at": "2026-02-01T12:00:00Z",
+                "payload": {"event_id": warning.event_id} if source != "unverified" else {},
+            }
+        )
+    monkeypatch.setattr(container.workflow, "waiting_overview", lambda: waiting)
+    snapshot = (await client.get("/api/v1/overview")).raise_for_status().json()
+    assert snapshot["inbox"]["data"]["alerts"]["data"]["field_level"] == 2
+    for kind in ("workflows", "alerts"):
+        counts = snapshot["inbox"]["data"][kind]["data"]["source_counts"]
+        assert counts == {"field": 1, "drill": 1, "unverified": 1, "replay": 1}
+        for group in counts:
+            response = await client.get("/api/v1/overview/inbox", params={"kind": kind, "source": group})
+            group_data = response.raise_for_status().json()["data"]
+            assert group_data["total"] == counts[group]
+            assert [item["source"] for item in group_data["items"]] == [group]
+    field_id = "wrn_0000000000000000"
+    assert [row["id"] for row in snapshot["map"]["data"]["features"] if row["kind"] == "warning"] == [field_id]
+    for n in range(12):
+        await container.store.warnings.put(warning.model_copy(update={"warning_id": f"other-{n}"}))
+    default = (await client.get("/api/v1/overview")).raise_for_status().json()
+    assert default["map"]["data"]["warnings"]["data"]["items"][0]["warning_id"] == field_id
+    old_id = "wrn_0000000000000001"
+    exact = (await client.get("/api/v1/overview", params={"warning_id": old_id})).raise_for_status().json()
+    summary = exact["map"]["data"]["warnings"]["data"]
+    assert summary["selected_status"] == "selected"
+    assert summary["items"][0]["warning_id"] == old_id
+    assert summary["items"][0]["source_scope"] == "drill"
+    assert len(summary["items"]) == 8
 
 
 async def test_overview_latest_risk_and_sections_degrade_independently(
@@ -265,8 +378,9 @@ async def test_overview_caps_large_rows_and_preserves_exact_delivery_totals(
         await container.store.warnings.put(
             WarningRecord(
                 warning_id=f"wrn_{index:03d}" + long_id,
-                event_id=f"evt_{index:03d}" + long_id,
-                trace_id=f"trc_{index:03d}" + long_id,
+                event_id=f"event{index:02d}" + long_id,
+                trace_id=f"trace{index:02d}" + long_id,
+                released_at="2026-01-02T01:00:00Z",
                 hazard_type="debris_flow",
                 region_codes=[f"54{code:022d}" for code in range(30)],
                 risk_level=RiskLevel.RED,

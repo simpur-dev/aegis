@@ -15,6 +15,7 @@ import pytest
 from aegis.api.app import create_app
 from aegis.config import Settings
 from aegis.container import PlatformContainer, create_container
+from aegis.domain.messages import WarningRecord
 from aegis.domain.operator import Operator
 from aegis.services.operators import OperatorService
 
@@ -70,6 +71,26 @@ async def _raise(ctn: PlatformContainer, *, warning_id: str, level: int, drill: 
     )
     assert created and record is not None
     return record["alert_id"]
+
+
+@pytest.mark.asyncio
+async def test_alert_title_follows_late_warning_in_memory(container: PlatformContainer) -> None:
+    warning = WarningRecord(
+        event_id="evt_010203040506",
+        trace_id="trc_0102030405060708",
+        hazard_type="debris_flow",
+        region_codes=["540121"],
+        risk_level=1,
+        title_zh="测试沟道预警",
+        body_zh="测试正文",
+    )
+    await _raise(container, warning_id=warning.warning_id, level=1, drill=True)
+    async with _client(container) as client:
+        assert (await client.get("/api/v1/alerts")).json()["items"][0]["title"] == ""
+        await container.store.warnings.put(warning)
+        item = (await client.get("/api/v1/alerts")).json()["items"][0]
+        assert item["title"] == warning.title_zh and item["hazard_type"] == warning.hazard_type
+        assert item["drill"] is True and "body_zh" not in item
 
 
 @pytest.fixture()

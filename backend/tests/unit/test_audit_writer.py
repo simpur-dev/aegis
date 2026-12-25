@@ -145,7 +145,37 @@ async def test_直接执行的写动作一次调用留两行() -> None:
     rows = rows_for(store, action="task.claim")
     assert [row["phase"] for row in rows] == ["intent", "result"]
     assert rows[0]["action_id"] == rows[1]["action_id"]
+    assert rows[0]["action_id"] == outcome["action_id"]
     assert rows[1]["after"]["summary"] == "已认领"
+
+
+async def test_直调重放返回原结果且不能复用其他席位或参数的键() -> None:
+    action = _Direct()
+    service, store = build_service(action)
+    key = "same-action-0001"
+    first = await service.create_action("task.claim", {"target": "stu_x"}, operator=DUTY, idempotency_key=key)
+    again = await service.create_action("task.claim", {"target": "stu_x"}, operator=DUTY, idempotency_key=key)
+    assert first["action_id"] == again["action_id"]
+    assert not first["replayed"] and again["replayed"]
+    assert first["result"] == again["result"] == {"status": "claimed"}
+    for operator, target in ((LEAD, "stu_x"), (DUTY, "stu_y")):
+        with pytest.raises(ActionError) as conflict:
+            await service.create_action("task.claim", {"target": target}, operator=operator, idempotency_key=key)
+        assert conflict.value.code == "E_ACTION_CONFLICT"
+    assert action.calls == 1 and len(store.audit_snapshot()) == 2
+
+
+async def test_失败操作重放不会被回报为已执行() -> None:
+    action = _Direct(fail=ActionError("E_ACTION_CONFLICT", "该任务已被认领"))
+    service, store = build_service(action)
+    for _ in range(2):
+        with pytest.raises(ActionError) as conflict:
+            await service.create_action("task.claim", {"target": "stu_x"}, operator=DUTY, idempotency_key="failed-claim-1")
+        assert conflict.value.code == "E_ACTION_CONFLICT"
+    assert action.calls == 1
+    rows = await store.list_actions(limit=20)
+    assert len(rows) == 1 and rows[0]["status"] == "failed"
+    assert all(row["action_id"] == rows[0]["action_id"] for row in store.audit_snapshot())
 
 
 async def test_幂等重放不补审计行() -> None:

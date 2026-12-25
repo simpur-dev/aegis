@@ -8,9 +8,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from collections.abc import AsyncIterator
+from contextlib import AsyncExitStack
 from typing import Any
 
+from anyio import CancelScope
 from fastapi import APIRouter, Depends, Request, Response
 
 from aegis.api.deps import get_container
@@ -44,15 +47,12 @@ def build_router() -> APIRouter:
                 queue.get_nowait()  # 慢消费者丢最旧事件，保证不阻塞总线
             await queue.put(item)
 
-        subs = [
-            # 只订宽主题一条：`platform.alert.>` 已覆盖全部等级（含 RED）。此前两条并存，
-            # `platform.alert.1.>` 与宽主题重叠，红级预警每事件推两帧（大屏同卡闪两次）。
-            await ctn.transport.subscribe("platform.alert.>", _on_message),
-            await ctn.transport.subscribe(subjects.ops("feedback", "status"), _on_message),
-            await ctn.transport.subscribe(subjects.ops("assistant", "notify"), _on_message),
-            # 协同处置任务的状态迁移：`HandlingBar` 靠它即时更新，断线后由 /spaces 对账。
-            await ctn.transport.subscribe(subjects.ops("handling", "task"), _on_message),
-        ]
+        topics = (
+            "platform.alert.>",  # 已包含红色等级，不能再单独订一次
+            subjects.ops("feedback", "status"),
+            subjects.ops("assistant", "notify"),
+            subjects.ops("handling", "task"),
+        )
 
         async def _gen() -> AsyncIterator[str]:
             """长连接生命周期严格短于关停/断连窗口：否则 uvicorn 默认无限等待优雅退出。"""
@@ -60,9 +60,13 @@ def build_router() -> APIRouter:
             # 而空闲流原本要等 `_SSE_KEEPALIVE_SECONDS`（15s）才有第一个字节。
             # 真机量到 open 落在 15.27s——也就是说每次进页面都有 15 秒顶着一句
             # "事件流重连中"，可它其实连得好好的。假告警比没告警更坏。
-            yield ": open\n\n"
+            subscriptions = AsyncExitStack()
             idle = 0.0
             try:
+                for topic in topics:
+                    sub = await ctn.transport.subscribe(topic, _on_message)
+                    subscriptions.push_async_callback(sub.cancel)
+                yield ": open\n\n"
                 while not ctn.stopping and not await request.is_disconnected():
                     try:
                         item = await asyncio.wait_for(queue.get(), timeout=_DISCONNECT_POLL_SECONDS)
@@ -78,8 +82,13 @@ def build_router() -> APIRouter:
                         continue
                     yield f"data: {json.dumps(item, ensure_ascii=False)}\n\n"
             finally:
-                for sub in subs:
-                    await sub.cancel()
+                # Starlette 会在客户端断开时取消响应任务。若此时中断 NATS drain/flush，
+                # 迟到的 PONG 会命中已取消的 Future，整条共享连接都收不到后续心跳。
+                with CancelScope(shield=True):
+                    try:
+                        await subscriptions.aclose()
+                    except Exception:
+                        logging.getLogger(__name__).exception("清理事件流订阅失败")
 
         return StreamingResponse(_gen(), media_type="text/event-stream")
 

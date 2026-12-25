@@ -7,17 +7,146 @@
 
 from __future__ import annotations
 
+import re
+from datetime import timedelta, timezone
 from typing import Any
 
-from aegis.domain.enums import HazardType
+from aegis.domain.enums import HAZARD_CN, HazardType, RiskLevel
+from aegis.domain.messages import parse_iso
+
+_BEIJING = timezone(timedelta(hours=8))
+_STAGE_CN = {"perceive": "感知", "assess": "研判", "plan": "计划", "execute": "执行", "feedback": "反馈"}
+_MODE_CN = {"local": "平台", "agent": "智能体", "hybrid": "混合", "skipped": "跳过"}
+_NUMBER = r"[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?"
+_RULE_REF = re.compile(
+    rf"(?P<station>[\w.-]{{1,80}}):(?P<metric>[a-z][a-z0-9_]{{0,63}})="
+    rf"(?P<value>{_NUMBER})(?P<op>>=|<=|==|!=|>|<)(?P<threshold>{_NUMBER})"
+)
+_METRICS = {
+    "rain_10min": "10 分钟降雨",
+    "rain_cumulative_24h": "24 小时降雨",
+    "precip_mm_h": "小时降水",
+    "debris_level": "沟道泥位",
+    "displacement_mm": "位移",
+    "lake_level_m": "湖面水位",
+    "dam_seepage_turbidity_ntu": "坝体渗流浊度",
+    "new_snow_cm": "新增积雪",
+    "wind_speed_ms": "风速",
+    "air_temperature_c": "气温",
+    "snow_water_equivalent_mm": "积雪水当量",
+    "crack_aperture_mm": "裂缝开度",
+    "freeze_thaw_cycles": "冻融次数",
+}
+_ROLE_CN = {
+    "agent": "智能体",
+    "human_commander": "指挥员",
+    "monitor_officer": "监测员",
+    "field_inspector": "现场巡查员",
+    "broadcaster": "信息发布员",
+    "platform": "平台",
+}
+
+
+def _time_label(value: str) -> str:
+    try:
+        dt = parse_iso(value)
+    except ValueError:
+        return value
+    return dt.astimezone(_BEIJING).strftime("%Y-%m-%d %H:%M:%S 北京时间") if dt.tzinfo else value
+
+
+def _rule_comparisons(risk: dict[str, Any]) -> list[dict[str, str]]:
+    """只识别触发引擎写入的结构化引用。聚合可能是变化率，不能套用原始传感器单位。"""
+    comparisons: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for ref in risk.get("evidence_refs") or []:
+        if not isinstance(ref, str) or len(ref) > 192 or ref in seen:
+            continue
+        match = _RULE_REF.fullmatch(ref)
+        if match and match["metric"] in _METRICS:
+            seen.add(ref)
+            comparisons.append({**match.groupdict(), "label": _METRICS[match["metric"]]})
+    return comparisons
+
+
+def evidence_brief(scope: str, chain: dict[str, Any] | None, warning: dict[str, Any] | None = None) -> dict[str, Any]:
+    """保留完整事实原文，另外给人看的摘要只从可追溯的台账字段取值。"""
+    if not chain:
+        return {}
+    risk = chain.get("risk") or {}
+    comparisons = _rule_comparisons(risk)
+    reviews = [note for note in chain.get("degradations") or [] if isinstance(note, str) and note.startswith("因子引擎与主研判分歧")]
+    if risk.get("human_review_suggested") and not reviews:
+        reviews.append("研判记录建议人工核签。")
+    if not reviews and not comparisons and not any(step.get("latency_ms") is not None for step in chain.get("stages") or []):
+        return {}
+    source = warning or risk
+    code = str(source.get("hazard_type") or "unknown")
+    level = source.get("risk_level")
+    title = [scope, HAZARD_CN.get(code, code)]
+    if level in (1, 2, 3, 4, 5):
+        title.append(RiskLevel(level).cn)
+    regions = source.get("region_codes") or [risk.get("region_code")]
+    title.extend(str(region) for region in regions if region)
+    if warning:
+        title.append("已撤销" if warning.get("revoked_at") else "已发布" if warning.get("released_at") else "未发布")
+    elif chain.get("ok") is False:
+        title.append("处置链运行失败")
+    lines = [" · ".join(title)]
+    if warning and (stamp := warning.get("revoked_at") or warning.get("released_at") or warning.get("generated_at")):
+        lines.append(_time_label(str(stamp)))
+    elif chain.get("finished_at"):
+        lines.append(_time_label(str(chain["finished_at"])))
+    reason = str(risk.get("rationale") or "").strip()
+    if comparisons:
+        lines.append(f"研判引用了 {len(comparisons)} 项规则比较结果。")
+    elif reason:
+        excerpt = reason.split("。", 1)[0].split("；", 1)[0]
+        lines.append("定级依据 · " + (excerpt[:160] + "…" if len(excerpt) > 160 else excerpt))
+    elif chain.get("acted") is False and chain.get("ok"):
+        lines.append("本次未生成风险结论。")
+    else:
+        lines.append("该记录没有提供定级依据。")
+    flags = [f"{len(chain[key])} 项{label}" for key, label in (("errors", "异常"), ("degradations", "降级")) if chain.get(key)]
+    if flags:
+        detail = "、".join(flags) + "，详见记录。"
+        if comparisons:
+            lines[-1] += detail
+        else:
+            lines.append(detail)
+    stages = [
+        {
+            "name": _STAGE_CN.get(item["name"], item["name"]),
+            "mode": _MODE_CN.get(item.get("mode"), item.get("mode")),
+            "ok": item.get("ok"),
+            "latency_ms": item.get("latency_ms"),
+            "note": item.get("note"),
+            "agent": item["model_info"].get("agent") if isinstance(item.get("model_info"), dict) else None,
+        }
+        for item in chain.get("stages") or []
+        if item.get("name")
+    ]
+    receipts = [{"channel": item.get("channel"), "status": item.get("status")} for item in (warning or {}).get("deliveries") or []]
+    return {
+        "brief": "\n".join(lines),
+        "evidence": {"stages": stages, "receipts": receipts, "comparisons": comparisons, "reviews": reviews},
+    }
 
 
 def narrate_warning(record: dict[str, Any], chain: dict[str, Any] | None = None) -> str:
+    code = str(record.get("hazard_type") or "unknown")
+    hazard = HAZARD_CN.get(code, code)
+    level = record.get("risk_level")
+    grade = f"{RiskLevel(level).cn}（{level} 级）" if level in (1, 2, 3, 4, 5) else "等级未提供"
     lines = [
+        f"{hazard} · {grade} · 区划 {'、'.join(record.get('region_codes') or []) or '未提供'}",
         f"预警 {record.get('warning_id', '')}",
-        f"灾种 {record.get('hazard_type', '')}，等级 {record.get('risk_level', '')} 级，区域 {'、'.join(record.get('region_codes') or [])}",
-        f"生成 {record.get('generated_at', '')}，发布 {record.get('released_at') or '未发布'}",
     ]
+    for key, label in (("generated_at", "生成"), ("released_at", "发布"), ("revoked_at", "已撤销")):
+        if value := record.get(key):
+            lines.append(f"{label} · {_time_label(str(value))}")
+    if not record.get("released_at") and not record.get("revoked_at"):
+        lines.append("尚未发布")
     deliveries = record.get("deliveries") or []
     if deliveries:
         rendered = "；".join(
@@ -26,48 +155,65 @@ def narrate_warning(record: dict[str, Any], chain: dict[str, Any] | None = None)
             if isinstance(item, dict)
         )
         if rendered:
-            lines.append("通道回执：" + rendered)
+            lines.append("通道回执 · " + rendered)
     if record.get("translation_pending"):
-        lines.append("藏汉译文待译（LLM 译文未生成，正文以中文为准）")
+        lines.append("藏文译文待生成，正文以中文为准。")
     if chain:
         lines.append(narrate_chain(chain))
     return "\n".join(lines)
 
 
 def narrate_chain(chain: dict[str, Any]) -> str:
-    stages = chain.get("stages") or []
-    parts = [f"{item.get('name')}:{item.get('mode')}" + (f"({item.get('note')})" if item.get("note") else "") for item in stages]
-    lines = ["链路段落：" + " → ".join(parts)] if parts else []
+    lines = [f"链路 {chain['trace_id']}"] if chain.get("trace_id") else []
+    if chain.get("acted") is False and chain.get("ok") is True:
+        lines.append("本次没有生成风险结论。")
+    for item in chain.get("stages") or []:
+        name, mode = item.get("name", ""), item.get("mode", "")
+        fields = [_STAGE_CN.get(name, name), _MODE_CN.get(mode, mode)]
+        if item.get("ok") is False:
+            fields.append("失败")
+        if (elapsed := item.get("latency_ms")) is not None:
+            fields.append(f"{elapsed} ms")
+        if item.get("note"):
+            fields.append(str(item["note"]))
+        lines.append(" · ".join(field for field in fields if field))
     risk = chain.get("risk") or {}
     if risk:
-        lines.append(f"定级依据：{str(risk.get('rationale', ''))[:300]}（{risk.get('assessed_by', '')}）")
+        if rationale := risk.get("rationale"):
+            source = f"（{risk['assessed_by']}）" if risk.get("assessed_by") else ""
+            lines.append(f"定级依据 · {rationale}{source}")
+        if risk.get("human_review_suggested"):
+            lines.append("建议人工核签。")
+        references = [ref for ref in risk.get("evidence_refs") or [] if isinstance(ref, str) and ref.strip()]
+        if references:
+            lines.append("证据引用\n" + "\n".join(dict.fromkeys(references)))
     if chain.get("degradations"):
-        lines.append("降级留痕：" + "；".join(str(item) for item in chain["degradations"]))
+        lines.append("降级记录 · " + "、".join(str(item) for item in chain["degradations"]))
     if chain.get("errors"):
-        lines.append("错误：" + "；".join(str(item) for item in chain["errors"]))
+        lines.append("异常 · " + "、".join(str(item) for item in chain["errors"]))
     if chain.get("reference_cases"):
-        lines.append("参考案例：" + "、".join(str(item) for item in chain["reference_cases"]))
+        lines.append("参考案例 · " + "、".join(str(item) for item in chain["reference_cases"]))
     return "\n".join(lines)
 
 
 def narrate_plan(hazard: HazardType | None, steps: list[dict[str, Any]], cases: list[dict[str, Any]]) -> str:
-    title = f"{hazard.cn if hazard else '未定灾种'}处置要点"
+    title = f"{hazard.cn}处置要点" if hazard and hazard != HazardType.UNKNOWN else "通用处置要点（灾种未定）"
     lines = [title] + [
-        f"{index + 1}. [{step['task_type']}] {step['objective']}（责任角色 {step['owner_role']}，时限 {step['sla_seconds']} 秒）"
+        f"{index + 1}. {step['objective']}（{_ROLE_CN.get(step['owner_role'], step['owner_role'])}，时限 {step['sla_seconds']} 秒）"
         for index, step in enumerate(steps)
     ]
     if cases:
-        lines.append("历史案例佐证：")
+        lines.append("参考案例")
         lines.extend(_case_line(case) for case in cases[:3])
     else:
-        lines.append("历史案例佐证：无命中（知识腿未装配或召不回，此处不臆造经验）")
+        lines.append("参考案例无命中，以上步骤来自平台预案。")
     return "\n".join(lines)
 
 
 def _case_line(case: dict[str, Any]) -> str:
     label = case.get("title") or case.get("case_id") or case.get("source") or "案例"
     summary = str(case.get("summary") or case.get("text") or "")[:160]
-    return f"- {label}：{summary}"
+    return f"- {label} · {summary}" if summary else f"- {label}"
 
 
 def narrate_result(action: str, result: dict[str, Any]) -> str:
@@ -78,8 +224,8 @@ def narrate_result(action: str, result: dict[str, Any]) -> str:
         # `warning_id=wrn_…`——读起来像查到了，而 `found: False` 这个事实被丢了（真机量过）。
         ident = str(result.get("warning_id") or result.get("trace_id") or "").strip()
         note = str(result.get("note") or "").strip()
-        reason = note or "预警与链路的读视图只保留本进程最近若干条"
-        return f"没找到 {ident}：{reason}" if ident else f"没找到这条记录：{reason}"
+        reason = note or "请核对编号后重试。"
+        return f"没找到 {ident}。{reason}" if ident else f"没找到这条记录。{reason}"
     if action == "metric.report":
         metrics = result.get("metrics") or {}
         # 键名中性（p50/p95）、单位随 payload：这里若还按 `p50_ms` 读，秒制那几条会静默变 None

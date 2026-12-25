@@ -11,7 +11,7 @@ from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from aegis.domain.enums import HazardType
+from aegis.domain.enums import HAZARD_CN, HazardType
 from aegis.domain.messages import StandardizedTaskUnit, WarningRecord
 from aegis.domain.operator import OperatorRole
 from aegis.services.assistant.base import (
@@ -24,8 +24,9 @@ from aegis.services.assistant.base import (
     ResolvedTargets,
     TargetRef,
 )
-from aegis.services.assistant.narrate import narrate_chain, narrate_plan, narrate_warning, trim_metrics
+from aegis.services.assistant.narrate import evidence_brief, narrate_chain, narrate_plan, narrate_warning, trim_metrics
 from aegis.services.response.task_parser import PLAYBOOKS
+from aegis.storage.store import WarningFilter
 
 _WARNING_ID = r"^wrn_[0-9a-f]{6,24}$"
 _TRACE_ID = r"^trc_[0-9a-f]{16}$"
@@ -63,6 +64,7 @@ class WarningListParams(BaseModel):
 
     limit: int = Field(default=10, ge=1, le=50)
     region_code: str | None = Field(default=None, pattern=_REGION)
+    risk_level: int | None = Field(default=None, ge=1, le=4)
     released: bool | None = Field(default=None, description="true=只看已发布，false=只看未发布，null=全部")
     status: Literal["draft", "released", "delivered", "partial", "failed", "revoked"] | None = Field(
         default=None, description="按派生状态过滤；revoked=已人工撤销"
@@ -85,7 +87,7 @@ class HistoryQueryParams(BaseModel):
 
 
 class ChainListParams(_Limit):
-    pass
+    region_code: str | None = Field(default=None, pattern=_REGION)
 
 
 class ChainExplainParams(BaseModel):
@@ -129,6 +131,64 @@ class PlanAskParams(BaseModel):
     region_code: str | None = Field(default=None, pattern=_REGION)
 
 
+def _scope(chain: dict[str, Any] | None) -> str:
+    """与总览一致，不能把缺少来源的历史预警或演练当作正在发生的现场事件。"""
+    if not chain:
+        return "unverified"
+    risk = chain.get("risk") or {}
+    provenance = risk.get("data_provenance") or {}
+    notes = chain.get("stage_notes") or {}
+    if notes.get("data.replay"):
+        return "replay"
+    if (
+        chain.get("drill")
+        or notes.get("data.drill")
+        or provenance.get("is_mock")
+        or provenance.get("data_kind") in {"mock", "demo"}
+        or str(risk.get("assessed_by", "")).startswith("assess.mock")
+    ):
+        return "drill"
+    return "field" if provenance.get("data_kind") in {"observed", "derived", "reported"} else "unverified"
+
+
+def _context_label(chain: dict[str, Any] | None) -> str:
+    return {"drill": "演练记录", "field": "现场记录", "replay": "历史回放", "unverified": "来源待核实"}[_scope(chain)]
+
+
+async def _attach_scope(store: Any, items: list[dict[str, Any]]) -> None:
+    """按一页去重后的事件号批量补来源，避免每条都去查库。"""
+    ids = list(dict.fromkeys(str(item["event_id"]) for item in items if item.get("event_id")))
+    if not ids:
+        return
+    chains: dict[str, dict[str, Any]] = {}
+    read = getattr(store, "read_chain_runs", None)
+    if read:
+        for row in await read(limit=len(ids), event_ids=ids):
+            chains.setdefault(row["event_id"], row)
+    for item in items:
+        event_id = str(item.get("event_id") or "")
+        chain = chains.get(event_id)
+        if chain is None and hasattr(store, "get_chain"):
+            chain = store.get_chain(event_id)
+        if chain and item.get("trace_id") and chain.get("trace_id") != item["trace_id"]:
+            chain = None
+        item["scope"] = _scope(chain)
+
+
+def _listed(items: list[dict[str, Any]], name: str, total: int | None = None) -> ActionResult:
+    count = len(items)
+    data: dict[str, Any] = {"items": items, "count": count}
+    title = f"已列出 {count} {name}" if count else f"没有符合条件的{name[1:]}"
+    if total is not None:
+        data["total"] = total
+        if total > count:
+            title = f"共查到 {total} {name}，显示最近 {count} {name[0]}"
+    drills = sum(item.get("scope") == "drill" for item in items)
+    if drills:
+        title += f"，其中 {drills} {name[0]}为演练记录"
+    return ActionResult(data=data, summary=title + "。")
+
+
 class WarningList(Action):
     spec = ActionSpec(
         name="warning.list",
@@ -139,24 +199,68 @@ class WarningList(Action):
         example="最近发布了哪些预警",
     )
 
-    def __init__(self, warnings: Any) -> None:
+    def __init__(self, warnings: Any, store: Any = None) -> None:
         self._warnings = warnings
+        self._store = store
 
     async def execute(self, targets: ResolvedTargets, params: BaseModel, ctx: ActionContext) -> ActionResult:
         assert isinstance(params, WarningListParams)
-        rows: list[WarningRecord] = self._warnings.list(
-            limit=params.limit, region_code=params.region_code, released=params.released, status=params.status
+        total = None
+        rows: list[WarningRecord]
+        if self._store is not None:
+            filters = WarningFilter(
+                region_code=params.region_code,
+                released=params.released,
+                status=params.status,
+                risk_level=params.risk_level,
+            )
+            rows, total = await self._store.search_warnings(filters, limit=params.limit, offset=0)
+        else:
+            rows = self._warnings.list(
+                limit=getattr(self._warnings, "size", params.limit) if params.risk_level else params.limit,
+                region_code=params.region_code,
+                released=params.released,
+                status=params.status,
+            )[::-1]
+            if params.risk_level:
+                rows = [row for row in rows if row.model_dump(mode="json").get("risk_level") == params.risk_level][: params.limit]
+        # 列表不下发受众文案、通道凭据和正文；点开预警后再按编号读取证据。
+        fields = (
+            "warning_id",
+            "event_id",
+            "trace_id",
+            "hazard_type",
+            "region_codes",
+            "title_zh",
+            "risk_level",
+            "generated_at",
+            "released_at",
+            "revoked_at",
+            "channels",
+            "translation_pending",
         )
-        items = [row.model_dump(mode="json") for row in rows]
-        return ActionResult(data={"items": items, "count": len(items)}, summary=f"共 {len(items)} 条预警")
+        items = []
+        for row in rows:
+            data = row.model_dump(mode="json")
+            items.append({**{key: data[key] for key in fields if key in data}, "status": getattr(row, "status", None)})
+        await _attach_scope(self._store, items)
+        return _listed(items, "条预警", total)
 
 
-def _lookup_chain(source: Any, wanted: str) -> dict[str, Any] | None:
-    """链路读视图查找：新形态走 store 的旁路索引（get_chain，O(1)），
-    旧形态（测试替身/裸集合）回退快照扫描。"""
+async def _lookup_chain(source: Any, wanted: str, *, event_id: str | None = None) -> dict[str, Any] | None:
+    """先查当前链路，进程重启或内存窗口淘汰后按业务号回读持久化台账。"""
     getter = getattr(source, "get_chain", None)
     if callable(getter):
-        return getter(wanted)
+        hit = getter(wanted)
+        if hit and (not event_id or hit.get("event_id") == event_id):
+            return hit
+        read = getattr(source, "read_chain_runs", None)
+        if read:
+            events = [wanted] if wanted.startswith("evt_") else [event_id] if event_id else None
+            rows = await read(limit=1, trace_id=wanted if wanted.startswith("trc_") else None, event_ids=events)
+            if rows:
+                return dict(rows[0])
+        return None
     for row in source.snapshot():
         data = row.as_dict()
         if wanted in (data.get("trace_id"), data.get("event_id")):
@@ -190,22 +294,29 @@ class WarningExplain(Action):
     async def execute(self, targets: ResolvedTargets, params: BaseModel, ctx: ActionContext) -> ActionResult:
         assert isinstance(params, WarningExplainParams)
         record = self._warnings.get(params.warning_id)
+        if record is None and hasattr(self._store, "load_warning"):
+            record = await self._store.load_warning(params.warning_id)
         if record is None:
-            return ActionResult(data={"warning_id": params.warning_id, "found": False})
+            return ActionResult(data={"warning_id": params.warning_id, "found": False, "note": "未查到该预警，请核对编号"})
         dumped = record.model_dump(mode="json")
         chain = None
         trace_id = str(dumped.get("trace_id") or "")
         if trace_id:
-            chain = _lookup_chain(self._store, trace_id)
-        facts = narrate_warning(dumped, chain)
+            chain = await _lookup_chain(self._store, trace_id, event_id=dumped.get("event_id"))
+        facts = f"{_context_label(chain)} · {narrate_warning(dumped, chain)}"
+        regions = dumped.get("region_codes") or []
         return ActionResult(
             # hazard_type 带出来：会话级灾种承接要从这一轮实际涉及的对象取
             # （此前只回 warning_id/facts，复检实测"先解释预警再问那该怎么办"承接不到）。
             data={
                 "warning_id": params.warning_id,
+                **evidence_brief(_context_label(chain), chain, dumped),
+                "trace_id": trace_id,
+                "scope": _scope(chain),
                 "found": True,
                 "hazard_type": str(dumped.get("hazard_type") or ""),
-                "region_code": (dumped.get("region_codes") or [""])[0],
+                "region_codes": regions,
+                "region_code": regions[0] if len(regions) == 1 else "",
                 "facts": facts,
                 "text": facts,
             },
@@ -245,11 +356,26 @@ class HistoryQuery(Action):
         history = {attribute.key: attribute.value for attribute in profile.attributes if attribute.key.startswith("history_")}
         if not history:
             return ActionResult(data={"region_code": wanted, "found": False, "note": "该区域画像不含历史统计"})
-        facts = "；".join(f"{key.removeprefix('history_')}={value}" for key, value in history.items())
-        note = "统计口径：公路沿线台账（非全县面覆盖），先验参考，不据此抬升风险等级"
+        labels = {
+            "history_dominant_hazard": ("最常见灾种为", ""),
+            "history_total_events_10y": ("普查期内累计", "起"),
+            "history_peak_month": ("高发月份为", ""),
+            "history_peak_year": ("高发年份为", ""),
+            "history_potential_sites_10y": ("另有隐患点", "处"),
+            "history_glc_landslides": ("NASA 全球滑坡目录另收录", "起"),
+            **{f"history_{key}_events_10y": (name, "起") for key, name in HAZARD_CN.items()},
+        }
+        phrases = []
+        for key, (label, unit) in labels.items():
+            value = history.get(key)
+            if value is not None:
+                rendered = str(int(value)) if isinstance(value, float) and value.is_integer() else str(value)
+                phrases.append(f"{label}{rendered}{unit}")
+        facts = "，".join(phrases) or "暂无可解读的统计项"
+        note = "公路沿线台账仅覆盖普查路段，历史统计仅供参考，不据此抬升风险等级。"
         return ActionResult(
             data={"region_code": wanted, "found": True, "history": history, "note": note, "facts": facts},
-            summary=f"{wanted} 历史灾害画像：{facts}（{note}）",
+            summary=f"{wanted} 历史灾害画像\n{facts}。\n{note}",
         )
 
 
@@ -263,14 +389,37 @@ class ChainList(Action):
         example="最近的事件列表",
     )
 
-    def __init__(self, chains: Any) -> None:
+    def __init__(self, chains: Any, store: Any = None) -> None:
         self._chains = chains
+        self._store = store
 
     async def execute(self, targets: ResolvedTargets, params: BaseModel, ctx: ActionContext) -> ActionResult:
         assert isinstance(params, ChainListParams)
-        rows = self._chains.latest(params.limit)
-        items = [row.as_dict() for row in rows]
-        return ActionResult(data={"items": items, "count": len(items)}, summary=f"共 {len(items)} 条链路")
+        rows = self._chains.snapshot() if params.region_code else self._chains.latest(params.limit)
+        current = (row.as_dict() for row in reversed(rows))
+        items: list[dict[str, Any]] = []
+        for row in current:
+            if params.region_code and (row.get("risk") or {}).get("region_code") != params.region_code:
+                continue
+            items.append(row)
+            if len(items) == params.limit:
+                break
+        read = getattr(self._store, "read_chain_runs", None)
+        if read and len(items) < params.limit:
+            saved = await read(limit=params.limit, region_code=params.region_code)
+            seen = {(item["trace_id"], item["event_id"]) for item in items}
+            items.extend(row for row in saved if (row["trace_id"], row["event_id"]) not in seen)
+            items = items[: params.limit]
+        # 仅传列表所需字段，不把原始模型凭证和整套阶段产物写进浏览器历史。
+        summary = [
+            {
+                **{key: row.get(key) for key in ("trace_id", "event_id", "ok", "acted", "warning_id", "finished_at", "degradations")},
+                "scope": _scope(row),
+                "risk": {key: (row.get("risk") or {}).get(key) for key in ("hazard_type", "region_code", "risk_level")},
+            }
+            for row in items
+        ]
+        return _listed(summary, "条链路")
 
 
 class ChainExplain(Action):
@@ -294,11 +443,26 @@ class ChainExplain(Action):
     async def execute(self, targets: ResolvedTargets, params: BaseModel, ctx: ActionContext) -> ActionResult:
         assert isinstance(params, ChainExplainParams)
         wanted = str(params.trace_id or params.event_id)
-        chain = _lookup_chain(self._store, wanted)
+        chain = await _lookup_chain(self._store, wanted, event_id=params.event_id)
         if chain is None:
-            return ActionResult(data={"trace_id": wanted, "found": False, "note": "链路读视图只保留进程内最近事件"})
-        facts = narrate_chain(chain)
-        return ActionResult(data={"trace_id": wanted, "found": True, "facts": facts, "text": facts}, summary=facts)
+            return ActionResult(data={"trace_id": wanted, "found": False, "note": "未查到该处置链，请核对链路或事件编号"})
+        facts = f"{_context_label(chain)} · " + (narrate_chain(chain) or "该链路未登记阶段详情")
+        risk = chain.get("risk") or {}
+        return ActionResult(
+            data={
+                "trace_id": chain.get("trace_id") or wanted,
+                "event_id": chain.get("event_id"),
+                "warning_id": chain.get("warning_id"),
+                "scope": _scope(chain),
+                "hazard_type": risk.get("hazard_type"),
+                "region_code": risk.get("region_code"),
+                "found": True,
+                "facts": facts,
+                "text": facts,
+                **evidence_brief(_context_label(chain), chain),
+            },
+            summary=facts,
+        )
 
 
 class TaskList(Action):
@@ -311,14 +475,34 @@ class TaskList(Action):
         example="任务单元清单",
     )
 
-    def __init__(self, tasks: Any) -> None:
+    def __init__(self, tasks: Any, store: Any = None) -> None:
         self._tasks = tasks
+        self._store = store
 
     async def execute(self, targets: ResolvedTargets, params: BaseModel, ctx: ActionContext) -> ActionResult:
         assert isinstance(params, TaskListParams)
-        rows: list[StandardizedTaskUnit] = self._tasks.list(limit=params.limit, region_code=params.region_code)
-        items = [row.model_dump(mode="json") for row in rows]
-        return ActionResult(data={"items": items, "count": len(items)}, summary=f"共 {len(items)} 个任务单元")
+        read = getattr(self._store, "load_task_units", None)
+        rows: list[StandardizedTaskUnit] = (
+            await read(limit=params.limit, region_code=params.region_code)
+            if read
+            else self._tasks.list(limit=params.limit, region_code=params.region_code)[::-1]
+        )
+        fields = (
+            "task_unit_id",
+            "event_id",
+            "hazard_type",
+            "region_code",
+            "task_type",
+            "objective",
+            "priority",
+            "sla_seconds",
+            "owner_role",
+            "created_at",
+            "status",
+        )
+        items = [{key: data[key] for key in fields if key in data} for data in (row.model_dump(mode="json") for row in rows)]
+        await _attach_scope(self._store, items)
+        return _listed(items, "个任务单元")
 
 
 class TaskGet(Action):
@@ -331,8 +515,9 @@ class TaskGet(Action):
         example="查看任务单元 stu_0123456789abcdef 的详情",
     )
 
-    def __init__(self, tasks: Any) -> None:
+    def __init__(self, tasks: Any, store: Any = None) -> None:
         self._tasks = tasks
+        self._store = store
 
     async def resolve(self, params: BaseModel, ctx: ActionContext) -> ResolvedTargets:
         assert isinstance(params, TaskGetParams)
@@ -341,7 +526,12 @@ class TaskGet(Action):
     async def execute(self, targets: ResolvedTargets, params: BaseModel, ctx: ActionContext) -> ActionResult:
         assert isinstance(params, TaskGetParams)
         unit = self._tasks.get(params.task_unit_id)
+        if unit is None and hasattr(self._store, "load_task_units"):
+            units = await self._store.load_task_units(task_id=params.task_unit_id, limit=1)
+            unit = units[0] if units else None
         dumped = None if unit is None else unit.model_dump(mode="json")
+        if dumped:
+            await _attach_scope(self._store, [dumped])
         return ActionResult(
             data={"task": dumped},
             summary="未找到该任务单元" if dumped is None else str(dumped.get("objective", "")),
@@ -358,14 +548,22 @@ class StationList(Action):
         example="站点台账里有哪些站",
     )
 
-    def __init__(self, stations: Any) -> None:
+    def __init__(self, stations: Any, references: Callable[..., Awaitable[list[dict[str, Any]]]] | None = None) -> None:
         self._stations = stations
+        self._references = references
 
     async def execute(self, targets: ResolvedTargets, params: BaseModel, ctx: ActionContext) -> ActionResult:
         assert isinstance(params, StationListParams)
         rows = await self._stations.list_stations(region_code=params.region_code, limit=params.limit)
         items = [dict(row) for row in rows]
-        return ActionResult(data={"items": items, "count": len(items)}, summary=f"共 {len(items)} 个站点")
+        if not items and self._references:
+            references = await self._references(region=params.region_code, limit=params.limit)
+            if references:
+                return ActionResult(
+                    data={"items": [], "count": 0, "references": references},
+                    summary=f"未查到已登记的监测站。数据工作台另有以下 {len(references)} 个降水代理点，仅用于历史分析。",
+                )
+        return _listed(items, "个站点")
 
 
 class AgentList(Action):
@@ -403,7 +601,15 @@ class MetricReport(Action):
 
     async def execute(self, targets: ResolvedTargets, params: BaseModel, ctx: ActionContext) -> ActionResult:
         metrics = trim_metrics(self._report())
-        return ActionResult(data={"metrics": metrics}, summary="指标量测")
+        samples = [m for m in metrics.values() if isinstance(m, dict) and m.get("count")]
+        measured = [m for m in samples if m.get("breaches") is not None]
+        if not samples:
+            summary = "尚无时延样本，暂时无法判断是否达标。"
+        elif not measured:
+            summary = "当前指标没有超时统计，可查看各项 P95 时延。"
+        else:
+            summary = f"{len(measured)} 项时延有超时统计，累计超时 {sum(m['breaches'] for m in measured)} 次。"
+        return ActionResult(data={"metrics": metrics}, summary=summary)
 
 
 class PlanAsk(Action):

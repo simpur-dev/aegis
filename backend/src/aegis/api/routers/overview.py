@@ -7,8 +7,9 @@ import logging
 import math
 import re
 from collections.abc import Awaitable, Callable
+from contextlib import aclosing
 from datetime import UTC, datetime
-from typing import Generic, Literal, TypeVar
+from typing import Any, Generic, Literal, TypeVar
 
 from fastapi import APIRouter, Depends, Query, Response
 from pydantic import BaseModel, Field
@@ -17,6 +18,7 @@ from aegis.api.deps import get_container
 from aegis.container import PlatformContainer
 from aegis.domain.enums import HazardType, RiskLevel
 from aegis.domain.messages import DELIVERED_STATUSES, DeliveryAttempt, TelemetryReading, WarningRecord, parse_iso, utc_now
+from aegis.domain.overview_source import OVERVIEW_SOURCES, OverviewSource, overview_source
 from aegis.services.alerting.service import AlertUnavailableError
 
 _RISK_WINDOW = 20
@@ -25,6 +27,7 @@ _WARNING_LIMIT = 8
 _WARNING_REGION_LIMIT = 20
 _FEATURE_LIMIT = 200
 _METRIC_LIMIT = 20
+_INBOX_PREVIEW_LIMIT = 5
 _SOURCE_TIMEOUT_SECONDS = 3
 _T = TypeVar("_T")
 _REGION_CODE = re.compile(r"[0-9A-Z]{6,24}")
@@ -48,10 +51,29 @@ class Scope(BaseModel):
 class AlertSummary(BaseModel):
     urgent_count: int
     urgent_drill_count: int
+    source_counts: dict[OverviewSource, int]
+    field_level: RiskLevel | None
 
 
 class WorkflowSummary(BaseModel):
     waiting_count: int
+    source_counts: dict[OverviewSource, int]
+
+
+class InboxItem(BaseModel):
+    id: str
+    title: str
+    source: OverviewSource
+    created_at: datetime
+    status: str
+    region_code: str | None = None
+    level: RiskLevel | None = None
+    workflow_id: str | None = None
+
+
+class InboxPreview(BaseModel):
+    total: int
+    items: list[InboxItem]
 
 
 class InboxSummary(BaseModel):
@@ -70,6 +92,7 @@ class RegionRisk(BaseModel):
     degraded: bool
     trace_id: str
     warning_id: str | None
+    rationale: str = ""
 
 
 class RiskSummary(BaseModel):
@@ -77,6 +100,7 @@ class RiskSummary(BaseModel):
     drill_items: list[RegionRisk]
     field_regions_assessed: int
     unverified_regions: int
+    selected: RegionRisk | None = None
 
 
 class StationSummary(BaseModel):
@@ -166,11 +190,14 @@ class WarningPreview(BaseModel):
     deliveries_truncated: bool
     reach_summary: ReachSummary
     status: str
+    source_scope: OverviewSource = "unverified"
+    revoked_at: str | None = None
 
 
 class WarningSummary(BaseModel):
     items: list[WarningPreview]
     truncated: bool
+    selected_status: Literal["outside_scope", "not_found", "selected"] | None = None
 
 
 class MapFeature(BaseModel):
@@ -237,16 +264,96 @@ async def _section(name: str, as_of: datetime, source: Callable[[], Awaitable[tu
     return Section[_T](status="unavailable", as_of=None, data=None, reason=reason)
 
 
-async def _alerts(ctn: PlatformContainer, as_of: datetime) -> tuple[AlertSummary, bool]:
+def _source_counts() -> dict[OverviewSource, int]:
+    return dict.fromkeys(OVERVIEW_SOURCES, 0)
+
+
+def _chain_source(chain: dict[str, Any] | None, *, drill: bool = False, replay: bool = False) -> OverviewSource:
+    chain = chain or {}
+    notes = chain.get("stage_notes") or {}
+    return overview_source(
+        chain.get("risk"),
+        drill=drill or bool(chain.get("drill") or notes.get("data.drill")),
+        replay=replay or bool(chain.get("replay") or notes.get("data.replay")),
+    )
+
+
+async def _alert_inbox(
+    ctn: PlatformContainer,
+    as_of: datetime,
+    source: OverviewSource | None = None,
+) -> tuple[AlertSummary, list[InboxItem]]:
     if ctn.alerts is None:
         raise AlertUnavailableError("告警台账未装配")
-    count, drill = await ctn.alerts.urgent_counts(as_of=as_of)
-    return AlertSummary(urgent_count=count, urgent_drill_count=drill), count > 0
+    counts = _source_counts()
+    items: list[InboxItem] = []
+    field_level: RiskLevel | None = None
+    async with aclosing(ctn.store.overview_urgent_alerts(as_of)) as rows:
+        async for row in rows:
+            counts[row["source"]] += 1
+            if row["source"] == "field" and (field_level is None or row["level"] < field_level):
+                field_level = RiskLevel(row["level"])
+            if source == row["source"] and len(items) < _INBOX_PREVIEW_LIMIT:
+                items.append(
+                    InboxItem(
+                        id=row["warning_id"],
+                        title=_text(row["title"], 144) or f"区划 {row['region_code']} 告警",
+                        source=row["source"],
+                        created_at=row["created_at"],
+                        level=row["level"],
+                        region_code=row["region_code"],
+                        status=row["status"],
+                    )
+                )
+    return AlertSummary(
+        urgent_count=sum(counts.values()),
+        urgent_drill_count=counts["drill"],
+        source_counts=counts,
+        field_level=field_level,
+    ), items
+
+
+async def _alerts(ctn: PlatformContainer, as_of: datetime) -> tuple[AlertSummary, bool]:
+    summary, _ = await _alert_inbox(ctn, as_of)
+    return summary, summary.urgent_count > 0
+
+
+async def _workflow_inbox(
+    ctn: PlatformContainer,
+    source: OverviewSource | None = None,
+) -> tuple[dict[OverviewSource, int], list[InboxItem]]:
+    rows = ctn.workflow.waiting_overview()
+    chains = await ctn.store.overview_chains(list(dict.fromkeys(row["trace_id"] for row in rows)))
+    counts = _source_counts()
+    items: list[InboxItem] = []
+    for row in sorted(rows, key=lambda row: (row["created_at"], row["instance_id"]), reverse=True):
+        payload = row["payload"]
+        # 工单同时匹配追踪和事件编号，避免关联到复用了追踪编号的旧事件。
+        chain = chains.get((row["trace_id"], str(payload.get("event_id") or "")))
+        item_source = _chain_source(chain, drill=payload.get("is_drill") is True, replay=payload.get("historical_replay") is True)
+        counts[item_source] += 1
+        if source != item_source or len(items) >= _INBOX_PREVIEW_LIMIT:
+            continue
+        note = str(payload.get("note") or "").removeprefix("【演练】").strip()
+        region = str(payload.get("region_code") or "")
+        items.append(
+            InboxItem(
+                id=row["instance_id"],
+                workflow_id=row["workflow_id"],
+                title=_text(note or row["title"], 144),
+                source=item_source,
+                created_at=row["created_at"],
+                status="waiting",
+                region_code=region if _REGION_CODE.fullmatch(region) else None,
+            )
+        )
+    return counts, items
 
 
 async def _workflows(ctn: PlatformContainer) -> tuple[WorkflowSummary, bool]:
-    count = ctn.workflow.waiting_count()
-    return WorkflowSummary(waiting_count=count), count > 0
+    counts, _ = await _workflow_inbox(ctn)
+    count = sum(counts.values())
+    return WorkflowSummary(waiting_count=count, source_counts=counts), count > 0
 
 
 async def _risk(ctn: PlatformContainer, region_code: str | None) -> tuple[RiskSummary, bool]:
@@ -276,6 +383,7 @@ async def _risk(ctn: PlatformContainer, region_code: str | None) -> tuple[RiskSu
             degraded=bool(run["degradations"]),
             trace_id=trace,
             warning_id=warning if warning and _identifier(warning) else None,
+            rationale=_text(str(verdict.get("rationale") or ""), 160),
         )
     items, drill_items = (
         sorted(
@@ -289,7 +397,8 @@ async def _risk(ctn: PlatformContainer, region_code: str | None) -> tuple[RiskSu
         drill_items=drill_items,
         field_regions_assessed=len(latest["field"]),
         unverified_regions=len(unverified),
-    ), bool(items or drill_items or unverified)
+        selected=latest["field"].get(region_code) if region_code else None,
+    ), bool(latest["field"] or latest["drill"] or unverified)
 
 
 def _station_preview(row: dict[str, object]) -> StationSummary | None:
@@ -360,7 +469,7 @@ async def _monitor(ctn: PlatformContainer, scope: Scope) -> tuple[MonitorSummary
     return summary, bool(stations or readings)
 
 
-def _warning_preview(record: WarningRecord, region_codes: list[str]) -> WarningPreview:
+def _warning_preview(record: WarningRecord, region_codes: list[str], source: OverviewSource) -> WarningPreview:
     delivered = [attempt for attempt in record.deliveries if attempt.status in DELIVERED_STATUSES]
     failed = sum(attempt.status == "failed" for attempt in record.deliveries)
     attempts = len(record.deliveries)
@@ -400,14 +509,34 @@ def _warning_preview(record: WarningRecord, region_codes: list[str]) -> WarningP
             degraded=attempts > 0 and (failed > 0 or not delivered),
         ),
         status=record.status,
+        source_scope=source,
+        revoked_at=record.revoked_at,
     )
 
 
-async def _warnings(ctn: PlatformContainer, region_code: str | None) -> tuple[WarningSummary, bool]:
-    rows = ctn.store.warnings.list(limit=_WARNING_LIMIT + 1, region_code=region_code)
+async def _warnings(ctn: PlatformContainer, region_code: str | None, warning_id: str | None) -> tuple[WarningSummary, bool]:
+    # 先按来源筛选再截取预览，避免最近一场演练挤掉窗口中的现场预警。
+    rows = ctn.store.warnings.list(limit=_FEATURE_LIMIT, region_code=region_code)[::-1]
     truncated = len(rows) > _WARNING_LIMIT
+    selected_status: Literal["outside_scope", "not_found", "selected"] | None = None
+    if warning_id:
+        selected = ctn.store.warnings.get(warning_id) or await ctn.store.load_warning(warning_id)
+        if selected is None:
+            selected_status = "not_found"
+        else:
+            selected_status = "outside_scope" if region_code and region_code not in selected.region_codes else "selected"
+            rows = [selected, *(row for row in rows if row.warning_id != warning_id)]
+            truncated |= len(rows) > _WARNING_LIMIT
     items: list[WarningPreview] = []
-    for row in rows[:_WARNING_LIMIT]:
+    chains = await ctn.store.overview_chains(list(dict.fromkeys(row.trace_id for row in rows)))
+    sources = {row.warning_id: _chain_source(chains.get((row.trace_id, row.event_id))) for row in rows}
+
+    def priority(row: WarningRecord) -> int:
+        if row.warning_id == warning_id:
+            return 0
+        return 1 if sources[row.warning_id] == "field" and row.released_at and not row.revoked_at else 2
+
+    for row in sorted(rows, key=priority)[:_WARNING_LIMIT]:
         if not all(_identifier(key) for key in (row.warning_id, row.event_id, row.trace_id)):
             truncated = True
             continue
@@ -416,8 +545,8 @@ async def _warnings(ctn: PlatformContainer, region_code: str | None) -> tuple[Wa
             codes.remove(region_code)
             codes.insert(0, region_code)
         truncated |= len(codes) > _WARNING_REGION_LIMIT
-        items.append(_warning_preview(row, codes[:_WARNING_REGION_LIMIT]))
-    return WarningSummary(items=items, truncated=truncated), bool(items)
+        items.append(_warning_preview(row, codes[:_WARNING_REGION_LIMIT], sources[row.warning_id]))
+    return WarningSummary(items=items, truncated=truncated, selected_status=selected_status), bool(items)
 
 
 def _map_section(
@@ -434,11 +563,12 @@ def _map_section(
     if risk.data:
         features.extend(MapFeature(kind="region", id=item.region_code, region_code=item.region_code) for item in risk.data.items)
     if warnings.data:
+        field_warnings = [item for item in warnings.data.items if item.source_scope == "field" and item.released_at and not item.revoked_at]
         features.extend(
-            MapFeature(kind="warning", id=item.warning_id, region_code=code) for item in warnings.data.items for code in item.region_codes
+            MapFeature(kind="warning", id=item.warning_id, region_code=code) for item in field_warnings for code in item.region_codes
         )
         features.extend(
-            MapFeature(kind="warning", id=item.warning_id, region_code=None) for item in warnings.data.items if not item.region_codes
+            MapFeature(kind="warning", id=item.warning_id, region_code=None) for item in field_warnings if not item.region_codes
         )
         truncated |= warnings.data.truncated
     if all(section.status == "unavailable" for section in (monitor, risk, warnings)):
@@ -457,12 +587,33 @@ def _map_section(
 def build_router() -> APIRouter:
     router = APIRouter()
 
+    @router.get("/api/v1/overview/inbox", tags=["overview"])
+    async def inbox_preview(
+        response: Response,
+        kind: Literal["alerts", "workflows"],
+        source: OverviewSource,
+        ctn: PlatformContainer = Depends(get_container),
+    ) -> Section[InboxPreview]:
+        response.headers["Cache-Control"] = "no-store"
+        as_of = utc_now()
+
+        async def read() -> tuple[InboxPreview, bool]:
+            if kind == "alerts":
+                summary, items = await _alert_inbox(ctn, as_of, source)
+                counts = summary.source_counts
+            else:
+                counts, items = await _workflow_inbox(ctn, source)
+            return InboxPreview(total=counts[source], items=items), counts[source] > 0
+
+        return await _section(kind, as_of, read)
+
     @router.get("/api/v1/overview", tags=["overview"])
     async def overview(
         response: Response,
         ctn: PlatformContainer = Depends(get_container),
         region_code: str | None = Query(default=None, pattern=r"^[0-9A-Z]{6,24}$"),
         station_id: str | None = Query(default=None, min_length=1, max_length=128),
+        warning_id: str | None = Query(default=None, pattern=r"^[A-Za-z0-9_.:-]{1,128}$"),
         metric: str | None = Query(default=None, min_length=1, max_length=64),
     ) -> OverviewSnapshot:
         """Overview read view; alert and workflow counts always cover the whole duty workspace."""
@@ -474,7 +625,7 @@ def build_router() -> APIRouter:
             _section("workflows", as_of, lambda: _workflows(ctn)),
             _section("risk", as_of, lambda: _risk(ctn, region_code)),
             _section("monitor", as_of, lambda: _monitor(ctn, scope)),
-            _section("warnings", as_of, lambda: _warnings(ctn, region_code)),
+            _section("warnings", as_of, lambda: _warnings(ctn, region_code, warning_id)),
         )
         if monitor.data and monitor.data.readings:
             monitor.as_of = monitor.data.readings[0].observed_at

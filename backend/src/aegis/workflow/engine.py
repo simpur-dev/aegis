@@ -1311,5 +1311,24 @@ class WorkflowEngine:
     def waiting_count(self) -> int:
         return sum(instance.status is InstanceStatus.WAITING for instance in self._instances.values())
 
+    def waiting_overview(self) -> list[dict[str, Any]]:
+        """只读取待人工处理的实例，避免总览序列化整份流程图。"""
+        items = []
+        for instance in self._instances.values():
+            if instance.status is not InstanceStatus.WAITING or instance.dry_run:
+                continue
+            node = next((instance.nodes[key] for key, run in instance.runs.items() if run.state is NodeState.AWAITING_HUMAN), None)
+            items.append(
+                {
+                    "instance_id": instance.instance_id,
+                    "workflow_id": instance.definition.workflow_id,
+                    "trace_id": instance.trace_id,
+                    "created_at": instance.created_at,
+                    "title": node.name if node else "人工核签",
+                    "payload": instance.payload,
+                }
+            )
+        return items
+
     def instances(self) -> list[dict[str, Any]]:
         return [detail for detail in (self.instance_detail(key) for key in self._instances) if detail]

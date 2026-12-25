@@ -1211,14 +1211,14 @@ def _build_assistant_registry(
     from aegis.services.runs.submission import resolve_duty_region, submit_research_run
 
     actions: list[Action] = [
-        WarningList(store.warnings),
+        WarningList(store.warnings, store),
         WarningExplain(store.warnings, store),
         HistoryQuery(store),
-        ChainList(store.chains),
+        ChainList(store.chains, store),
         ChainExplain(store),
-        TaskList(store.tasks),
-        TaskGet(store.tasks),
-        StationList(store),
+        TaskList(store.tasks, store),
+        TaskGet(store.tasks, store),
+        StationList(store, container.datasets.station_references),
         AgentList(registry, gateway),
         ResearchQuery(),
         ResearchStart(

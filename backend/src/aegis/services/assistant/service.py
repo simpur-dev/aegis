@@ -18,6 +18,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 
 from aegis.config import Settings, get_settings
+from aegis.domain.enums import HAZARD_CN
 from aegis.domain.operator import Operator, OperatorRole, role_at_least
 from aegis.observability.tracer import Tracer
 from aegis.services.assistant.audit import AuditTrail
@@ -28,19 +29,37 @@ from aegis.services.assistant.intent import (
     Intent,
     IntentClassifier,
     bulk_scope_without_target,
+    message_region,
     out_of_scope_action,
-    resolve_coreference,
+    region_reply,
+    report_observation,
+    resolve_followup,
 )
 from aegis.services.assistant.narrate import narrate_result
 from aegis.services.assistant.registry import ActionRegistry
 from aegis.services.assistant.review import DualReview, ReviewPolicy
 from aegis.services.interpret.text_guard import invented_numbers
+from aegis.services.llm.prompt_guard import fence_untrusted
 from aegis.services.operator_auth import OperatorKeyError
 from aegis.storage.store import AuditRecord, SupportsControlActions
 
 _MAX_SESSIONS = 200
 _MAX_TURNS = 20
 _ANSWER_LIMIT = 4_000
+
+
+def _proposal_summary(title: str, intent: Intent, body: str) -> str:
+    """首行展示实际参数，避免把指令前缀和操作名称重复拼接。"""
+    region = str(intent.args.get("region_code") or "")
+    if intent.action == "report.submit":
+        observation = report_observation(body, region)
+        excerpt = observation if len(observation) <= 120 else observation[:119] + "…"
+        return f"{title}：{region} · {excerpt}"
+    if intent.action == "drill.start":
+        scenario = "正常背景" if intent.args["scenario"] == "normal" else "雨强激增"
+        scope = f"{region} · " if region else ""
+        return f"{title}：{scope}{scenario} · {intent.args['ticks']} 轮"
+    return f"{title}：{body[:120]}" if body and body != title else title
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,6 +76,7 @@ class AssistantEvent:
 #: 中文灾种名 → 平台 hazard value：历史画像（数据集聚合）用中文记录主导灾种，
 #: 而动作参数要平台口径。映射只覆盖平台枚举里存在的灾种，其余原样交给下游校验。
 _HAZARD_CN_TO_VALUE: dict[str, str] = {
+    **{label: code for code, label in HAZARD_CN.items()},
     "泥石流": "debris_flow",
     "滑坡": "landslide",
     "崩塌": "rockfall",
@@ -80,7 +100,55 @@ class AssistantSession:
     #: 该灾种来自哪个区域。承接必须区域一致：540121 的"以泥石流为主"不能变成
     #: 540221 那次省略式追问的灾种（跨区串味，复检实测过）。
     last_region: str = ""
+    # 引用来源只用实际返回的记录标识，不从聊天正文截取，也不跨席位复用。
+    last_action: str = ""
+    refs: tuple[str, ...] = ()
+    related: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    listing: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    proposal_id: str = ""
+    query_filters: dict[str, Any] = field(default_factory=dict)
+    pending_report: str = ""
     active: bool = False
+
+    def clear_subject(self, *, keep_listing: bool = False) -> None:
+        self.last_action = self.last_region = self.last_hazard = self.proposal_id = ""
+        self.pending_report = ""
+        self.query_filters.clear()
+        self.refs = ()
+        self.related = {}
+        if not keep_listing:
+            self.listing = {}
+
+    def remember(self, intent: Intent, data: dict[str, Any]) -> None:
+        self.last_action = intent.action or ""
+        self.last_region = str(data.get("region_code") or intent.args.get("region_code") or "")
+        self.query_filters = {key: value for key, value in intent.args.items() if key in {"limit", "released", "status", "risk_level"}}
+        hinted = data.get("hazard_type") or (data.get("history") or {}).get("history_dominant_hazard")
+        if self.last_action == "task.get" and data.get("task"):
+            hinted = data["task"].get("hazard_type")
+        if isinstance(hinted, str) and hinted and hinted != "unknown":
+            hazard = _HAZARD_CN_TO_VALUE.get(hinted, hinted)
+            self.last_hazard = hazard if hazard in HAZARD_CN and hazard != "unknown" else ""
+        rows: list[dict[str, Any]] = []
+        if self.last_action in {"warning.list", "chain.list", "task.list"}:
+            rows = [row if isinstance(row, dict) else {} for row in data.get("items") or []]
+        elif self.last_action in {"warning.explain", "chain.explain"} and data.get("found"):
+            rows = [data]
+        elif self.last_action == "task.get" and data.get("task"):
+            rows = [data["task"]]
+            self.last_region = str(data["task"].get("region_code") or self.last_region)
+        elif self.last_action == "action.status":
+            self.proposal_id = str(intent.args.get("action_id") or "")
+        if rows:
+            # 每行分开保存关联编号，处置链带 warning_id 时其主键仍应是 trace_id。
+            self.related = {
+                "warning": tuple(str(row.get("warning_id") or "") for row in rows),
+                "chain": tuple(str(row.get("trace_id") or row.get("event_id") or "") for row in rows),
+                "task": tuple(str(row.get("task_unit_id") or "") for row in rows),
+            }
+            self.refs = self.related[self.last_action.partition(".")[0]]
+            if self.last_action.endswith(".list"):
+                self.listing = {**self.related, "primary": self.refs}
 
 
 class AssistantService:
@@ -138,9 +206,13 @@ class AssistantService:
         return self._classifier.llm_available
 
     def capabilities(self, role: Any | None = None) -> dict[str, Any]:
+        actions = self._registry.capabilities(role)
+        for row in actions:
+            if self._registry.require(row["action"]).spec.writes:
+                row["needs_confirm"] = True
         return {
             "llm_configured": self.llm_available,
-            "actions": self._registry.capabilities(role),
+            "actions": actions,
             "session_ttl_seconds": self._ttl,
             "confirm_ttl_seconds": int(self._settings.assistant_confirm_ttl_seconds),
             # 内存形态也能跑写动作，但重启即失：如实标注，前端据此提示"演示形态"
@@ -240,6 +312,7 @@ class AssistantService:
             unregistered = self._registry.get(action_name) is None
             bulk = bulk_scope_without_target(body)
             if unregistered or bulk:
+                session.clear_subject()
                 reason = (
                     f"指令要求「{verb}」，该动作当前未开放"
                     if unregistered
@@ -264,9 +337,7 @@ class AssistantService:
                         "instruction": verb,
                         "action": action_name,
                         "reason": (
-                            "该动作当前未开放；可以做的动作见 GET /assistant/capabilities"
-                            if unregistered
-                            else "整体范围的批量指令不在助手能力内；请点名一条预警编号（wrn_…）"
+                            "该操作暂未开放，请从工具列表选择可用操作。" if unregistered else "暂不支持批量处置，请指定一条记录的编号。"
                         ),
                         "session_id": session.session_id,
                     },
@@ -283,13 +354,48 @@ class AssistantService:
                 )
                 return
 
-        # 多轮指代消解在分类前："撤回它"会补上上一轮的编号；utterance 仍保留用户原始输入。
-        effective_text = resolve_coreference(body, session.history)
-        intent = await self._classifier.classify_async(effective_text, region_code=region_code, reporter=reporter)
+        # 切换区划后，上一轮的编号不再适用，查询类型仍可用于“那 540221 呢”。
+        reply_code = region_reply(body)
+        region = message_region(body, region_code)
+        changed_region = bool(region and region != session.last_region)
+        effective_text, clarification = resolve_followup(
+            body,
+            refs=() if changed_region else session.refs,
+            proposal_id="" if changed_region else session.proposal_id,
+            previous_action=session.last_action,
+            related=session.related,
+            listing={} if changed_region else session.listing,
+        )
+        if reply_code and session.last_action in {"history.query", "warning.list", "task.list", "chain.list", "station.list"}:
+            intent = Intent(
+                action=session.last_action,
+                args={**session.query_filters, "region_code": reply_code},
+                note="沿用上一轮查询条件",
+            )
+        elif reply_code and session.pending_report:
+            # 补齐区划只进入提案，不确认、不执行。让卡片和审计都看得见完整上报内容。
+            body = f"{session.pending_report} {reply_code}"
+            intent = await self._classifier.classify_async(body, region_code=reply_code, reporter=reporter)
+        elif clarification:
+            intent = Intent(action=None, note=clarification)
+        else:
+            intent = await self._classifier.classify_async(effective_text, region_code=region_code, reporter=reporter)
         # 承接在发 intent 帧**之前**：客户端看到的意图必须与真正执行的一致
         # （此前先发帧后承接，客户端看到 hazard_type=None、实际却用了上文灾种）。
         intent = self._carry_hazard(session, intent, region_code=region_code)
-        yield AssistantEvent("intent", intent.as_dict())
+        if not clarification or changed_region:
+            # 点进详情后仍能问“第二条”。仅保留来自同一份列表的只读追问，换区、写操作或换话题即清除。
+            keep_listing = (
+                not changed_region
+                and intent.action in {"warning.explain", "chain.explain", "task.get"}
+                and any(value and value in ids for value in intent.args.values() for ids in session.listing.values())
+            )
+            # 一个预警可覆盖多个区划，沿用筛选区划时仍须由实际记录核验。
+            if intent.action == "warning.explain":
+                region_code = region or (session.last_region if keep_listing else None)
+            session.clear_subject(keep_listing=keep_listing)
+        selected = self._registry.get(intent.action) if intent.action else None
+        yield AssistantEvent("intent", {**intent.as_dict(), "requires_confirmation": bool(selected and selected.spec.writes)})
         answer_parts: list[str] = []
         async for event in self._run_intent(
             session,
@@ -521,7 +627,13 @@ class AssistantService:
                 "reviews": list(outcome.reviews),
             }
         data = {} if outcome.result is None else dict(outcome.result.data)
-        return {"status": "executed", "action_id": None, "action": action_name, "result": data}
+        return {
+            "status": outcome.status,
+            "action_id": outcome.action_id,
+            "action": action_name,
+            "replayed": outcome.replayed,
+            "result": data,
+        }
 
     async def action_status(self, action_id: str) -> dict[str, Any] | None:
         if self._repo is None:
@@ -659,13 +771,17 @@ class AssistantService:
         Intent 是冻结的（意图不可变）：派生新意图，不改原对象。
         跨区不承接：540121 的"以泥石流为主"不能替 540221 的追问作答。
         """
-        if intent.action != "plan.ask" or intent.args.get("hazard_type") or not session.last_hazard:
+        if intent.action != "plan.ask" or intent.guidance or intent.args.get("hazard_type") or not session.last_hazard:
             return intent
-        if region_code is not None and session.last_region not in ("", region_code):
+        region = intent.args.get("region_code") or region_code
+        if region and region != session.last_region:
             return intent
+        args = {**intent.args, "hazard_type": session.last_hazard}
+        if session.last_region:
+            args["region_code"] = session.last_region
         return replace(
             intent,
-            args={**intent.args, "hazard_type": session.last_hazard},
+            args=args,
             note=(f"{intent.note}；" if intent.note else "") + f"承接上文灾种 {session.last_hazard}",
         )
 
@@ -697,6 +813,13 @@ class AssistantService:
         if intent.action is None:
             yield AssistantEvent("answer", {"text": self._capability_hint(intent.note)})
             return
+        if intent.guidance:
+            yield AssistantEvent("answer", {"text": intent.guidance})
+            return
+        if intent.action == "report.submit" and not intent.args.get("region_code"):
+            session.pending_report = body
+            yield AssistantEvent("answer", {"text": "上报需要区划码。请直接回复 6 位区划码，补全后将生成提案供你核对。"})
+            return
         action = self._registry.require(intent.action)
         # 承接已在 respond 里做完（发 intent 帧之前）——这里只取一个 str 局部量：
         # `intent` 可能被 replace 过，其 `action` 的类型收窄在重新赋值后失效。
@@ -704,7 +827,7 @@ class AssistantService:
         # 强身份闸（设计 §14.1.1）：强认证开启后，写动作必须带有效令牌（identity_kind='key'），
         # 仅声明身份在此拒绝、不进频控也不落提案；读动作不会走到这里。
         if action.spec.writes and self._strong_identity_required(identity_kind):
-            reason = "该操作需要按人令牌：请带上 X-Aegis-Operator-Key（强认证开启后写动作不接受仅声明的席位）"
+            reason = "已开启强认证。请先验证当前席位的个人令牌，再提交操作。"
             self._reject(session, action=action_name, reason=reason, detail={"code": "E_OPERATOR_KEY_REQUIRED"})
             if self._audit.available:
                 await self._audit.write(
@@ -723,7 +846,7 @@ class AssistantService:
         # 匿名写动作不占频控（它会在执行器处被 E_OPERATOR_REQUIRED 拒绝）。
         # 拒绝也要落 audit_ops——频控是"这次不执行"的决定，必须可查。
         if action.spec.writes and operator is not None and not self._writes.allow(operator.operator_id):
-            reason = "本会话一分钟内的写动作已达 10 次，请稍后再试；读动作不受影响"
+            reason = "当前席位一分钟内已提交 10 次操作，请稍后再试。查询仍可使用。"
             self._reject(session, action=action_name, reason=reason, detail={"code": "E_ACTION_RATE_LIMITED"})
             if self._audit.available:
                 await self._audit.write(
@@ -748,7 +871,7 @@ class AssistantService:
         verb = "准备" if action.spec.writes else "正在处理"
         yield AssistantEvent("status", {"text": f"{verb}「{action.spec.title}」"})
         try:
-            outcome = await self._executor.run(action, dict(intent.args), ctx)
+            outcome = await self._executor.run(action, dict(intent.args), ctx, via_chat=True)
         except ActionError as exc:
             self._reject(session, action=action_name, reason=exc.message, detail={"code": exc.code})
             yield AssistantEvent("error", {"code": exc.code, "message": exc.message})
@@ -756,13 +879,15 @@ class AssistantService:
             return
 
         if outcome.status == "needs_confirm":
+            session.proposal_id = outcome.action_id or ""
+            session.last_region = str(intent.args.get("region_code") or region_code or "")
             preview = {} if outcome.preview is None else outcome.preview.as_dict()
             yield AssistantEvent(
                 "proposal",
                 {
                     "action_id": outcome.action_id,
                     "action": action_name,
-                    "summary": f"{action.spec.title}：{body[:120]}" if body else action.spec.title,
+                    "summary": _proposal_summary(action.spec.title, intent, body),
                     "args": dict(intent.args),
                     "status": "proposed",
                     "expires_in_seconds": outcome.expires_in_seconds,
@@ -773,38 +898,66 @@ class AssistantService:
                     "session_id": session.session_id,
                 },
             )
-            review_note = "需两名不同席位复核，" if outcome.review_required >= 2 else ""
+            review_note = "需两名不同席位复核。" if outcome.review_required >= 2 else ""
+            seconds = outcome.expires_in_seconds
+            expires = f"{seconds // 60} 分钟" if seconds % 60 == 0 else f"{seconds} 秒"
             yield AssistantEvent(
                 "answer",
-                {
-                    "text": f"已生成待确认动作「{action.spec.title}」（{outcome.action_id}），{review_note}确认后才会执行；"
-                    f"{int(outcome.expires_in_seconds // 60)} 分钟内有效。"
-                },
+                {"text": f"「{action.spec.title}」尚未执行。{review_note}请在 {expires}内核对并确认。"},
             )
             return
 
         result = outcome.result
         data = {} if result is None else dict(result.data)
-        # 会话级灾种承接：把这一轮真正涉及的灾种记住，下一轮省略灾种的追问能接上
-        # （history.query 给主导灾种；plan.ask / warning.* 给 hazard_type）。
-        hinted = data.get("hazard_type") or (data.get("history") or {}).get("history_dominant_hazard")
-        if isinstance(hinted, str) and hinted:
-            session.last_hazard = _HAZARD_CN_TO_VALUE.get(hinted, hinted)
-            session.last_region = str(data.get("region_code") or "")
-        yield AssistantEvent("result", {"action": action_name, **data})
+        if action_name == "warning.explain" and region_code and region_code in (data.get("region_codes") or []):
+            data["region_code"] = region_code
+        session.remember(intent, data)
+        if not data.get("region_codes"):
+            session.last_region = session.last_region or region_code or ""
+        # 业务台账里的 action 是对象，SSE 的 action 永远是动作名。
+        frame_data = data
+        if action_name == "action.status" and isinstance(data.get("action"), dict):
+            # 对话只展示进度，不回显其他消息的原话、幂等键或设备控制参数。
+            fields = ("action_id", "action", "status", "updated_at", "created_at", "expires_at", "review_required")
+            frame_data = {"record": {key: data["action"][key] for key in fields if key in data["action"]}}
+        yield AssistantEvent("result", {**frame_data, "action": action_name})
         text = "" if result is None else result.summary
         if not text:
             text = narrate_result(action_name, data)
-        yield AssistantEvent("answer", {"text": await self._polish(text, session)})
+        # 简短的数量、状态、无命中结论和预案原文直接返回，避免等模型再说一遍。
+        if action_name in {"warning.explain", "chain.explain"} and data.get("found") and "evidence" not in data:
+            text = await self._polish(text, session)
+        if action_name == "action.status" and "record" in frame_data:
+            record = frame_data["record"]
+            op = self._registry.get(str(record.get("action", "")))
+            states = {
+                "proposed": "待确认",
+                "executing": "执行中",
+                "executed": "已执行",
+                "failed": "执行失败",
+                "expired": "已过期",
+                "revoked": "已撤销",
+            }
+            status = states.get(record.get("status"), "状态待核实")
+            text = f"「{op.spec.title if op else '操作'}」{status}。动作编号 {record.get('action_id', '')}"
+        yield AssistantEvent("answer", {"text": text[:_ANSWER_LIMIT]})
 
     def _strong_identity_required(self, identity_kind: str) -> bool:
         """强认证开启后，写动作必须 identity_kind='key'；口径与 API 层 `_require_strong_identity` 一致。"""
         return bool(self._settings.operator_key_auth_enabled) and identity_kind != "key"
 
     def _capability_hint(self, note: str) -> str:
-        titles = "、".join(action.spec.title for action in self._registry.actions)
-        prefix = "没听懂这句，" if not note else f"{note}，"
-        return prefix + "可以做的事：" + titles
+        if note not in {"", "未能识别意图", "帮助"}:
+            return note
+        examples = [
+            f"「{action.spec.example}」"
+            for key in ("warning.list", "agent.list", "history.query")
+            if (action := self._registry.get(key)) is not None and action.spec.example
+        ]
+        if not examples:
+            return "暂时没理解这条消息，请从工具列表选择一项操作。"
+        lead = "你好，我可以查询预警、解读处置记录和查找预案。" if note == "帮助" else "可以做的事包括查询和解读平台记录。"
+        return lead + "试试发送" + "、".join(examples) + "。"
 
     # ---------- 措辞层（LLM 只改措辞，不新增数字） ----------
 
@@ -840,9 +993,9 @@ class AssistantService:
                     [
                         {
                             "role": "system",
-                            "content": "你是值班秘书。只能复述给定事实，不得新增数字、地名、等级或时间；输出简洁中文要点。",
+                            "content": "用简洁中文分行复述事实。保留所有编号、数字、时间、等级和状态，不得添加结论。",
                         },
-                        {"role": "user", "content": facts[:2_000]},
+                        {"role": "user", "content": fence_untrusted("平台查询结果", facts[:2_000])},
                     ],
                     temperature=0.2,
                 ),
@@ -854,11 +1007,33 @@ class AssistantService:
         except Exception as exc:
             self._reject(session, action="llm.polish", reason=f"措辞润色降级 {type(exc).__name__}")
             return facts[:_ANSWER_LIMIT]
+        if not isinstance(polished, str) or not polished.strip():
+            return facts[:_ANSWER_LIMIT]
         invented = invented_numbers(polished, facts)
         if invented:
             self._reject(session, action="llm.polish", reason="润色引入新数字，整段弃用", detail={"invented": sorted(invented)[:8]})
             return facts[:_ANSWER_LIMIT]
-        text = str(polished)[:_ANSWER_LIMIT]
+        protected = (
+            "演练",
+            "来源待核实",
+            "历史回放",
+            "现场记录",
+            "降级",
+            "失败",
+            "已撤销",
+            "尚未发布",
+            "建议人工核签",
+            "待生成",
+            "模拟",
+            "ms",
+        )
+        if (
+            invented_numbers(facts, polished)
+            or len(polished) > _ANSWER_LIMIT
+            or any(facts.count(token) != polished.count(token) for token in protected)
+        ):
+            return facts[:_ANSWER_LIMIT]
+        text = polished.strip()
         # 只缓存过了数字闸的文本（闸已按同一 facts 判过，复用时结论不变）
         self._polish_cache[cache_key] = text
         while len(self._polish_cache) > self._POLISH_CACHE_SIZE:

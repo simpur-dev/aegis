@@ -17,6 +17,7 @@ import pytest
 import uvicorn
 
 from aegis.api.app import create_app
+from aegis.bus.transport import Subscription
 from aegis.config import Settings
 
 #: 判定线：第一帧必须在这一秒数内到，否则浏览器顶着一句假的"重连中"。
@@ -78,6 +79,24 @@ async def live() -> AsyncIterator[httpx.AsyncClient]:
 
 
 class TestLiveServer:
+    async def test_disconnect_drains_all_subscriptions(self, live: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch) -> None:
+        drained: list[str] = []
+        original = Subscription.cancel
+
+        async def drain(self: Subscription) -> None:
+            # NATS 的 drain 要等待服务器 PONG，模拟这一期间的取消检查。
+            await asyncio.sleep(0.01)
+            await original(self)
+            drained.append(self.id)
+
+        monkeypatch.setattr(Subscription, "cancel", drain)
+        async with live.stream("GET", "/api/v1/events/stream") as response:
+            assert (await anext(response.aiter_lines())).startswith(":")
+        async with asyncio.timeout(3):
+            while len(drained) < 4:
+                await asyncio.sleep(0.02)
+        assert len(set(drained)) == 4
+
     async def test_health_and_ready_over_http(self, live: httpx.AsyncClient) -> None:
         assert (await live.get("/healthz")).json()["status"] == "ok"
         assert (await live.get("/readyz")).json()["status"] == "ready"

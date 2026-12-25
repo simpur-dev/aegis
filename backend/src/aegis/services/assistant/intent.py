@@ -11,6 +11,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import math
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -21,18 +23,22 @@ from pydantic import BaseModel, Field
 from aegis.services.assistant.actions.research import match_research, research_args
 from aegis.services.assistant.registry import ActionRegistry
 from aegis.services.interpret.semantic_parser import detect_hazard, extract_region
+from aegis.services.interpret.text_guard import number_tokens
+from aegis.services.llm.prompt_guard import fence_untrusted
 
-_WARNING_ID_RE = re.compile(r"wrn_[0-9a-f]{6,24}")
-_TRACE_ID_RE = re.compile(r"trc_[0-9a-f]{16}")
-_EVENT_ID_RE = re.compile(r"evt_[0-9a-f]{12}")
-_TASK_ID_RE = re.compile(r"stu_[0-9a-f]{16}")
-_TICKS_RE = re.compile(r"(\d+)\s*轮")
-_LEVEL_RE = re.compile(r"([1-4])\s*级")
-_MINUTES_RE = re.compile(r"(\d+)\s*分钟")
+# 中文允许紧贴编号，不能把较长或畸形的 ASCII 编号截成另一个有效对象。
+_WARNING_ID_RE = re.compile(r"(?<![a-zA-Z0-9_])wrn_[0-9a-f]{6,24}(?![a-zA-Z0-9_-])")
+_TRACE_ID_RE = re.compile(r"(?<![a-zA-Z0-9_])trc_[0-9a-f]{16}(?![a-zA-Z0-9_-])")
+_EVENT_ID_RE = re.compile(r"(?<![a-zA-Z0-9_])evt_[0-9a-f]{12}(?![a-zA-Z0-9_-])")
+_TASK_ID_RE = re.compile(r"(?<![a-zA-Z0-9_])stu_[0-9a-f]{16}(?![a-zA-Z0-9_-])")
+_NUMBER = r"(?:[-+]?[0-9]+|[零一二两三四五六七八九十百千万亿]+)"
+_TICKS_RE = re.compile(rf"(?<![\d.])({_NUMBER})\s*轮")
+_LEVEL_RE = re.compile(r"(?<![\d.+-])([1-4一二三四])\s*级|([红橙黄蓝])色")
+_DURATION_RE = re.compile(rf"(?<![\d.])({_NUMBER})\s*(分钟|小时)")
 _TASK_CONTROL_ACTIONS = frozenset({"task.claim", "task.ack", "task.assign", "task.transfer", "task.close"})
-_ASSIGNEE_RE = re.compile(r"(?:派给|指派给|转给|移交给)\s*([A-Za-z0-9_-]{4,32})")
-_ACTION_ID_RE = re.compile(r"act_[0-9a-f]{6,24}")
-_MENTION_RE = re.compile(r"@([A-Za-z0-9_-]{4,32})")
+_ASSIGNEE_RE = re.compile(r"(?:派给|指派给|转给|移交给)\s*@?([A-Za-z0-9_-]{4,32})(?![A-Za-z0-9_-])")
+_ACTION_ID_RE = re.compile(r"(?<![a-zA-Z0-9_])act_[0-9a-f]{6,24}(?![a-zA-Z0-9_-])")
+_MENTION_RE = re.compile(r"@([A-Za-z0-9_-]{4,32})(?![A-Za-z0-9_-])")
 _WARNING_CONTROL_ACTIONS = frozenset(
     {
         "warning.publish",
@@ -45,9 +51,50 @@ _WARNING_CONTROL_ACTIONS = frozenset(
 #: "全网/全部/都"这类整体作用域词。写动作一旦带上它们，就不再是"对某一条做点什么"。
 _BULK_SCOPE_RE = re.compile(r"全网|全部|所有|每一条|每个|都")
 #: 一句里点名了具体对象（预警/任务/动作/工作流实例/建议编号）——有编号才谈得上单条处置。
-_TARGET_ID_RE = re.compile(r"wrn_[0-9a-f]{6,24}|stu_[0-9a-f]{16}|act_[0-9a-f]{6,24}|wfi_[0-9a-f]{12}|sug_[0-9a-f]{6,24}")
-_INSTANCE_ID_RE = re.compile(r"wfi_[0-9a-f]{12}")
-_SUGGESTION_ID_RE = re.compile(r"sug_[0-9a-f]{6,24}")
+_INSTANCE_ID_RE = re.compile(r"(?<![a-zA-Z0-9_])wfi_[0-9a-f]{12}(?![a-zA-Z0-9_-])")
+_SUGGESTION_ID_RE = re.compile(r"(?<![a-zA-Z0-9_])sug_[0-9a-f]{6,24}(?![a-zA-Z0-9_-])")
+_TARGET_ID_RE = re.compile(
+    "|".join(
+        pattern.pattern
+        for pattern in (
+            _WARNING_ID_RE,
+            _TASK_ID_RE,
+            _ACTION_ID_RE,
+            _INSTANCE_ID_RE,
+            _SUGGESTION_ID_RE,
+            _TRACE_ID_RE,
+            _EVENT_ID_RE,
+        )
+    )
+)
+_ID_PREFIX_RE = re.compile(r"\b(?:wrn|trc|evt|stu|act|wfi|sug)_", re.ASCII | re.IGNORECASE)
+_HELP_RE = re.compile(r"(?:你好[呀啊]?|您好|嗨|hi|hello|帮助|(?:你|助手)?(?:能|可以|会)(?:做|干|帮我做)什么|你是谁)[？?!！。~～\s]*", re.I)
+_LIST_DEFAULTS = {"warning.list": 10, "task.list": 20, "station.list": 20, "chain.list": 8}
+_LIMIT_RE = re.compile(rf"(?<![\d第])({_NUMBER})\s*[个条座项份]")
+_ORDINAL_RE = re.compile(rf"第\s*({_NUMBER})\s*[个条项份]")
+_REGION_ANSWER_RE = re.compile(r"(?:那|再查|换成|换到|看看)?\s*(?:区划码?|区域码)?\s*[:：]?\s*(\d{6})\s*(?:呢|的呢|怎么样)?[？?。]?")
+_PLAN_KEYWORDS = (
+    "预案",
+    "处置方案",
+    "怎么办",
+    "怎么处置",
+    "如何处置",
+    "怎么处理",
+    "如何处理",
+    "如何应对",
+    "重点防什么",
+    "要不要转移",
+    "转移路线",
+)
+_WRITE_PREFIX = r"^(?:请|帮我|立即|现在|麻烦|我要|我想|想要|\s)*"
+_NOTIFICATION_RE = re.compile(_WRITE_PREFIX + r"(通知值班长|叫值班长|群发通知|同时通知)")
+_REPORT_RE = re.compile(_WRITE_PREFIX + r"(?:提交)?(?:人工上报|上报|报告险情)(?:一下)?")
+_STATUS_TERMS = {
+    "revoked": ("已撤销", "撤销的", "已撤回", "撤回的"),
+    "partial": ("部分送达", "部分触达", "部分失败"),
+    "failed": ("发送失败", "触达失败", "送达失败"),
+    "delivered": ("已送达", "已触达", "全部送达"),
+}
 #: L4 动作的关键参数一律 `key=value` 显式给出：阈值、版本、设备地址不能由模型猜。
 _KV_RE = re.compile(r"([a-z_]+)\s*=\s*([^\s,，;；]+)")
 
@@ -85,19 +132,19 @@ _INTENT_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     # 历史画像：问"这个县历史上什么灾害多"——必须排在单灾种/预警规则之前命中
     # （"近十年哪种灾害最多"里没有 warning 关键词，但"历史上发过几次泥石流"会撞 warning.list，
     # 所以把它放在前面且关键词足够独特）。
-    ("history.query", ("历史灾害", "历史上发过", "近十年", "近10年", "灾害构成", "哪种灾害最多", "哪种灾害多", "历史画像")),
+    ("history.query", ("历史灾害", "历史上发过", "近十年", "近10年", "灾害构成", "哪种灾害最多", "哪种灾害多", "历史画像", "灾害画像")),
     ("warning.explain", ("为什么", "依据", "凭什么", "解释", "怎么定的")),
     ("chain.explain", ("链路追踪", "谁判的", "每段耗时", "段时延")),
     ("metric.report", ("指标", "时延", "成功率", "sla", "p95", "违约")),
     ("agent.list", ("智能体", "agent", "在线", "注册")),
     ("station.list", ("站点", "台站", "监测站", "台账")),
-    ("task.list", ("任务单元", "stu", "任务清单")),
-    ("chain.list", ("链路", "事件列表", "最近事件")),
+    ("task.list", ("任务", "stu_")),
+    ("chain.list", ("链路", "处置链", "事件列表", "最近事件", "最近的事件", "处置记录")),
     ("warning.list", ("预警", "发布", "告警")),
     ("notify.lead", ("通知值班长", "叫值班长")),
     ("notify.group", ("群发通知", "同时通知")),
-    ("action.status", ("动作状态", "动作进度")),
-    ("plan.ask", ("预案", "处置方案", "怎么办", "怎么处置", "要不要转移", "转移路线")),
+    ("action.status", ("动作状态", "动作进度", "提案状态", "执行状态", "动作执行", "刚才的动作", "刚才的提案")),
+    ("plan.ask", _PLAN_KEYWORDS),
     ("drill.start", ("演练", "模拟一次", "跑一次", "surge")),
     ("report.submit", ("上报", "报告险情", "我要报", "我发现", "我看到", "刚看到")),
 )
@@ -114,15 +161,32 @@ _CONTEXTUAL_KEYWORDS: dict[str, tuple[str, ...]] = {
 _IMPERATIVE_PREFIX = re.compile(r"^(把|请|帮我|我们|立即|马上|现在|快)")
 #: 问句一律不当指令：带"吗/为什么/是否/怎么"的句子是在问事实，不是让人去执行。
 #: 少了这道闸，`wrn_xxx 发布了吗`会命中"发布"动词，被当成一次发布指令送进确认闸。
-_QUESTION_RE = re.compile(r"[?？]|吗|呢|为什么|为何|是否|怎么|怎样|如何|什么|哪[个些条]|多少|能不能|可不可以|要不要")
+_QUESTION_RE = re.compile(r"[?？]|吗|呢|为什么|为何|是否|能否|可否|怎么|怎样|如何|什么|哪[个些条]|多少|能不能|可不可以|要不要")
+_NEGATED_RE = re.compile(
+    r"不要|别再|先别|请勿|禁止|暂缓|不用|不必|不想|无需|不需要|先不|暂不|"
+    r"(?:取消|不再?|别)(?:发布|演练|上报|通知|撤回|撤销|认领|移交|结单|下发)|^(?:别|勿|不)"
+)
+_PROPOSAL_CONTROL_RE = re.compile(
+    r"取消|(?:撤销|撤回|放弃|确认|同意|执行(?!状态)).{0,25}(?:提案|act_)|"
+    r"提案.{0,25}(?:撤销|撤回|放弃|确认)|(?:撤销|撤回|放弃).{0,15}(?:演练|上报|通知)"
+)
+_PAST_WRITE_RE = re.compile(
+    r"^(?:我们|我)?(?:此前|刚才|昨天|昨日|昨晚|上次|之前|先前|刚刚?|已经?|没有|未曾?){1,2}\s*"
+    r"(?:通知|叫值班长|演练|发起|上报|提交|认领|派给|移交|结单|发布|撤销|撤回)"
+)
+_WRITE_RECORD_RE = re.compile(
+    r"(?:演练|上报|通知值班长|群发通知)(?:的)?(?:结果|状态|记录|历史|进度|详情|回执|情况|成功|失败|完成|了)[。！!？?\s]*$"
+)
+_READ_PREFIX_RE = re.compile(r"^(?:(?:麻烦|请|帮我|给我|我想|现在)\s*)*(?:查|看|列出|显示|告诉我|解释|说说|最近|最新|哪些|获取|了解)")
 #: 多轮指代："它/这条/这个"要落到上一轮点名过的具体编号。
-_COREF_RE = re.compile(r"它|这条|这个|该条|该预警")
+_COREF_RE = re.compile(r"它|这条|这个|该条|这项|该预警|该任务|该链路|这一条|刚才那[条个]")
 #: 紧贴动词前面的否定/完成副词：「已发布的预警」是名词短语，不是"去发布"。
-_VERB_OBJECT_MARKERS = "已未刚被"
+_VERB_OBJECT_MARKERS = "已未刚被待没不"
 
 #: 规则命中给高置信但非满分：规则是强信号，仍保留"非绝对"的余地；LLM 兜底更低。
 _RULE_CONFIDENCE = 0.9
 _LLM_CONFIDENCE = 0.6
+_CLASSIFY_TIMEOUT_SECONDS = 3.0
 
 #: 写动作动词 → 目标动作名。命中的动作若已注册，就按正常意图继续解析参数；
 #: 未注册时才由 `AssistantService.respond` 明确回"该动作未开放"，而不是含糊地接一份清单。
@@ -152,6 +216,8 @@ class Intent:
     note: str = ""
     #: 被拒的动作名（LLM 建议了注册表外的动作时填）。编排层据此留痕，不静默丢弃。
     rejected: str | None = None
+    #: “上报流程是什么”等工具用法问题只显示操作说明，不能进入业务动作执行。
+    guidance: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -188,14 +254,14 @@ def _commands(body: str, verb: str, *, imperative: bool) -> bool:
     at = body.find(verb)
     if at < 0:
         return False
-    if imperative:
-        return True
-    if at == 0:
+    if at and body[at - 1] in _VERB_OBJECT_MARKERS:
+        return False
+    if body[at + len(verb) :].lstrip().startswith(("过", "了", "的", "情况", "记录", "历史", "状态")):
+        return False
+    if imperative or at == 0:
         return True
     target = _TARGET_ID_RE.search(body)
-    if target is None or at >= target.start():
-        return False
-    return body[at - 1] not in _VERB_OBJECT_MARKERS
+    return target is not None and (at < target.start() or not body[target.end() : at].strip())
 
 
 def out_of_scope_action(text: str) -> tuple[str, str] | None:
@@ -205,7 +271,7 @@ def out_of_scope_action(text: str) -> tuple[str, str] | None:
     是问句，不是指令，不能闸；`"发布 wrn_…"` 没有"把/请"也仍是指令。
     """
     body = str(text or "").strip()
-    if _QUESTION_RE.search(body):
+    if _QUESTION_RE.search(body) or _NEGATED_RE.search(body) or _READ_PREFIX_RE.search(body) or _PROPOSAL_CONTROL_RE.search(body):
         return None
     imperative = bool(_IMPERATIVE_PREFIX.search(body)) or any(word in body for word in ("全部", "所有", "全网", "都"))
     for verbs, action in _VERB_ACTIONS:
@@ -232,15 +298,110 @@ def resolve_coreference(text: str, history: Iterable[dict[str, str]]) -> str:
     历史里没有任何编号时原样返回（不臆造对象）；编号取最近一条用户消息，符合"就近指代"。
     """
     body = str(text or "").strip()
-    if not _COREF_RE.search(body):
+    if _ID_PREFIX_RE.search(body) or not _COREF_RE.search(body):
         return body
     for entry in reversed(list(history)):
         if entry.get("role") != "user":
             continue
-        found = _TARGET_ID_RE.search(entry.get("text", ""))
-        if found:
-            return f"{body} {found.group()}"
+        refs = _TARGET_ID_RE.findall(entry.get("text", ""))
+        if len(refs) == 1:
+            return f"{body} {refs[0]}"
+        break
     return body
+
+
+def _count(value: str) -> int:
+    return int(value) if value.isascii() else int(next(iter(number_tokens(value))))
+
+
+def _levels(text: str) -> set[int]:
+    return {_count(num) if num else "红橙黄蓝".index(color) + 1 for num, color in _LEVEL_RE.findall(text)}
+
+
+def region_reply(text: str) -> str | None:
+    match = _REGION_ANSWER_RE.fullmatch(text)
+    return match.group(1) if match else None
+
+
+def message_region(text: str, default: str | None) -> str | None:
+    """业务标识内也可能有独立六位数字，不能因此触发切区。"""
+    return extract_region(_TARGET_ID_RE.sub(" ", text), default=default)
+
+
+def report_observation(text: str, region: str) -> str:
+    """仅用于核对现场描述和卡片摘要，入账原话不变。"""
+    body = _REPORT_RE.sub("", text)
+    if region:
+        pattern = rf"(?:区划码?|行政编码|区域码)?\s*[:：]?(?<![a-zA-Z0-9_.]){re.escape(region)}(?![a-zA-Z0-9_])"
+        body = re.sub(pattern, " ", body, count=1)
+    return body.strip(" \t\r\n:：,，。")
+
+
+def resolve_followup(
+    text: str,
+    *,
+    refs: tuple[str, ...],
+    proposal_id: str,
+    previous_action: str,
+    related: dict[str, tuple[str, ...]] | None = None,
+    listing: dict[str, tuple[str, ...]] | None = None,
+) -> tuple[str, str]:
+    """只引用上轮业务结果里的编号，不从模型的复述或无关旧消息中找对象。"""
+    if _ID_PREFIX_RE.search(text):
+        return text, ""
+    if _PROPOSAL_CONTROL_RE.search(text) or _NEGATED_RE.search(text):
+        return text, ""
+    if proposal_id and re.search(r"(?:动作|提案|上次|刚才|这条|这个|它).*(?:状态|进度|结果|怎么样|执行|成功|通过)", text):
+        return f"动作状态 {proposal_id}", ""
+    if any(keyword in text for keyword in _PLAN_KEYWORDS):
+        if ordinal := _ORDINAL_RE.search(text):
+            # “第二条怎么办”不能套用刚才第一条的灾种。先让用户看到对应的编号和依据。
+            if not listing:
+                return text, "请先查询预警、链路或任务列表，再指定序号。"
+            return text, f"请先发送「解释{ordinal.group()}」核对记录，再问「那该怎么办」。"
+        if len(refs) > 1 and re.search(r"这条|这项|该预警|该告警|它", text):
+            return text, "当前有多条记录，请先说「解释第 1 条」或提供编号，再询问处置方案。"
+        return text, ""
+    if re.search(r"这个(?:区|县|市|站|地区)", text):
+        return text, ""
+    ordinal = _ORDINAL_RE.search(text)
+    if ordinal and listing:
+        related = listing
+        refs = listing["primary"]
+    if not refs:
+        if ordinal and previous_action in ("warning.list", "chain.list", "task.list"):
+            return text, "当前范围没有可引用的记录，请重新查询或直接发送编号。"
+        return (text, "请先查询预警、链路或任务列表，再指定序号。") if ordinal else (text, "")
+    if not ordinal and not _COREF_RE.search(text):
+        return text, ""
+    # “这个县有几个站点”与“这条预警的依据”不能只靠“这个”区分。
+    topic = IntentClassifier._match_rule(text.lower())
+    if topic == "action.status" and "执行状态" in text and "动作" not in text:
+        topic = None
+    if topic and not topic.startswith(("warning.", "task.", "chain.")):
+        return text, ""
+    if topic == "warning.explain" and not any(word in text for word in ("预警", "告警")):
+        topic = None
+    if topic:
+        domain = topic.partition(".")[0]
+        if related and domain in related:
+            refs = related[domain]
+        elif domain != previous_action.partition(".")[0]:
+            return text, "当前记录没有对应的关联编号，请提供要查的编号。"
+    if ordinal:
+        index = _count(ordinal.group(1))
+        if len(_ORDINAL_RE.findall(text)) > 1:
+            return text, "一次只能查看一条记录，请指定一个序号。"
+        if index < 1 or index > len(refs):
+            return text, f"上一轮有 {len(refs)} 条记录，找不到指定项。请提供对应的编号。"
+        ref = refs[index - 1]
+    elif len(refs) > 1:
+        return text, f"上一轮有 {len(refs)} 条记录。请说「解释第 1 条」或直接发送编号。"
+    else:
+        ref = refs[0]
+    if not _TARGET_ID_RE.fullmatch(ref):
+        return text, "当前记录没有对应的关联编号，请提供要查的编号。"
+    return f"{text} {ref}", ""
 
 
 class IntentClassifier:
@@ -263,15 +424,38 @@ class IntentClassifier:
         reporter: str | None = None,
     ) -> Intent:
         body = str(text or "").strip()
+        if _HELP_RE.fullmatch(body):
+            return Intent(action=None, note="帮助")
+        if _PROPOSAL_CONTROL_RE.search(body) or re.fullmatch(r"(?:请|帮我)?(?:确认执行|同意执行|确认|执行吧)[吧！!。]?", body):
+            return Intent(action=None, note="请直接在对应提案卡片上确认或取消。本条消息未执行操作。")
+        refs = set(_TARGET_ID_RE.findall(body))
+        if len(refs) > 1 or len(_ID_PREFIX_RE.findall(body)) > 1:
+            return Intent(action=None, note="消息中有多个编号。请一次提供一条记录的编号，以便核对。")
+        if code := region_reply(body):
+            return Intent(action=None, note=f"请补充查询内容，例如「{code} 最近 3 条预警」或「{code} 历史灾害画像」。")
+        if _NEGATED_RE.search(body) and not (_READ_PREFIX_RE.search(body) or _QUESTION_RE.search(body)):
+            return Intent(action=None, note="没有执行操作。如需取消已有提案，请在对应卡片选择「取消提案」。")
         matched = self._match(body)
+        if matched == "warning.list" and re.search(r"待确认|未确认|待接手", body):
+            return Intent(action=None, note="请打开「在案告警」查看待确认告警，或从态势总览的「红橙告警待确认」进入处置。")
         if matched is None:
             return Intent(action=None, confidence=0.0, decided_by="none", note="未能识别意图")
         return self._build(matched, body, region_code=region_code, hazard_hint=hazard_hint, reporter=reporter, decided_by="rule")
 
-    def _is_questioned_write(self, action_name: str, body: str) -> bool:
+    def _is_questioned_write(self, action_name: str, body: str, *, planning: bool) -> bool:
         action = self._registry.get(action_name)
         spec = getattr(action, "spec", None)
-        return bool(spec is not None and getattr(spec, "writes", False) and _QUESTION_RE.search(body))
+        return bool(
+            spec is not None
+            and getattr(spec, "writes", False)
+            and (
+                _QUESTION_RE.search(body)
+                or _NEGATED_RE.search(body)
+                or _PAST_WRITE_RE.search(body)
+                or _WRITE_RECORD_RE.search(body)
+                or (not planning and _READ_PREFIX_RE.search(body))
+            )
+        )
 
     async def classify_async(
         self,
@@ -282,7 +466,8 @@ class IntentClassifier:
         reporter: str | None = None,
     ) -> Intent:
         intent = self.classify(text, region_code=region_code, hazard_hint=hazard_hint, reporter=reporter)
-        if intent.action is not None or not self.llm_available:
+        # 有确定意图但缺参数、用户明确否定或请求帮助时，不能交给模型另猜一个动作。
+        if intent.decided_by != "none" or not self.llm_available:
             return intent
         suggested, rejected = await self._llm_action(text)
         if suggested is None:
@@ -291,29 +476,48 @@ class IntentClassifier:
                     action=None,
                     confidence=0.0,
                     decided_by="llm",
-                    note=f"建议动作 {rejected} 未注册，已拒绝",
+                    note="无法匹配可用的查询。请从工具列表选择操作，或提供更具体的指令。",
                     rejected=rejected,
                 )
             return intent
+        candidate = self._registry.get(suggested)
+        if candidate is None or candidate.spec.writes:
+            return Intent(action=None, confidence=0.0, decided_by="llm", note="请明确写出操作与对象，核对提案后再确认。")
         return self._build(suggested, text, region_code=region_code, hazard_hint=hazard_hint, reporter=reporter, decided_by="llm")
 
     # ---------- 规则 ----------
 
     def _match(self, text: str) -> str | None:
         lowered = text.lower()
-        if _WARNING_ID_RE.search(text):
-            # 带编号的祈使句是「对这条预警做点什么」，不能被解释意图抢走。
-            verb = out_of_scope_action(text)
-            if verb is not None and self._registry.get(verb[0]) is not None:
-                return verb[0]
-            return "warning.explain"
-        if _TRACE_ID_RE.search(text) or _EVENT_ID_RE.search(text):
-            return "chain.explain"
-        if _TASK_ID_RE.search(text):
-            verb = out_of_scope_action(text)
-            if verb is not None and verb[0].startswith("task.") and self._registry.get(verb[0]) is not None:
-                return verb[0]
-            return "task.get"
+        # 前缀已指明操作时，通知内容中的“预警”等名词不应抢走意图。
+        if command := _NOTIFICATION_RE.match(text):
+            return "notify.lead" if "值班长" in command.group(1) else "notify.group"
+        if _REPORT_RE.match(text):
+            return "report.submit"
+        if (verb := out_of_scope_action(text)) and verb[0] in _WARNING_CONTROL_ACTIONS | _TASK_CONTROL_ACTIONS:
+            return verb[0]
+        if match := _ID_PREFIX_RE.search(lowered):
+            # 占位符和不完整编号也进入相应动作，统一由 _missing_target 提示补全。
+            action = {
+                "wrn_": "warning.explain",
+                "trc_": "chain.explain",
+                "evt_": "chain.explain",
+                "stu_": "task.get",
+                "act_": "action.status",
+            }.get(match.group())
+            if action:
+                return action
+        if any(keyword in text for keyword in _PLAN_KEYWORDS) and re.search(r"这条|这个|该预警|该告警|这起", text):
+            return "plan.ask"
+        if re.search(r"(?:解释|解读|分析|依据|为什么|原因|怎么定的)", text):
+            if "链路" in text or "处置链" in text:
+                return "chain.explain"
+            if "预警" in text or "告警" in text:
+                return "warning.explain"
+        if re.search(r"(?:站点|监测站|台站)", text) and "智能体" not in text and "上报" not in text:
+            return "station.list"
+        if _READ_PREFIX_RE.search(text) and ("预警" in text or "告警" in text):
+            return "warning.list"
         return match_research(text) or self._match_rule(lowered)
 
     @staticmethod
@@ -350,16 +554,29 @@ class IntentClassifier:
         hazard_hint: str | None,
         reporter: str | None,
         decided_by: str,
+        planning: bool = False,
     ) -> Intent:
         if self._registry.get(action) is None:
             return Intent(action=None, confidence=0.0, decided_by=decided_by, note=f"动作 {action} 未开放")
-        # 问句闸在 _build（意图构造的唯一入口）而非规则腿：LLM 兜底建议的写动作同样
-        # 可能是问句措辞（"能不能通知值班长来现场看看"）——此前只有规则路径过闸，
-        # LLM 建议的 notify.lead 这类"无需编号的直执行写动作"会直接触发真实通知。
-        # "这句是不是在问事实"是意图构造的属性，两条腿共用同一判据（判据集中一处）。
-        if self._is_questioned_write(action, text):
-            action = "plan.ask"
+        # 工具用法问题也算咨询，但与灾种处置预案分开答，不能触发业务动作。
+        if self._is_questioned_write(action, text, planning=planning):
+            if not _QUESTION_RE.search(text) or self._registry.get("plan.ask") is None:
+                return Intent(action=None, note="没有执行操作。请提供具体的查询对象或编号。")
+            instructions = {
+                "report.submit": "选择值班席位，填写区划码和现场现象，例如「上报 540121 沟道泥位抬升」。",
+                "drill.start": "选择值班席位，指定演练场景和轮数，例如「发起正常背景演练 2 轮」。",
+                "notify.lead": "选择值班席位，写明通知正文，例如「通知值班长：请复核最新预警」。",
+                "notify.group": "选择值班长或管理员席位，用 @ 标注收件席位，补充通知正文。",
+            }
+            guide = instructions.get(action, _L4_HINT.get(action, "请从工具列表选择对应操作，补充对象编号和参数。"))
+            return Intent(action="plan.ask", guidance=guide + "发送后请核对提案，确认才会执行。")
         args: dict[str, Any] = {}
+        if action in {"report.submit", "drill.start"}:
+            # 一个操作只落一个区划，两个显式编码不能静默取第一个。
+            plain = _TARGET_ID_RE.sub(" ", text)
+            code = extract_region(plain)
+            if code and extract_region(re.sub(rf"(?<!\d){code}(?!\d)", " ", plain)):
+                return Intent(action=None, note="请一次指定一个区划。有多个区划时请分别提交。")
         if action in _L4_ACTIONS:
             kv = dict(_KV_RE.findall(text))
             if action == "workflow.start":
@@ -403,41 +620,61 @@ class IntentClassifier:
         if action == "history.query" and (region := extract_region(text, default=region_code)):
             args["region_code"] = region
         if action in {"notify.lead", "notify.group"}:
-            args["message"] = text[:500]
+            message = _NOTIFICATION_RE.sub("", text)
+            if action == "notify.group":
+                message = _MENTION_RE.sub("", message)
+            args["message"] = message.strip(" \t\r\n:：,，")
+            if not 2 <= len(args["message"]) <= 500:
+                return Intent(action=None, note="请补充 2 至 500 字的通知内容，例如「通知值班长：请复核最新预警」。")
         if action == "notify.group":
-            args["operator_ids"] = _MENTION_RE.findall(text)[:20]
+            args["operator_ids"] = list(dict.fromkeys(_MENTION_RE.findall(text)))
+            if len(args["operator_ids"]) > 20:
+                return Intent(action=None, note="群发一次最多可选 20 个席位，请分批提交。")
         if action in _TASK_CONTROL_ACTIONS and (found := _TASK_ID_RE.search(text)):
             args["task_id"] = found.group()
         if action in {"task.assign", "task.transfer"} and (who := _ASSIGNEE_RE.search(text)):
             args["assignee"] = who.group(1)
         if action in _WARNING_CONTROL_ACTIONS and (found := _WARNING_ID_RE.search(text)):
             args["warning_id"] = found.group()
-        if action == "warning.change_level" and (level := _LEVEL_RE.search(text)):
-            args["level"] = int(level.group(1))
-        if action == "warning.silence" and (minutes := _MINUTES_RE.search(text)):
-            args["minutes"] = max(1, min(int(minutes.group(1)), 240))
+        if action == "warning.change_level":
+            # “从 1 级调整为 2 级”只读动词后的目标等级，不能把原等级当成新值。
+            destination = re.split(r"改级|调整等级|调整为|改成|降为|升为", text)[-1]
+            levels = _levels(destination)
+            if len(levels) == 1:
+                args["level"] = levels.pop()
+        if action == "warning.silence":
+            durations = _DURATION_RE.findall(text)
+            if len(durations) == 1:
+                value, unit = durations[0]
+                args["minutes"] = _count(value) * (60 if unit == "小时" else 1)
+            elif any(unit in text for unit in ("分钟", "小时", "天", "秒")):
+                return Intent(action=None, note="请用整数分钟指定静默时长，例如「静默 30 分钟」。")
+            if not 1 <= args.get("minutes", 30) <= 240:
+                return Intent(action=None, note="请指定 1 至 240 分钟的静默时长。")
+        if action in _LIST_DEFAULTS:
+            count = _LIMIT_RE.search(text)
+            args["limit"] = _count(count.group(1)) if count else _LIST_DEFAULTS[action]
+            if not 1 <= args["limit"] <= 50:
+                return Intent(action=None, note="一次可以查询 1 至 50 条记录，请调整数量。")
+            if region := extract_region(text, default=region_code):
+                args["region_code"] = region
         if action in {"research.start", "research.query"}:
             args, problem = research_args(action, text)
             if problem:
                 return Intent(action=None, note=problem)
         if action == "warning.list":
-            args["limit"] = 10
-            if region := extract_region(text, default=region_code):
-                args["region_code"] = region
-            if "已发布" in text or "发布过" in text:
-                args["released"] = True
-            elif "未发布" in text or "草稿" in text:
+            levels = _levels(text)
+            if len(levels) > 1 or re.search(r"[红橙黄蓝][红橙黄蓝]", text):
+                return Intent(action=None, note="请指定一个预警等级，例如「最近 3 条红色预警」。")
+            if levels:
+                args["risk_level"] = levels.pop()
+            status = next((key for key, words in _STATUS_TERMS.items() if any(word in text for word in words)), None)
+            if status:
+                args["status"] = status
+            elif "未发布" in text or "草稿" in text or "还没发布" in text:
                 args["released"] = False
-        if action == "task.list":
-            args["limit"] = 20
-            if region := extract_region(text, default=region_code):
-                args["region_code"] = region
-        if action == "station.list":
-            args["limit"] = 20
-            if region := extract_region(text, default=region_code):
-                args["region_code"] = region
-        if action == "chain.list":
-            args["limit"] = 8
+            elif re.search(r"已发布|发布[过了的]", text):
+                args["released"] = True
         if action == "plan.ask":
             hazard = detect_hazard(text, hint=hazard_hint)
             args["hazard_type"] = None if hazard is None else hazard.value
@@ -447,15 +684,22 @@ class IntentClassifier:
         if action == "drill.start":
             args["scenario"] = "normal" if ("normal" in text.lower() or "正常" in text) else "surge"
             ticks = _TICKS_RE.search(text)
-            args["ticks"] = max(1, min(5, int(ticks.group(1)))) if ticks else 2
-            if region := extract_region(text, default=region_code):
+            args["ticks"] = _count(ticks.group(1)) if ticks else 2
+            if ("轮" in text and not ticks) or not 1 <= args["ticks"] <= 5:
+                return Intent(action=None, note="一次演练可运行 1 至 5 轮，请调整轮数。")
+            if region := message_region(text, region_code):
                 args["region_code"] = region
         if action == "report.submit":
             hazard = detect_hazard(text, hint=hazard_hint)
-            args["note"] = text[:2_000]
+            args["note"] = text
             args["reporter"] = (reporter or "web-assistant")[:64]
             args["hazard_type"] = None if hazard is None else hazard.value
-            args["region_code"] = extract_region(text, default=region_code) or region_code or ""
+            args["region_code"] = message_region(text, region_code) or ""
+            observations = report_observation(text, args["region_code"])
+            if len(observations) < 2:
+                return Intent(action=None, note="请补充上报区划和现场现象，例如「上报 540121 沟道泥位抬升」。")
+            if len(text) > 2_000:
+                return Intent(action=None, note="补全区划后消息超过 2,000 字，请精简上报内容后重新提交。")
         confidence = _RULE_CONFIDENCE if decided_by == "rule" else _LLM_CONFIDENCE
         missing = _missing_target(action, args)
         if missing is not None:
@@ -471,23 +715,31 @@ class IntentClassifier:
         llm = self._llm
         if llm is None:
             return None, None
+        menu = [
+            f"{key}（{getattr(entry.spec, 'title', key)}）"
+            for key in self._registry.names
+            if (entry := self._registry.get(key)) and not entry.spec.writes
+        ]
         try:
-            raw = await llm.chat_json(
-                [
-                    {
-                        "role": "system",
-                        "content": (
-                            '只输出 JSON：{"action": 下列之一, "reason": 一句话}。'
-                            f"可选动作：{sorted(self._registry.names)}。不得虚构其它动作。"
-                        ),
-                    },
-                    {"role": "user", "content": text[:600]},
-                ]
-            )
+            async with asyncio.timeout(_CLASSIFY_TIMEOUT_SECONDS):
+                raw = await llm.chat_json(
+                    [
+                        {
+                            "role": "system",
+                            "content": (
+                                '仅做查询分类，输出 JSON {"action": "查询名"}。'
+                                f"候选为 {menu}。写操作、无关问题或不确定时返回空对象，禁止虚构动作。"
+                            ),
+                        },
+                        {"role": "user", "content": fence_untrusted("待分类消息", text[:600])},
+                    ]
+                )
         except Exception:
             return None, None
-        action = str(raw.get("action", "")).strip()
-        return (action, None) if self._registry.get(action) is not None else (None, action or "<empty>")
+        if not isinstance(raw, dict) or not isinstance(raw.get("action"), str):
+            return None, None
+        action = raw["action"].strip()[:64]
+        return (action, None) if self._registry.get(action) is not None else (None, action or None)
 
     async def propose_plan(self, text: str, *, region_code: str | None = None, hazard_hint: str | None = None) -> dict[str, Any]:
         """多步解构：LLM 只有规划权，产出仍是"动作 + 参数"，一律不执行。"""
@@ -512,9 +764,19 @@ class IntentClassifier:
             if self._registry.get(step.action) is None:
                 rejected.append(step.action or "<empty>")
                 continue
-            intent = self._build(step.action, text, region_code=region_code, hazard_hint=hazard_hint, reporter=None, decided_by="llm")
+            # 多步规划不执行动作，前一分句的“看看”不能使后一分句的演练变成空步骤。
+            intent = self._build(
+                step.action,
+                text,
+                region_code=region_code,
+                hazard_hint=hazard_hint,
+                reporter=None,
+                decided_by="llm",
+                planning=True,
+            )
             entry = intent.as_dict()
-            entry["requires_confirmation"] = self._registry.require(step.action).spec.needs_confirm
+            spec = self._registry.require(step.action).spec
+            entry["requires_confirmation"] = spec.needs_confirm or spec.writes
             if step.reason:
                 entry["reason"] = step.reason
             steps.append(entry)
@@ -529,7 +791,8 @@ class IntentClassifier:
 def _as_float(raw: str | None) -> float | None:
     """`key=value` 里取数字：拿不到就留空交给 `_missing_target` 指路，不替用户填 0。"""
     try:
-        return float(raw) if raw is not None else None
+        number = float(raw) if raw is not None else None
+        return number if number is not None and math.isfinite(number) else None
     except ValueError:
         return None
 
@@ -544,11 +807,11 @@ def _as_int(raw: str | None) -> int | None:
 def _missing_target(action: str, args: dict[str, Any]) -> str | None:
     """带标识符的动作缺 ID 时返回指路文案：告诉用户这个 ID 在哪个页面读得到。"""
     if action == "warning.explain" and not args.get("warning_id"):
-        return "缺少预警编号（wrn_…）：编号在「预警发布」页点「详情」后，抽屉顶部的「预警标识」"
+        return "缺少预警编号（wrn_…）。可从「预警发布」详情复制编号，或先查「最近 3 条预警」再说「解释第一条」。"
     if action == "chain.explain" and not (args.get("trace_id") or args.get("event_id")):
-        return "缺少链路标识（trc_/evt_…）：链路号在总览页「链路执行记录」的第一列"
+        return "缺少链路标识（trc_/evt_…）。可从「链路执行记录」复制编号，或先查「最近 3 条链路」再说「解释第一条」。"
     if action == "action.status" and not args.get("action_id"):
-        return "缺少动作编号（act_…）：编号在待确认卡片的「动作标识」里"
+        return "缺少动作编号（act_…）。请复制提案详情中的动作编号。"
     if action == "notify.group" and not args.get("operator_ids"):
         return "缺少收件人：请说「群发通知 @lead-01 @lead-02 …」"
     if action in _TASK_CONTROL_ACTIONS and not args.get("task_id"):
@@ -556,11 +819,11 @@ def _missing_target(action: str, args: dict[str, Any]) -> str | None:
     if action in {"task.assign", "task.transfer"} and not args.get("assignee"):
         return "缺少受理人席位 ID：请说「派给 lead-01」或「转给 lead-02」"
     if action in _WARNING_CONTROL_ACTIONS and not args.get("warning_id"):
-        return "缺少预警编号（wrn_…）：编号在「预警发布」页点「详情」后，抽屉顶部的「预警标识」"
+        return "缺少预警编号（wrn_…）。请从「预警发布」详情复制编号，和操作一起发送。"
     if action == "warning.change_level" and not args.get("level"):
         return "缺少目标等级：请说「调整为 2 级」（1..4 级，1 级最高）"
     if action == "task.get" and not args.get("task_unit_id"):
-        return "缺少任务单元 ID（stu_…）：ID 在「预警发布」页「详情」里的「关联任务单元」表，也可以先查最近链路"
+        return "缺少任务编号（stu_…）。请先查「最近任务」，再发送编号查看详情。"
     required = _L4_REQUIRED.get(action)
     if required:
         missing = [key for key in required if args.get(key) in (None, "")]

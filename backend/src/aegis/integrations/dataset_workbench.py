@@ -75,6 +75,15 @@ class DatasetWorkbench:
     def ready(self) -> bool:
         return not self.unavailable
 
+    def status(self) -> dict[str, object]:
+        """检索端口报告可用性。各数据集是否实际建好索引仍以版本台账为准。"""
+        return {
+            "backend": "pgvector",
+            "ready": self.ready and self.embedder is not None,
+            "model_id": getattr(self.embedder, "model_id", None),
+            "reason": self.unavailable or ("未装配向量模型" if self.embedder is None else ""),
+        }
+
     async def open(self) -> None:
         self.assets = await asyncio.to_thread(catalog, self.root)
         if self._store is None:
@@ -699,6 +708,25 @@ class DatasetWorkbench:
                 trace,
             )
         return {"items": [dict(row) for row in rows[:limit]], "next_before": rows[limit - 1]["id"] if len(rows) > limit else None}
+
+    async def station_references(self, *, region: str | None, limit: int) -> list[dict[str, Any]]:
+        """仅供查阅已启用的代理点档案，不能混入现场站点清单或实时观测。"""
+        if not self.ready:
+            return []
+        async with self._require_pool() as conn:
+            records = await conn.fetch(
+                """SELECT r.record_id, r.version, r.region_code, r.record #>> '{original,name_zh}' AS name_zh
+                   FROM dataset_active a JOIN dataset_records r USING (dataset_id, version)
+                   JOIN dataset_versions v USING (dataset_id, version)
+                   WHERE r.dataset_id = 'stations' AND ($1::text IS NULL OR r.region_code = $1)
+                     AND (NOT v.research_only OR $2) AND r.record->>'quality' = 'ok'
+                     AND r.record_id LIKE 'PR-%'
+                   ORDER BY r.record_id LIMIT $3""",
+                region,
+                self.research,
+                min(limit, 200),
+            )
+        return [dict(row) for row in records]
 
     async def records(
         self,

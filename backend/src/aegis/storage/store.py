@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 import math
 from collections import deque
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, Generic, Protocol, TypeVar, runtime_checkable
@@ -19,6 +19,7 @@ from aegis.domain.alert import ACTIONABLE_STATUSES, OPEN_STATUSES
 from aegis.domain.chain import ChainResult
 from aegis.domain.messages import StandardizedTaskUnit, TelemetryReading, WarningRecord, parse_iso
 from aegis.domain.operator import Operator
+from aegis.domain.overview_source import overview_source
 from aegis.domain.provenance import is_field_observation_source
 from aegis.domain.site import SiteProfile
 from aegis.domain.task import ACKABLE_STATUSES, CLAIMABLE_STATUSES, OPEN_TASK_STATUSES
@@ -34,6 +35,8 @@ class WarningFilter:
     risk_level: int | None = None
     channel: str | None = None
     search: str = ""
+    released: bool | None = None
+    status: str | None = None
 
 
 class BoundedCollection(Generic[T]):
@@ -150,6 +153,7 @@ class TelemetryStore:
         since: datetime | str | None = None,
         until: datetime | str | None = None,
         limit: int = 500,
+        field_only: bool = False,
     ) -> list[TelemetryReading]:
         if limit <= 0:
             raise ValueError("limit 必须为正")
@@ -159,6 +163,8 @@ class TelemetryStore:
         candidates = self._by_region.get(region_code, ()) if region_code else self._collection.snapshot()
         rows = []
         for reading in candidates:
+            if field_only and not is_field_observation_source(reading.source):
+                continue
             if station_id and reading.station_id != station_id:
                 continue
             if metric and reading.metric != metric:
@@ -678,6 +684,9 @@ class AlertStore:
         row = self._rows.get(alert_id)
         return None if row is None else self._public(row)
 
+    def is_drill(self, warning_id: str) -> bool:
+        return bool(self._rows.get(self._by_warning.get(warning_id, ""), {}).get("drill"))
+
     async def list_alerts(
         self,
         *,
@@ -701,16 +710,15 @@ class AlertStore:
         return [self._public(row) for row in rows[:capped]]
 
     async def urgent_alert_counts(self, *, as_of: datetime) -> tuple[int, int]:
-        urgent = 0
-        drill = 0
-        for row in self._rows.values():
-            if row["level"] > 2 or row["status"] not in ACTIONABLE_STATUSES:
-                continue
-            if row["snooze_until"] is not None and row["snooze_until"] > as_of:
-                continue
-            urgent += 1
-            drill += row["drill"]
-        return urgent, drill
+        rows = self.urgent_rows(as_of)
+        return len(rows), sum(row["drill"] for row in rows)
+
+    def urgent_rows(self, as_of: datetime) -> list[dict[str, Any]]:
+        return [
+            row
+            for row in self._rows.values()
+            if row["level"] <= 2 and row["status"] in ACTIONABLE_STATUSES and (row["snooze_until"] is None or row["snooze_until"] <= as_of)
+        ]
 
     async def ack_alert(self, alert_id: str, operator_id: str) -> dict[str, Any] | None:
         row = self._rows.get(alert_id)
@@ -1225,10 +1233,47 @@ class PlatformStore:
         return await self.alerts.get_alert(alert_id)
 
     async def list_alerts(self, **kwargs: Any) -> list[dict[str, Any]]:
-        return await self.alerts.list_alerts(**kwargs)
+        # 与持久化模式的 LEFT JOIN 一致。广播到达时可能还没有预警，查询时再取最新标题。
+        rows = await self.alerts.list_alerts(**kwargs)
+        for row in rows:
+            warning = self.warnings.get(row["warning_id"])
+            row["title"] = warning.title_zh if warning else ""
+            row["hazard_type"] = warning.hazard_type if warning else ""
+        return rows
 
     async def urgent_alert_counts(self, *, as_of: datetime) -> tuple[int, int]:
         return await self.alerts.urgent_alert_counts(as_of=as_of)
+
+    async def overview_urgent_alerts(self, as_of: datetime) -> AsyncGenerator[dict[str, Any], None]:
+        ordered = sorted(self.alerts.urgent_rows(as_of), key=lambda row: (row["created_at"], row["alert_id"]), reverse=True)
+        for row in ordered:
+            warning = self.warnings.get(row["warning_id"])
+            chain = self.get_chain(warning.trace_id) if warning else None
+            if chain and warning and chain.get("event_id") != warning.event_id:
+                chain = None
+            notes = (chain or {}).get("stage_notes") or {}
+            yield {
+                "warning_id": row["warning_id"],
+                "title": warning.title_zh if warning else "",
+                "region_code": row["region_code"],
+                "level": row["level"],
+                "status": row["status"],
+                "created_at": row["created_at"],
+                "source": overview_source(
+                    (chain or {}).get("risk"),
+                    drill=row["drill"] or bool(notes.get("data.drill")),
+                    replay=bool(notes.get("data.replay")),
+                ),
+            }
+
+    async def overview_chains(self, traces: list[str]) -> dict[tuple[str, str], dict[str, Any]]:
+        rows: dict[tuple[str, str], dict[str, Any]] = {}
+        for trace in traces:
+            chain = self.get_chain(trace)
+            if chain and chain["trace_id"] == trace:
+                chain["drill"] = self.alerts.is_drill(chain.get("warning_id") or "")
+                rows[(trace, chain["event_id"])] = chain
+        return rows
 
     async def ack_alert(self, alert_id: str, operator_id: str) -> dict[str, Any] | None:
         return await self.alerts.ack_alert(alert_id, operator_id)
@@ -1312,20 +1357,15 @@ class PlatformStore:
             verdict = chain.verdict
             if verdict is None or chain.stage_notes.get("data.replay") or (region_code and verdict.region_code != region_code):
                 continue
-            provenance = verdict.data_provenance
-            if (
-                chain.stage_notes.get("data.drill")
-                or provenance.is_mock
-                or provenance.data_kind in {"mock", "demo"}
-                or verdict.assessed_by.startswith("assess.mock")
-            ):
-                scope = "drill"
-            else:
-                scope = "field" if provenance.data_kind in {"observed", "derived", "reported"} else "unverified"
+            risk = verdict.as_payload()
+            drill = bool(chain.stage_notes.get("data.drill")) or bool(chain.warning and self.alerts.is_drill(chain.warning.warning_id))
+            scope = overview_source(risk, drill=drill)
+            if scope == "replay":
+                continue
             if len(scopes[scope]) < limit:
                 scopes[scope].append(
                     {
-                        "risk": verdict.as_payload(),
+                        "risk": risk,
                         "scope": scope,
                         "trace_id": chain.trace_id,
                         "warning_id": chain.warning.warning_id if chain.warning else None,
@@ -1345,6 +1385,8 @@ class PlatformStore:
             and (filters.hazard_type is None or filters.hazard_type == row.hazard_type)
             and (filters.risk_level is None or filters.risk_level == int(row.risk_level))
             and (filters.channel is None or filters.channel in row.channels)
+            and (filters.released is None or bool(row.released_at) is filters.released)
+            and (filters.status is None or row.status == filters.status)
             and any(term in field.lower() for field in (row.warning_id, row.title_zh, str(row.hazard_type), *row.region_codes))
         ]
         matches.sort(key=lambda row: (parse_iso(row.generated_at), row.warning_id), reverse=True)
@@ -1384,6 +1426,7 @@ class TelemetryPort(Protocol):
         since: datetime | str | None = None,
         until: datetime | str | None = None,
         limit: int = 500,
+        field_only: bool = False,
     ) -> list[TelemetryReading]: ...
 
     def overview_readings(
@@ -1454,6 +1497,10 @@ class StoreProtocol(Protocol):
     async def record_chain(self, result: ChainResult) -> None: ...
 
     async def recent_risks(self, *, region_code: str | None, limit: int) -> list[dict[str, Any]]: ...
+
+    def overview_urgent_alerts(self, as_of: datetime) -> AsyncGenerator[dict[str, Any], None]: ...
+
+    async def overview_chains(self, traces: list[str]) -> dict[tuple[str, str], dict[str, Any]]: ...
 
     async def search_warnings(self, filters: WarningFilter, *, limit: int, offset: int) -> tuple[list[WarningRecord], int]: ...
 

@@ -10,8 +10,8 @@
   调用方不感知介质差别。
 
 `intent`/`result` 只是行的构造器，真正落库走两条路：伴随迁移的行作为 `audit=` 参数传给
-`create_action` / `mark_action_executed` / `mark_action_failed`；独立行（越权、直接执行的
-写动作）经 `write()`。幂等重放不补审计行——重复提交不是新意图。
+`create_action` / `mark_action_executed` / `mark_action_failed`。独立的越权记录经 `write()`。
+幂等重放不补审计行。
 """
 
 from __future__ import annotations
@@ -51,7 +51,7 @@ class AuditTrail:
         return self._repo is not None
 
     def new_action_id(self) -> str:
-        """直接执行的写动作没有 `control_actions` 行，审计行自己生成关联键（intent/result 共用）。"""
+        """生成动作台账与 intent、result 两条审计共用的关联键。"""
         return f"act_{secrets.token_hex(8)}"
 
     def intent(

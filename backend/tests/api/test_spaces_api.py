@@ -22,6 +22,7 @@ from aegis.api.app import create_app
 from aegis.config import Settings
 from aegis.container import PlatformContainer, create_container
 from aegis.domain.chain import ChainResult
+from aegis.domain.messages import WarningRecord
 from aegis.domain.operator import Operator
 from aegis.services.operators import OperatorService
 
@@ -121,7 +122,33 @@ async def test_空间详情给任务参与人与计数(container: PlatformContai
         assert body["space"]["space_id"] == WRN
         assert {task["task_id"] for task in body["tasks"]} == {STU_A, STU_B}
         assert body["participants"] == [] and body["status_counts"] == {"pending": 2}
+        assert body["warning"] is None
         assert (await client.get("/api/v1/spaces/wrn_missing000001")).status_code == 404
+
+
+async def test_按预警直读列表以外的处置空间并附上标题区划与发布时刻(container: PlatformContainer) -> None:
+    other = "wrn_other012345"
+    warning = WarningRecord(
+        warning_id=WRN,
+        event_id="evt_space0123456",
+        trace_id="trc_space0123456",
+        hazard_type="debris_flow",
+        region_codes=["540121"],
+        risk_level=2,
+        title_zh="归档沟道预警",
+        body_zh="预警正文",
+        released_at="2026-11-21T09:23:56Z",
+    )
+    await container.store.warnings.put(warning)
+    await _seed(container, other, "stu_other00000001")
+    async with _client(container) as client:
+        recent = (await client.get("/api/v1/spaces?limit=1")).json()
+        outside = other if recent["items"][0]["space_id"] == WRN else WRN
+        assert (await client.get(f"/api/v1/spaces/{outside}")).json()["space"]["warning_id"] == outside
+        context = (await client.get(f"/api/v1/spaces/{WRN}")).json()["warning"]
+        assert context["title"] == warning.title_zh and context["region_codes"] == ["540121"]
+        assert context["risk_level"] == 2 and context["released_at"] == warning.released_at
+        assert "body_zh" not in context
 
 
 async def test_写动作必须带席位且角色要够(container: PlatformContainer) -> None:

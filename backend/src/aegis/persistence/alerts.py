@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
 from datetime import datetime
 from typing import Any
 
@@ -144,6 +145,24 @@ async def urgent_alert_counts(pool: Any, *, as_of: datetime) -> tuple[int, int]:
         as_of,
     )
     return int(row["urgent"]), int(row["drill"])
+
+
+async def overview_urgent_rows(conn: Any, as_of: datetime) -> AsyncIterator[Any]:
+    cursor = conn.cursor(
+        f"""
+        SELECT a.warning_id, a.drill, a.level, a.region_code, a.status, a.created_at, w.title_zh, c.risk,
+               c.stages @> '[{{"note":"历史预警草稿，未发布"}}]'::jsonb AS replay
+        FROM assistant_alerts a
+        LEFT JOIN warnings w USING (warning_id)
+        LEFT JOIN chain_runs c ON c.trace_id = w.trace_id AND c.event_id = w.event_id
+        WHERE a.status IN {_ACTIONABLE} AND a.level <= 2
+          AND (a.snooze_until IS NULL OR a.snooze_until <= $1)
+        ORDER BY a.created_at DESC, a.alert_id DESC
+        """,
+        as_of,
+    )
+    async for row in cursor:
+        yield row
 
 
 async def ack_alert(pool: Any, alert_id: str, operator_id: str) -> dict[str, Any] | None:

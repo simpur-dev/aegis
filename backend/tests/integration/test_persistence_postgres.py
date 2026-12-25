@@ -26,6 +26,7 @@ import pytest
 from aegis.domain.chain import ChainResult, StageResult
 from aegis.domain.enums import HazardType, OwnerRole, RiskLevel, TaskType
 from aegis.domain.messages import (
+    DeliveryAttempt,
     FallbackMode,
     FallbackPolicy,
     StandardizedTaskUnit,
@@ -38,6 +39,8 @@ from aegis.domain.provenance import DataProvenance
 from aegis.domain.site import SiteAttribute, SiteProfile
 from aegis.persistence.errors import ConnectionFailedError, QueryFailedError, VectorEmbeddingError
 from aegis.persistence.postgres import PostgresStore
+from aegis.services.assistant.actions.query import ChainExplain, ChainList, TaskGet, WarningExplain, WarningList
+from aegis.services.assistant.base import ActionContext, ResolvedTargets
 from aegis.storage.store import AuditRecord
 
 asyncpg = pytest.importorskip("asyncpg", reason="真库档需要 asyncpg 驱动")
@@ -202,6 +205,53 @@ class TestReadModelBackfill:
 
     async def test_backfill_zero_limit_is_noop(self, store: PostgresStore) -> None:
         assert await store.backfill_read_model(limit=0) == {"warnings": 0, "tasks": 0}
+
+    async def test_assistant_after_restart_finds_archived_evidence_and_keeps_drill_scope(self, store: PostgresStore) -> None:
+        first = _warning("evt_0123456789ab", "trc_0123456789abcdef")
+        first.generated_at = "2024-01-01T00:00:00.000Z"
+        first.released_at = first.generated_at
+        first.deliveries = [DeliveryAttempt(channel="sms", status="delivered", audience_count=1)]
+        task = _task("0123456789ab")
+        run = ChainResult(trace_id=first.trace_id, event_id=first.event_id, warning=first, task_units=[task])
+        run.stages.append(StageResult("assess", "agent", True, 0.0, "已研判"))
+        await store.record_chain(run)
+        second = _warning("evt_abcde0123456", "trc_abcdef0123456789")
+        await store.warnings.put(second)
+        await store.flush()
+        await store.raise_alert(
+            alert_id=f"alt_{secrets.token_hex(8)}", warning_id=first.warning_id, level=2, region_code="540102", drill=True
+        )
+        fresh = PostgresStore(dsn=DSN)
+        await fresh.connect()
+        ctx = ActionContext(session_id="query-restart")
+        try:
+            assert fresh.get_chain(first.trace_id) is None
+            for action, params in [
+                (ChainList(fresh.chains, fresh), {"limit": 2}),
+                (WarningList(fresh.warnings, fresh), {"released": True, "status": "delivered"}),
+            ]:
+                result = await action.execute(ResolvedTargets(), action.spec.params(**params), ctx)
+                assert result.data["items"][0]["warning_id"] == first.warning_id
+                assert result.data["items"][0]["scope"] == "drill"
+                assert not {"deliveries", "body_zh", "audience_copies"} & result.data["items"][0].keys()
+                assert result.data["count"] == 1 and "演练" in result.summary
+            explanation = WarningExplain(fresh.warnings, fresh)
+            facts = await explanation.execute(ResolvedTargets(), explanation.spec.params(warning_id=first.warning_id), ctx)
+            assert "演练" in facts.data["brief"]
+            assert facts.data["evidence"]["stages"][0]["latency_ms"] == 0
+            assert facts.data["evidence"]["receipts"][0]["status"] == "delivered"
+            find_task = TaskGet(fresh.tasks, fresh)
+            unit = await find_task.execute(ResolvedTargets(), find_task.spec.params(task_unit_id=task.task_unit_id), ctx)
+            assert unit.data["task"]["objective"] == task.objective and unit.data["task"]["scope"] == "drill"
+            explain = ChainExplain(fresh)
+            by_event = await explain.execute(ResolvedTargets(), explain.spec.params(event_id=first.event_id), ctx)
+            assert by_event.data["trace_id"] == first.trace_id
+            assert by_event.data["warning_id"] == first.warning_id
+            await fresh.backfill_read_model()
+            assert fresh.warnings.list(limit=1)[0].warning_id == second.warning_id
+            assert fresh.warnings.list(limit=1, status="delivered")[0].warning_id == first.warning_id
+        finally:
+            await fresh.close()
 
 
 class TestAlertPersistence:

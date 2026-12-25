@@ -14,7 +14,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
-import secrets
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -107,22 +106,20 @@ class Executor:
         # 审计（第 8 步）：与动作台账同一个 repo——audit_ops 与 control_actions 同库同事务才有意义
         self._audit = AuditTrail(repo)
 
-    async def run(self, action: Action, raw: dict[str, Any], ctx: ActionContext) -> ExecutionOutcome:
+    async def run(
+        self,
+        action: Action,
+        raw: dict[str, Any],
+        ctx: ActionContext,
+        *,
+        via_chat: bool = False,
+    ) -> ExecutionOutcome:
         started = time.perf_counter()
         try:
+            # 席位和角色先于业务查询。无权执行时也不应泄露对象是否存在。
+            self._authorize(action, ctx)
             params = self._parse(action, raw)
             targets = await action.resolve(params, ctx)
-        except ActionError as exc:
-            # 参数不合法 / 目标不存在与越权同罪：也要留审计行（§9"失败：intent + result
-            # 两行"）——此前这两个失败在 try 之外直接抛，audit_ops 零行，"想干什么但
-            # 没干成"最该记的事件完全不可见（对照 resume() 的同类处理）。
-            if action.spec.writes:
-                await self._audit.write(
-                    self._audit.rejected(action_id=None, action=action, operator=ctx.operator, error=exc, utterance=ctx.utterance)
-                )
-            raise
-        try:
-            self._authorize(action, ctx)
             # 批量上限与熔断都在提案/确认之前判，且放在 try 内：写动作被这两条拦下也要留审计行
             self._enforce_targets(action, targets)
             self._ensure_closed(action, ctx)
@@ -133,13 +130,11 @@ class Executor:
                     self._audit.rejected(action_id=None, action=action, operator=ctx.operator, error=exc, utterance=ctx.utterance)
                 )
             raise
-        preview: ImpactPreview | None = None
-        if action.spec.needs_confirm and not ctx.approved:
-            # preview 只服务确认卡：无确认闸的直执行写动作（task.claim/notify.lead…）
-            # 此前也白跑一次 preview（task_control 里是一次 collab 往返），结果无人读。
+        # 自然语言有歧义，连认领任务、单发通知也要先展示目标再确认。
+        # 结构化调用者已显式选定动作和参数，继续使用注册表策略。
+        if (via_chat and action.spec.writes) or (action.spec.needs_confirm and not ctx.approved):
             preview = await action.preview(targets, params, ctx) if action.spec.previewable else ImpactPreview(targets=targets.items)
             return await self._gate(action, params, targets, preview, ctx, started)
-        preview = None
         if action.spec.writes:
             # 无确认闸的写动作（认领/回执/关闭/单发通知）也要过审计闸：没有台账就不执行，
             # 不存在"跑了但没记"的路径——这比 gated 动作的 require_repo 更进一步。
@@ -150,7 +145,6 @@ class Executor:
             action=action.spec.name,
             status="executed",
             targets=targets,
-            preview=preview,
             result=result,
             latency_ms=(time.perf_counter() - started) * 1000.0,
         )
@@ -173,22 +167,22 @@ class Executor:
         （proposed→executing，自动确认非人工闸）→ 执行 → mark_executed——
         幂等命中 create_action 直接 replayed=True，不执行。"""
         repo = self._require_repo()
-        audit_id = self._audit.new_action_id()
-        action_id = f"act_{secrets.token_hex(8)}"
+        action_id = self._audit.new_action_id()
+        arguments = params.model_dump(mode="json")
         record, replayed = await repo.create_action(
             action_id=action_id,
             operator_id=(ctx.operator.operator_id if ctx.operator else "unknown"),
             action=action.spec.name,
             space_id=ctx.space_id,
             utterance=ctx.utterance[:500],
-            resolved_args=params.model_dump(mode="json"),
+            resolved_args=arguments,
             impact_scope={},
             expires_in_seconds=3600,
             idempotency_key=ctx.idempotency_key,
             # intent 审计行与动作行同事务（对照 _gate 同构）：幂等重放时台账丢弃该行，
             # 不会出现"重放一遍多一行无配对 result 的 intent"破坏 §9 两行口径。
             audit=self._audit.intent(
-                action_id=audit_id,
+                action_id=action_id,
                 action=action,
                 params=params,
                 targets=targets,
@@ -196,10 +190,17 @@ class Executor:
             ),
         )
         if replayed:
+            self._check_replay(record, action, ctx, arguments)
+            if record["status"] != "executed":
+                raise ActionError("E_ACTION_CONFLICT", "原操作未成功完成，请查询动作状态。", detail={"action_id": record["action_id"]})
+            data = dict(record.get("result") or {})
+            summary = str(data.pop("summary", ""))
             return ExecutionOutcome(
                 action=action.spec.name,
-                status="replayed",
-                action_id=record.get("action_id"),
+                status="executed",
+                action_id=record["action_id"],
+                result=ActionResult(data=data, summary=summary),
+                replayed=True,
                 targets=targets,
                 latency_ms=(time.perf_counter() - started) * 1000.0,
             )
@@ -207,46 +208,7 @@ class Executor:
         if await repo.confirm_action(action_id) is None:
             raise ActionError("E_ACTION_CONFLICT", "动作台账状态不允许执行（已处置或过期）")
 
-        async def _execute_and_finalize() -> ActionResult:
-            """执行 + 台账/审计收尾整体作为一个单元被 shield：断连取消的是"等答案的人"，
-            本体与收尾（mark_executed/failed + result 审计行）必然落定——只 shield 执行
-            本体会让收尾留在可被取消的外层（台账停在 executing、审计与事实背离）。"""
-            try:
-                result = await self._execute(action, targets, params, ctx)
-            except ActionError as exc:
-                await repo.mark_action_failed(action_id, {"code": exc.code, "message": exc.message[:200]})
-                await self._audit.write(
-                    self._audit.result(
-                        action_id=audit_id,
-                        action=action,
-                        params=params,
-                        targets=targets,
-                        ctx=ctx,
-                        after={"rejected": exc.code, "message": exc.message[:200]},
-                    )
-                )
-                raise
-            await repo.mark_action_executed(action_id, {"summary": result.summary, **result.data})
-            await self._audit.write(
-                self._audit.result(
-                    action_id=audit_id,
-                    action=action,
-                    params=params,
-                    targets=targets,
-                    ctx=ctx,
-                    after={"summary": result.summary, **result.data},
-                )
-            )
-            return result
-
-        result = await self._shielded(_execute_and_finalize())
-        return ExecutionOutcome(
-            action=action.spec.name,
-            status="executed",
-            targets=targets,
-            result=result,
-            latency_ms=(time.perf_counter() - started) * 1000.0,
-        )
+        return await self._finish_write(action, params, targets, ctx, action_id, started)
 
     async def resume(self, action: Action, ctx: ActionContext, action_id: str, *, preconfirmed: bool = False) -> ExecutionOutcome:
         """确认后的执行：先把参数/权限/目标核对完，再原子迁移 `proposed → executing`。
@@ -279,6 +241,7 @@ class Executor:
             self._ensure_closed(action, ctx)
             targets = await action.resolve(params, ctx)
             self._enforce_targets(action, targets)
+            self._check_preview_targets(record, targets)
         except ActionError as exc:
             # 越权/参数/目标失败也要留痕：有台账时 intent 行已随提案落库，这里补一行 rejected 凑成对。
             await self._audit.write(
@@ -301,9 +264,20 @@ class Executor:
         if not preconfirmed and await repo.confirm_action(action_id) is None:
             raise ActionError("E_ACTION_CONFLICT", "动作已被处置、已过期或不存在，本次确认没有生效")
 
-        # 执行 + 台账/审计收尾整体 shield（与 _run_audited 的 _execute_and_finalize 同构）：
-        # 只 shield 执行本体会把收尾留在可被取消的外层——断连时动作跑完了，台账停在
-        # executing、result 审计行丢失（审计与事实背离）。
+        return await self._finish_write(action, params, targets, ctx, action_id, started)
+
+    async def _finish_write(
+        self,
+        action: Action,
+        params: Any,
+        targets: ResolvedTargets,
+        ctx: ActionContext,
+        action_id: str,
+        started: float,
+    ) -> ExecutionOutcome:
+        """确认和直调共用同一事务写回结果与审计。断连不取消已确认的操作或收尾。"""
+        repo = self._require_repo()
+
         async def _execute_and_finalize() -> ActionResult:
             try:
                 result = await self._execute(action, targets, params, ctx)
@@ -335,10 +309,7 @@ class Executor:
             )
             return result
 
-        async def _whole() -> ActionResult:
-            return await _execute_and_finalize()
-
-        result = await self._shielded(_whole())
+        result = await self._shielded(_execute_and_finalize())
         return ExecutionOutcome(
             action=action.spec.name,
             status="executed",
@@ -361,7 +332,7 @@ class Executor:
         operator = ctx.operator
         if operator is None:
             raise ActionError("E_OPERATOR_REQUIRED", f"「{action.spec.title}」需要有效席位（X-Aegis-Operator）")
-        action_id = f"act_{secrets.token_hex(8)}"
+        action_id = self._audit.new_action_id()
         arguments = params.model_dump(mode="json")
         record, replayed = await repo.create_action(
             action_id=action_id,
@@ -385,15 +356,10 @@ class Executor:
         )
         expires_in = self._ttl
         if replayed:
-            if (record["operator_id"], record["action"], record.get("space_id"), record["resolved_args"]) != (
-                operator.operator_id,
-                action.spec.name,
-                ctx.space_id,
-                arguments,
-            ):
-                raise ActionError("E_ACTION_CONFLICT", "请求标识已用于另一项提案")
+            self._check_replay(record, action, ctx, arguments)
             if record["status"] != "proposed":
                 raise ActionError("E_ACTION_CONFLICT", "这项提案已经处理，请在动作台账查看结果")
+            self._check_preview_targets(record, targets)
             if (expires_at := record.get("expires_at")) is not None:
                 expires_in = math.ceil((parse_iso(expires_at) - utc_now()).total_seconds())
                 if expires_in <= 0:
@@ -411,6 +377,23 @@ class Executor:
             reviews=tuple(record.get("reviewers") or ()),
         )
 
+    @staticmethod
+    def _check_replay(record: dict[str, Any], action: Action, ctx: ActionContext, arguments: dict[str, Any]) -> None:
+        if ctx.operator is None or (record["operator_id"], record["action"], record.get("space_id"), record["resolved_args"]) != (
+            ctx.operator.operator_id,
+            action.spec.name,
+            ctx.space_id,
+            arguments,
+        ):
+            raise ActionError("E_ACTION_CONFLICT", "请求标识已用于另一项操作，请重新提交。")
+
+    @staticmethod
+    def _check_preview_targets(record: dict[str, Any], targets: ResolvedTargets) -> None:
+        """例如值班长换岗后，不能向与提案预览不同的席位发送通知。"""
+        preview = (record.get("impact_scope") or {}).get("targets")
+        if preview and tuple(item["id"] for item in preview) != targets.ids:
+            raise ActionError("E_TARGET_AMBIGUOUS", "处置对象与提案预览不一致，请取消原提案，重新核对后提交。")
+
     def _require_repo(self) -> SupportsControlActions:
         if self._repo is None:
             raise ActionError(
@@ -427,7 +410,7 @@ class Executor:
             raise ActionError(
                 "E_ACTION_PARAM_INVALID",
                 f"「{action.spec.title}」参数不合法",
-                detail={"errors": exc.errors(include_url=False)[:6]},
+                detail={"errors": exc.errors(include_url=False, include_context=False, include_input=False)[:6]},
             ) from exc
 
     @staticmethod
@@ -436,10 +419,12 @@ class Executor:
         if spec.allows(ctx.operator.role if ctx.operator else None):
             return
         if ctx.operator is None:
-            raise ActionError("E_OPERATOR_REQUIRED", f"「{spec.title}」需要有效席位（X-Aegis-Operator）")
+            raise ActionError("E_OPERATOR_REQUIRED", f"请先选择值班席位，再使用「{spec.title}」。")
+        roles = {"duty": "值班员", "lead": "值班长", "admin": "管理员"}
         raise ActionError(
             "E_ACTION_NOT_ALLOWED",
-            f"「{spec.title}」需要 {spec.required_role.value} 及以上角色，当前是 {ctx.operator.role.value}",
+            f"当前席位是{roles[ctx.operator.role.value]}。"
+            f"「{spec.title}」需要{roles[spec.required_role.value]}（{spec.required_role.value}）或更高权限。",
         )
 
     @staticmethod
@@ -490,7 +475,7 @@ class Executor:
             log.exception("动作执行非预期异常 action=%s", action.spec.name)
             raise ActionError(
                 "E_ACTION_EXECUTION_FAILED",
-                f"{type(exc).__name__}: {str(exc)[:200]}",
+                f"「{action.spec.title}」处理失败，请稍后重试。",
             ) from exc
         self._breaker.record_success(breaker_key)
         return result

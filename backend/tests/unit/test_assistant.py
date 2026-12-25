@@ -17,9 +17,12 @@ import pytest
 from pydantic import BaseModel, ConfigDict
 
 from aegis.config import Settings
+from aegis.domain.messages import WarningRecord
 from aegis.domain.operator import Operator, OperatorRole
 from aegis.services.assistant import ActionDomain, ActionRegistry, AssistantService
+from aegis.services.assistant.actions.action_status import ActionStatus
 from aegis.services.assistant.actions.control import DrillStart, ReportSubmit
+from aegis.services.assistant.actions.notify import NotifyLead
 from aegis.services.assistant.actions.query import (
     AgentList,
     ChainExplain,
@@ -35,7 +38,38 @@ from aegis.services.assistant.actions.query import (
 )
 from aegis.services.assistant.base import Action, ActionContext, ActionError, ActionResult, ActionSpec
 from aegis.services.assistant.intent import IntentClassifier, out_of_scope_action
+from aegis.services.assistant.narrate import evidence_brief, narrate_chain
 from aegis.storage.store import PlatformStore
+
+
+def test_研判分歧和规则证据仅取自台账并保留原始精度() -> None:
+    disagreement = "因子引擎与主研判分歧：主研判 1 级、因子引擎 3 级，留待人工复核"
+    ref = "RG-540121-01:rain_10min=60.460>=30.0"
+    chain = {
+        "degradations": [disagreement],
+        "risk": {
+            "hazard_type": "debris_flow",
+            "rationale": "不从文字猜测 rain_10min=800",
+            "evidence_refs": [ref, ref, "site:unknown=36>0", "x:rain_10min=NaN>0", "x:air_temperature_c=-1.2<0"],
+        },
+        "stages": [{"name": "assess", "note": "双盲一致", "model_info": {"agent": "assess.real01", "prompt": "private"}}],
+    }
+    result = evidence_brief("演练记录", chain)
+    assert "2 项规则" in result["brief"] and "800" not in result["brief"] and "0 项异常" not in result["brief"]
+    evidence = result["evidence"]
+    assert evidence["reviews"] == [disagreement]
+    assert evidence["comparisons"][0] == {
+        "label": "10 分钟降雨",
+        "station": "RG-540121-01",
+        "metric": "rain_10min",
+        "value": "60.460",
+        "op": ">=",
+        "threshold": "30.0",
+    }
+    assert evidence["comparisons"][1]["value"] == "-1.2"
+    assert evidence["stages"][0]["agent"] == "assess.real01" and "private" not in str(evidence)
+    assert narrate_chain(chain).count(ref) == 1 and disagreement in narrate_chain(chain)
+
 
 WARNING_ROW: dict[str, Any] = {
     "warning_id": "wrn_0123456789abcdef0123",
@@ -1172,3 +1206,282 @@ async def test_解释预警后再省略追问_能承接该预警的灾种() -> N
 def _session_of(events: list[Any]) -> str | None:
     meta = next((event for event in events if event.type == "meta"), None)
     return None if meta is None else str(meta.data.get("session_id") or "")
+
+
+def _frame(events: list[Any], kind: str) -> dict[str, Any]:
+    return next(event.data for event in events if event.type == kind)
+
+
+async def test_列表序号到预警解读及预案跟进不会跨区或跨主题() -> None:
+    service = build_service()
+    first = await collect(service, "查询最近三条预警")
+    sid = _session_of(first)
+    invalid = await collect(service, "第二条呢", session_id=sid)
+    assert "上一轮有 1 条" in _frame(invalid, "answer")["text"]
+    explained = await collect(service, "解释第 1 条", session_id=sid)
+    assert _frame(explained, "result")["warning_id"] == WARNING_ROW["warning_id"]
+    plan = await collect(service, "这个怎么办", session_id=sid)
+    intent = _frame(plan, "intent")
+    assert intent["action"] == "plan.ask"
+    assert intent["args"]["hazard_type"] == "debris_flow"
+    assert intent["args"]["region_code"] == "540121"
+    other = await collect(service, "540221 该怎么办", session_id=sid)
+    assert _frame(other, "result")["hazard_type"] == "unknown"
+    await collect(service, "在线智能体有几个", session_id=sid)
+    stale = await collect(service, "解释这条预警", session_id=sid)
+    assert _frame(stale, "intent")["action"] is None
+    assert "缺少预警编号" in _frame(stale, "answer")["text"]
+
+
+async def test_已发布预警按台账排序并承接第二条覆盖的所选区划() -> None:
+    store = PlatformStore()
+    actions = [WarningList(store.warnings, store), WarningExplain(store.warnings, store), PlanAsk(None)]
+    service = build_service(registry=ActionRegistry(actions, domains={ActionDomain.WARNING, ActionDomain.QUERY}), store=store)
+    for i in (2, 4, 1, 3):
+        stamp = f"2026-10-03T0{i}:00:00.000Z"
+        row = WarningRecord.model_validate(
+            {
+                **WARNING_ROW,
+                "warning_id": f"wrn_abcdef{i}",
+                "event_id": f"evt_{i:012d}",
+                "trace_id": f"trc_{i:016d}",
+                "region_codes": ["540121", "540221"],
+                "hazard_type": "landslide" if i == 2 else "debris_flow",
+                "risk_level": 2 if i == 2 else 1,
+                "generated_at": stamp,
+                "released_at": stamp if i != 4 else None,
+                "deliveries": [],
+            }
+        )
+        await store.warnings.put(row)
+    first = await collect(service, "最近3条已发布预警", region_code="540221")
+    sid = _session_of(first)
+    rows = _frame(first, "result")["items"]
+    assert [row["warning_id"] for row in rows] == ["wrn_abcdef3", "wrn_abcdef2", "wrn_abcdef1"]
+    second = await collect(service, "解释第二条", session_id=sid)
+    assert _frame(second, "result")["warning_id"] == "wrn_abcdef2"
+    assert _frame(second, "result")["region_code"] == "540221"
+    other = await collect(service, "那第一条怎么办", session_id=sid)
+    assert "解释第一条" in _frame(other, "answer")["text"] and not any(e.type == "result" for e in other)
+    plan = await collect(service, "那该怎么办", region_code="540221", session_id=sid)
+    assert _frame(plan, "result")["hazard_type"] == "landslide"
+    assert _frame(plan, "intent")["args"]["region_code"] == "540221"
+    filtered = await collect(service, "540221 最近 3 条已发布橙色预警", session_id=sid)
+    assert [row["warning_id"] for row in _frame(filtered, "result")["items"]] == ["wrn_abcdef2"]
+    new_region = await collect(service, "那 540121 呢", session_id=sid)
+    assert _frame(new_region, "intent")["args"] == {"limit": 3, "region_code": "540121", "released": True, "risk_level": 2}
+
+
+@pytest.mark.parametrize(
+    ("query", "expected", "key"),
+    [("最近链路", "chain.explain", "trace_id"), ("最近任务", "task.get", "task_unit_id")],
+)
+async def test_按实际返回顺序追问链路和任务(query: str, expected: str, key: str) -> None:
+    service = build_service()
+    first = await collect(service, query)
+    ref = _frame(first, "result")["items"][0][key]
+    detail = await collect(service, "解释第一条", session_id=_session_of(first))
+    intent = _frame(detail, "intent")
+    assert intent["action"] == expected and intent["args"][key] == ref
+    assert not any(row.type == "proposal" for row in detail)
+
+
+async def test_历史画像补区划后可继续换区且切席位不沿用上下文() -> None:
+    service = build_service(history={"history_dominant_hazard": "泥石流"})
+    first = await collect(service, "查询历史画像")
+    sid = _session_of(first)
+    assert not _frame(first, "result")["found"]
+    for text, code in (("540121", "540121"), ("那 540221 呢", "540221")):
+        follow = await collect(service, text, session_id=sid)
+        assert _frame(follow, "result")["region_code"] == code
+    reset = await collect(service, "那 540321 呢", session_id=sid, operator=DUTY)
+    assert _frame(reset, "meta")["context_reset"]
+    assert not any(row.type == "result" for row in reset)
+
+
+async def test_换区查询保留数量和状态但不沿用前区编号() -> None:
+    service = build_service()
+    first = await collect(service, "540121 的最近 3 条已发布预警")
+    sid = _session_of(first)
+    other = await collect(service, "那 540221 呢", session_id=sid)
+    assert _frame(other, "intent")["args"] == {"region_code": "540221", "limit": 3, "released": True}
+    follow = await collect(service, "解释第一条", session_id=sid, region_code="540321")
+    assert not any(event.type == "result" for event in follow)
+
+
+async def test_连续追问保留原始排序并分别定位预警及链路(monkeypatch: pytest.MonkeyPatch) -> None:
+    service = build_service()
+    first = {"warning_id": "wrn_cc123456abcd", "trace_id": "trc_cc123456abcd1234"}
+    second = {"warning_id": "wrn_abcdef123456", "trace_id": "trc_0123456789abcdef"}
+
+    async def listing(*args: Any) -> ActionResult:
+        return ActionResult(data={"items": [first, second]})
+
+    async def details(_targets: Any, params: Any, _ctx: Any) -> ActionResult:
+        wanted = next(iter(params.model_dump(exclude_none=True).values()))
+        row = next(entry for entry in (first, second) if wanted in entry.values())
+        return ActionResult(data={**row, "found": True, "region_code": "540121"})
+
+    for name in ("warning.explain", "chain.explain"):
+        monkeypatch.setattr(service._registry.require(name), "execute", details)
+    monkeypatch.setattr(service._registry.require("warning.list"), "execute", listing)
+    sid = _session_of(await collect(service, "540121 最近两条预警"))
+    for msg, key, row in (
+        ("解释 wrn_cc123456abcd", "warning_id", first),
+        ("第二条呢", "warning_id", second),
+        ("它的处置链", "trace_id", second),
+        ("这条的执行状态", "trace_id", second),
+        ("它的预警", "warning_id", second),
+        ("第一条的处置链", "trace_id", first),
+    ):
+        result = await collect(service, msg, session_id=sid)
+        assert _frame(result, "intent")["args"] == {key: row[key]}, msg
+        assert not any(frame.type == "proposal" for frame in result)
+    await collect(service, "第二条", session_id=sid, region_code="540221")
+    stale = await collect(service, "第一条", session_id=sid)
+    assert not any(frame.type == "result" for frame in stale)
+
+
+async def test_当前提案不串到上轮告警且切区以后清除动作上下文() -> None:
+    store = PlatformStore()
+    reg = build_registry(Recorder())
+    registry = ActionRegistry([*reg.actions, ActionStatus(store)], domains={item.spec.domain for item in reg.actions})
+    service = build_service(registry=registry, store=store)
+    sid = _session_of(await collect(service, f"解释 {WARNING_ROW['warning_id']}", operator=DUTY))
+    row = await collect(service, "上报 沟道泥位抬升", session_id=sid, region_code="540121", operator=DUTY)
+    for msg in ("这条的执行状态", "它的执行状态"):
+        trace = await collect(service, msg, session_id=sid, region_code="540121", operator=DUTY)
+        assert _frame(trace, "result")["record"]["action_id"] == _frame(row, "proposal")["action_id"]
+    switched = await collect(service, "这条的执行状态", session_id=sid, region_code="540221", operator=DUTY)
+    assert _frame(switched, "intent")["action"] is None
+    assert len(await store.list_actions(limit=20)) == 1
+
+
+async def test_上报用法问答和分两轮补全区划均不直接提交() -> None:
+    rec = Recorder()
+    store = PlatformStore()
+    service = build_service(rec, store=store)
+    question = await collect(service, "上报流程是什么", operator=DUTY)
+    assert "现场现象" in _frame(question, "answer")["text"]
+    assert not any(row.type in {"proposal", "result"} for row in question)
+    sid = _session_of(question)
+    incomplete = await collect(service, "上报 540121", session_id=sid, operator=DUTY)
+    assert "补充" in _frame(incomplete, "answer")["text"]
+    prompt = await collect(service, "上报 沟道水位上升", session_id=sid, operator=DUTY)
+    assert "区划码" in _frame(prompt, "answer")["text"]
+    complete = await collect(service, "区划码 540121", session_id=sid, operator=DUTY)
+    proposal = _frame(complete, "proposal")
+    assert proposal["args"]["region_code"] == "540121" and proposal["summary"] == "提交人工上报：540121 · 沟道水位上升"
+    chat_confirm = await collect(service, "确认执行", session_id=sid, operator=DUTY)
+    assert "卡片" in _frame(chat_confirm, "answer")["text"]
+    assert not rec.calls
+    rows = await store.list_actions(limit=10)
+    assert len(rows) == 1 and rows[0]["status"] == "proposed"
+
+
+async def test_提案摘要核对现场描述和演练参数且并发重试不串改原话() -> None:
+    store = PlatformStore()
+    service = build_service(store=store)
+    message = "帮我上报：540121 沟道泥位抬升"
+    kwargs = {"operator": DUTY, "idempotency_key": "same_report_01"}
+    turns = await asyncio.gather(collect(service, message, **kwargs), collect(service, message, **kwargs))
+    proposals = [_frame(events, "proposal") for events in turns]
+    assert len({row["action_id"] for row in proposals}) == 1
+    assert {row["replayed"] for row in proposals} == {False, True}
+    for row in proposals:
+        assert row["summary"] == "提交人工上报：540121 · 沟道泥位抬升"
+        assert row["args"]["note"] == message
+    conflict = await collect(service, "帮我上报：540221 沟道泥位抬升", **kwargs)
+    assert _frame(conflict, "error")["code"] == "E_ACTION_CONFLICT"
+    assert len(await store.list_actions(limit=20)) == 1
+    drill = await collect(service, "发起一次演练", operator=DUTY)
+    assert _frame(drill, "proposal")["summary"] == "发起一次演练：雨强激增 · 2 轮"
+
+
+async def test_携带阶段证据的解释直接保留原始来源和耗时(monkeypatch: pytest.MonkeyPatch) -> None:
+    model = FakeLlm(polish="全部成功")
+    service = build_service(llm=model)
+    action = service._registry.require("chain.explain")
+    facts = "演练记录 · 感知 0 ms，研判失败"
+
+    async def read(*_args: Any) -> ActionResult:
+        return ActionResult(data={"found": True, "evidence": [{"latency_ms": 0}]}, summary=facts)
+
+    monkeypatch.setattr(action, "execute", read)
+    events = await collect(service, f"解释链路 {CHAIN_ROW['trace_id']}")
+    assert _frame(events, "answer")["text"] == facts
+    assert not model.chat_calls
+
+
+async def test_只读短摘要和缺参提示不等待模型_不因模型建议产生写动作() -> None:
+    model = FakeLlm(action="drill.start")
+    store = PlatformStore()
+    service = build_service(llm=model, store=store)
+    for query in ("你好", "最近 3 条预警", "在线智能体", "查看任务", "解释 wrn_…", "帮我上报泥石流", "不要发起演练"):
+        events = await collect(service, query, operator=DUTY)
+        assert not any(row.type in {"proposal", "error"} for row in events)
+        assert len(_frame(events, "answer")["text"]) < 140
+    assert model.chat_calls == model.json_calls == 0
+    ambiguous = await collect(service, "看看还有什么可做的", operator=DUTY)
+    assert model.json_calls == 1
+    assert _frame(ambiguous, "intent")["action"] is None
+    assert not await store.list_actions(limit=20)
+
+
+async def test_模型异常结构和超时均降级到可操作示例(monkeypatch: pytest.MonkeyPatch) -> None:
+    from aegis.services.assistant import intent
+
+    class Unavailable(FakeLlm):
+        async def chat_json(self, messages: list[dict[str, str]], **kwargs: Any) -> Any:
+            self.json_calls += 1
+            if self.json_calls > 1:
+                await asyncio.sleep(10)
+            return ["非对象"]
+
+    monkeypatch.setattr(intent, "_CLASSIFY_TIMEOUT_SECONDS", 0.02)
+    llm = Unavailable()
+    service = build_service(llm=llm)
+    for _ in range(2):
+        events = await asyncio.wait_for(collect(service, "帮我看看别的"), timeout=1)
+        assert "可以做的事" in _frame(events, "answer")["text"]
+        assert events[-1].type == "done"
+    assert llm.json_calls == 2
+
+
+async def test_润色不能删掉演练来源或改写耗时和失败状态() -> None:
+    facts = "演练记录 · 来源待核实\n研判 · 智能体 · 10 ms · 失败"
+    for changed in ("研判 · 智能体 · 10 ms · 失败", "演练记录 · 来源待核实\n研判 · 10 ms · 成功", "演练记录 · 来源待核实"):
+        service = build_service(llm=FakeLlm(polish=changed))
+        assert await service._polish(facts, None) == facts
+
+
+async def test_聊天单发通知先提案且确认时值班长变化不会误发() -> None:
+    from unittest.mock import AsyncMock
+
+    notifier = AsyncMock()
+    notifier.lead_ids.return_value = [LEAD.operator_id]
+    notifier.notify.return_value = {"recipient": LEAD.operator_id}
+    registry = ActionRegistry([NotifyLead(notifier)], domains={ActionDomain.NOTIFY})
+    store = PlatformStore()
+    service = build_service(registry=registry, store=store)
+    for msg in ("不要通知值班长", "通知值班长了吗", "通知值班长"):
+        result = await collect(service, msg, operator=DUTY)
+        assert not any(event.type == "proposal" for event in result)
+    anonymous = await collect(service, "通知值班长：复核数据")
+    assert _frame(anonymous, "error")["code"] == "E_OPERATOR_REQUIRED"
+    notifier.lead_ids.assert_not_called()
+    events = await collect(service, "通知值班长：复核数据", operator=DUTY, idempotency_key="send_recheck_1")
+    proposal = _frame(events, "proposal")
+    assert _frame(events, "intent")["requires_confirmation"] is True
+    assert proposal["preview"]["targets"][0]["id"] == LEAD.operator_id
+    assert proposal["args"] == {"message": "复核数据"}
+    notifier.notify.assert_not_called()
+    notifier.lead_ids.return_value = [LEAD2.operator_id]
+    reply = await service.confirm(action_id=proposal["action_id"], operator=DUTY)
+    assert reply["status"] == "rejected" and "预览" in reply["reason"]
+    notifier.notify.assert_not_called()
+    notifier.lead_ids.return_value = [LEAD.operator_id]
+    for expected in ("executed", "rejected"):
+        reply = await service.confirm(action_id=proposal["action_id"], operator=DUTY)
+        assert reply["status"] == expected
+    notifier.notify.assert_awaited_once()
