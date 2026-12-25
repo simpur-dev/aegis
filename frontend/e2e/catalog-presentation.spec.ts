@@ -168,8 +168,10 @@ test('手机底部有三个工作区，助手独立放在顶栏', async ({ page 
 
   await nav.getByRole('link', { name: '数据处理' }).click()
   await expect(page).toHaveURL(/\/data-processing$/)
-  await expect(page.getByRole('navigation', { name: '数据处理视图' }).getByRole('link')).toHaveText(['离线处理', '实时摄取批次'])
-  await expect(page.getByRole('navigation', { name: '数据处理', exact: true })).toHaveCount(0)
+  const data = page.getByRole('navigation', { name: '数据处理', exact: true })
+  await expect(data).toHaveCount(1)
+  await expect(data.getByRole('link')).toHaveText(['离线处理', '实时摄取批次'])
+  await expect(page.getByRole('navigation', { name: '数据处理视图', exact: true })).toHaveCount(0)
   await nav.getByRole('link', { name: '值班处置' }).click()
   const duty = page.getByRole('navigation', { name: '值班处置' })
   await expect(duty.getByRole('link')).toHaveText(['态势总览', '告警与任务'])

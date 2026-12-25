@@ -1,11 +1,10 @@
 <script lang="ts">
-import type { OverviewSnapshot } from '@/api/overview'
-
-type InboxSection = 'alerts' | 'workflows'
+import type { OverviewInboxSelection, OverviewSnapshot } from '@/api/overview'
 
 let lastOverviewNavigation: {
   path: string; scrollTop: number; mapOpen: boolean; monitorOpen: boolean; focusedHref: string | null
-  inboxOpen: InboxSection | null
+  inboxOpen: OverviewInboxSelection | null
+  objectsOpen: boolean
   globalSnapshot: OverviewSnapshot | null
   panel: 'region' | 'station' | 'warning'
 } | undefined
@@ -13,28 +12,27 @@ let lastOverviewNavigation: {
 
 <script setup lang="ts">
 import {
-  AimOutlined, AreaChartOutlined, ArrowRightOutlined, BellOutlined, CloseOutlined, DownOutlined, EnvironmentOutlined, ExpandOutlined,
-  FileDoneOutlined, PlayCircleOutlined, ReloadOutlined,
+  AimOutlined, AreaChartOutlined, ArrowRightOutlined, ClockCircleOutlined, DownOutlined,
+  EnvironmentOutlined, ExpandOutlined, ReloadOutlined, UnorderedListOutlined,
 } from '@ant-design/icons-vue'
 import { useIntersectionObserver, useMediaQuery } from '@vueuse/core'
-import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 
 import { overviewSelection, selectionQuery, type OverviewReading, type OverviewScopeQuery, type OverviewSelection } from '@/api/overview'
 import { HAZARD_LABELS, RISK_LABELS } from '@/api/types'
-import type { InstanceDetail } from '@/api/workflow/contract'
 import AgentBoard from '@/components/dashboard/AgentBoard.vue'
+import OverviewInbox from '@/components/dashboard/OverviewInbox.vue'
+import OverviewObjectDetail from '@/components/dashboard/OverviewObjectDetail.vue'
 import TerrainOverview from '@/components/dashboard/TerrainOverview.vue'
 import type { RiskCell } from '@/components/dashboard/RiskWall.vue'
 import PageHero from '@/components/PageHero.vue'
-import { useAlerts } from '@/composables/useAlerts'
 import { useOverview } from '@/composables/useOverview'
-import { formatOperatingTime, operatingClock } from '@/utils/clock'
+import { operatingClock } from '@/utils/clock'
 
 const MonitorView = defineAsyncComponent(() => import('@/views/MonitorView.vue').then((module) => module.default))
 const MapView = defineAsyncComponent(() => import('@/views/MapView.vue').then((module) => module.default))
 const PANELS = [{ id: 'region', label: '风险' }, { id: 'station', label: '站点' }, { id: 'warning', label: '预警' }] as const
-const INBOX_PREVIEW_LIMIT = 5
 
 const route = useRoute()
 const router = useRouter()
@@ -45,6 +43,7 @@ const scope = computed<OverviewScopeQuery>(() => {
   return {
     region_code: region && /^[0-9A-Z]{6,24}$/.test(region) ? region : undefined,
     station_id: selection.value?.kind === 'station' ? selection.value.stationId : undefined,
+    ...(selection.value?.kind === 'warning' ? { warning_id: selection.value.warningId } : {}),
     metric: typeof route.query.metric === 'string' && route.query.metric.length <= 64 ? route.query.metric || undefined : undefined,
   }
 })
@@ -60,15 +59,19 @@ const mapVisible = ref(false)
 const mapWarmed = ref(false)
 const mapReady = ref(false)
 const monitorOpened = ref(rememberedNavigation?.monitorOpen ?? false)
-const inboxOpened = ref<InboxSection | null>(rememberedNavigation?.inboxOpen ?? null)
-const inboxRefresh = ref(0)
+const inboxOpened = ref<OverviewInboxSelection | null>(rememberedNavigation?.inboxOpen ?? null)
+const objectsOpen = ref(rememberedNavigation?.objectsOpen ?? false)
+const incompatibleMap = ref(false)
+const locationMissing = ref(false)
 const manualRefresh = ref(0)
-const mapMounted = computed(() => mapOpened.value || (desktop.value && mapWarmed.value))
+const mapMounted = computed(() => !incompatibleMap.value && (mapOpened.value || (desktop.value && mapWarmed.value)))
 const mapLink = computed(() => ({ name: 'map', query: { view: 'tibet', basemap: 'amap', style: 'satellite', ...route.query } }))
 const monitorRegion = ref('')
 let viewportFrame: number | undefined
 let savedScrollFrame: number | undefined
 let stopScrollRestore: (() => void) | undefined
+let stopFocusRestore: (() => void) | undefined
+let mapTimeout: ReturnType<typeof setTimeout> | undefined
 
 const { isSupported: observesMap } = useIntersectionObserver(mapViewport, ([entry]) => {
   mapVisible.value = !!entry?.isIntersecting && entry.intersectionRatio >= 0.12
@@ -82,24 +85,28 @@ watch([desktop, mapVisible], ([wide, visible]) => {
   })
 }, { flush: 'post' })
 watch(mapMounted, (mounted) => { if (!mounted) mapReady.value = false })
+watch(online, available => {
+  if (available && incompatibleMap.value) incompatibleMap.value = false
+})
+watch([mapMounted, mapReady], ([mounted, ready]) => {
+  if (mapTimeout !== undefined) clearTimeout(mapTimeout)
+  mapTimeout = mounted && !ready ? setTimeout(() => { incompatibleMap.value = true }, 18_000) : undefined
+})
+
+async function openInteractiveMap(): Promise<void> {
+  incompatibleMap.value = false
+  mapOpened.value = true
+  await nextTick()
+  mapPanel.value?.focus({ preventScroll: true })
+  mapPanel.value?.scrollIntoView?.({ block: 'nearest' })
+}
 
 const alerts = computed(() => (snapshot.value ?? globalSnapshot.value)?.alerts)
 const workflows = computed(() => (snapshot.value ?? globalSnapshot.value)?.workflows)
 const navigation = computed(() => globalSnapshot.value ?? snapshot.value)
-const risk = computed(() => navigation.value?.risk)
-const monitor = computed(() => navigation.value?.monitor)
-const warnings = computed(() => navigation.value?.warnings)
-const { urgentCards, syncing: alertLoading, syncError: alertError, refresh: refreshAlertRows } = useAlerts()
-const waitingCount = computed(() => workflows.value?.data?.waiting_count)
-const alertRows = computed(() => urgentCards.value.filter((alert) => alert.alert_id).slice(0, INBOX_PREVIEW_LIMIT))
-const warningTitles = computed(() => new Map((warnings.value?.data?.items ?? []).map((warning) => [warning.warning_id, warning.title_zh])))
-const waitingRows = shallowRef<InstanceDetail[]>([])
-const waitingLoading = ref(false)
-const waitingError = ref(false)
-const inboxLoading = computed(() => inboxOpened.value === 'alerts' ? alertLoading.value : waitingLoading.value)
-const inboxUnavailable = computed(() => !online.value || (inboxOpened.value === 'alerts' ? !!alertError.value : waitingError.value))
-const inboxShown = computed(() => inboxOpened.value === 'alerts' ? alertRows.value.length : waitingRows.value.length)
-const inboxTotal = computed(() => inboxOpened.value === 'alerts' ? alerts.value?.data?.urgent_count : waitingCount.value)
+const risk = computed(() => mapSnapshot.value?.risk)
+const monitor = computed(() => mapSnapshot.value?.monitor)
+const warnings = computed(() => mapSnapshot.value?.warnings)
 
 function mergeRows<T>(base: T[], updates: T[], key: (record: T) => string): T[] {
   const records = new Map(base.map((record) => [key(record), record]))
@@ -122,17 +129,20 @@ const mapSnapshot = computed(() => {
   return {
     ...base,
     map,
-    monitor: base.monitor.data && detail.monitor.data ? { ...base.monitor, data: {
+    monitor: base.monitor.data && detail.monitor.data ? { ...detail.monitor, data: {
       ...base.monitor.data,
       stations: mergeRows(base.monitor.data.stations, detail.monitor.data.stations, (station) => station.station_id),
       readings: mergeRows(base.monitor.data.readings, detail.monitor.data.readings, (reading) => reading.station_id),
-    } } : detail.monitor.data ? detail.monitor : base.monitor,
-    warnings: base.warnings.data && detail.warnings.data ? { ...base.warnings, data: {
+    } } : detail.monitor.data ? detail.monitor : { ...base.monitor, status: detail.monitor.status },
+    warnings: base.warnings.data && detail.warnings.data ? { ...detail.warnings, data: {
+      ...detail.warnings.data,
       items: mergeRows(base.warnings.data.items, detail.warnings.data.items, (warning) => warning.warning_id),
-    } } : detail.warnings.data ? detail.warnings : base.warnings,
-    risk: base.risk.data && detail.risk.data ? { ...base.risk, data: {
-      items: mergeRows(base.risk.data.items, detail.risk.data.items, (area) => area.region_code),
-    } } : detail.risk.data ? detail.risk : base.risk,
+    } } : detail.warnings.data ? detail.warnings : { ...base.warnings, status: detail.warnings.status },
+    risk: base.risk.data && detail.risk.data ? { ...detail.risk, data: {
+      ...base.risk.data,
+      items: mergeRows(base.risk.data.items.filter(row => row.region_code !== detail.scope.region_code),
+        detail.risk.data.items, (area) => area.region_code),
+    } } : detail.risk.data ? detail.risk : { ...base.risk, status: detail.risk.status },
   }
 })
 const regions = computed(() =>
@@ -157,7 +167,8 @@ const latestReadings = computed(() => {
     .slice(0, 4)
     .map((reading) => ({ reading, name: stationNames.get(reading.station_id) || reading.station_id }))
 })
-const warningRows = computed(() => (warnings.value?.data?.items ?? []).flatMap((warning) =>
+const warningRows = computed(() => (warnings.value?.data?.items ?? [])
+  .filter(warning => warning.source_scope === 'field' && warning.released_at && !warning.revoked_at).flatMap((warning) =>
   (warning.region_codes.length ? warning.region_codes : ['']).map((regionCode) => ({ warning, regionCode })),
 ))
 const selectionTitle = computed(() => {
@@ -168,7 +179,9 @@ const selectionTitle = computed(() => {
 })
 const selectedReading = computed(() => {
   const current = selection.value
-  return current?.kind === 'station' ? snapshot.value?.monitor.data?.readings.find((reading) => reading.station_id === current.stationId) : undefined
+  if (current?.kind !== 'station') return undefined
+  const rows = snapshot.value?.monitor.data?.readings ?? monitor.value?.data?.readings
+  return rows?.find((reading) => reading.station_id === current.stationId)
 })
 const selectedStation = computed(() => {
   const current = selection.value
@@ -181,54 +194,49 @@ const selectedStationUnlocated = computed(() => {
   const { lon, lat, geom } = station
   return !geom && (typeof lon !== 'number' || typeof lat !== 'number' || (lon === 0 && lat === 0))
 })
-const selectedRisk = computed(() => snapshot.value?.risk.data?.items.find((region) => region.region_code === selection.value?.regionCode))
-const alertCount = computed(() => alerts.value?.data?.urgent_count ?? '—')
+const selectedRisk = computed(() => snapshot.value?.risk.data?.selected
+  ?? mapSnapshot.value?.risk.data?.items.find(region => region.region_code === selection.value?.regionCode))
+const selectedWarning = computed(() => {
+  const current = selection.value
+  return current?.kind === 'warning' && snapshot.value?.warnings.data?.selected_status !== 'not_found'
+    ? mapSnapshot.value?.warnings.data?.items.find(row => row.warning_id === current.warningId) : undefined
+})
+const selectedSection = computed(() => selection.value?.kind === 'station' ? snapshot.value?.monitor
+  : selection.value?.kind === 'warning' ? snapshot.value?.warnings : snapshot.value?.risk)
+const selectedStatus = computed(() => selection.value?.kind === 'station' ? snapshot.value?.monitor.data?.selected_station_status
+  : selection.value?.kind === 'warning' ? snapshot.value?.warnings.data?.selected_status : undefined)
+const unlocated = computed(() => {
+  const current = selection.value
+  if (current?.kind === 'station') return selectedStationUnlocated.value || !!selectedReading.value && !selectedStation.value
+  if (current?.kind === 'warning') return !!selectedWarning.value && (!selectedWarning.value.region_codes.length ||
+    selectedStatus.value === 'outside_scope' || locationMissing.value)
+  return locationMissing.value
+})
+const riskUnavailable = computed(() => !online.value || requestFailed.value || risk.value?.status === 'unavailable')
+const riskMessage = computed(() => {
+  if (riskUnavailable.value) return risk.value?.data ? '研判更新暂停，显示上次读取结果。' : '现场研判暂不可用'
+  if (!risk.value?.data) return '正在读取现场研判'
+  if (regions.value.length) return '现场风险区划'
+  return risk.value.data.field_regions_assessed ? '近期研判未标出风险' : '近期暂无现场研判'
+})
 const stationCount = computed(() => monitor.value?.data
   ? `${stations.value.length}${monitor.value.data.stations_truncated ? '+' : ''}` : '—')
 const headingStatus = computed(() => {
   if (!online.value) return { tone: 'warn' as const, text: '网络已断开' }
-  if (requestFailed.value) return { tone: 'warn' as const, text: '更新暂停' }
+  if (requestFailed.value) return { tone: 'warn' as const, text: snapshot.value ? '更新暂停' : '暂不可用' }
+  if ([alerts.value, workflows.value, risk.value, monitor.value, warnings.value].some(item => item?.status === 'unavailable')) {
+    return { tone: 'warn' as const, text: '部分更新暂停' }
+  }
   return snapshot.value
-    ? { tone: 'ok' as const, text: `更新于 ${operatingClock(snapshot.value.generated_at)} · UTC+8` }
+    ? { tone: 'ok' as const, text: `${operatingClock(snapshot.value.generated_at)} 更新${desktop.value ? ' · 北京时间' : ''}` }
     : { tone: 'idle' as const, text: '读取态势中' }
 })
-
-function toggleInbox(section: InboxSection): void {
-  inboxOpened.value = inboxOpened.value === section ? null : section
-}
-
-function reviewTitle(order: InstanceDetail): string {
-  const note = typeof order.payload.note === 'string' ? order.payload.note.trim() : ''
-  const title = order.payload.is_drill === true ? note.replace(/^【演练】\s*/, '') : note
-  if (title) return title
-  const review = order.nodes.find((node) => node.state === 'awaiting_human')
-  return order.graph.nodes.find((node) => node.node_id === review?.node_id)?.name || '人工核签'
-}
-
-watch([inboxOpened, manualRefresh, inboxRefresh, online], ([section, , , connected]) => {
-  if (section === 'alerts' && connected) refreshAlertRows()
-}, { immediate: true })
-
-watch([inboxOpened, waitingCount, manualRefresh, inboxRefresh, online], async ([section, , , , connected], _, onCleanup) => {
-  waitingLoading.value = section === 'workflows' && connected
-  if (!waitingLoading.value) return
-  const request = new AbortController()
-  onCleanup(() => request.abort())
-  waitingError.value = false
-  try {
-    const { createDefaultWorkflowClient } = await import('@/api/workflow/client')
-    if (request.signal.aborted) return
-    const { items } = await createDefaultWorkflowClient().instances(request.signal)
-    if (request.signal.aborted) return
-    waitingRows.value = items.filter((order) => order.status === 'waiting')
-      .sort((left, right) => Date.parse(right.created_at) - Date.parse(left.created_at))
-      .slice(0, INBOX_PREVIEW_LIMIT)
-  } catch {
-    if (!request.signal.aborted) waitingError.value = true
-  } finally {
-    if (!request.signal.aborted) waitingLoading.value = false
-  }
-}, { immediate: true })
+const headingCaption = computed(() => {
+  if (online.value && !requestFailed.value) return undefined
+  const previous = snapshot.value ?? globalSnapshot.value
+  if (!previous) return online.value ? '暂时无法读取值班数据，请重试。' : '网络恢复后将自动读取值班数据。'
+  return `更新暂停，保留 ${operatingClock(previous.generated_at)}（北京时间）的数据。${online.value ? '' : '联网后将自动更新。'}`
+})
 
 function readingText(reading: OverviewReading | undefined): string {
   if (!reading || reading.quality_flag === 'missing' || reading.value === null || !Number.isFinite(reading.value)) return '缺测'
@@ -243,22 +251,36 @@ function statusText(section: { status: string; as_of: string | null } | undefine
   return section.as_of ? operatingClock(section.as_of) : '暂无记录'
 }
 
+let returnFocus: HTMLElement | null = null
 function setSelection(next: OverviewSelection): void {
-  void router.push({ name: 'dashboard', hash: route.hash, query: { ...route.query, ...selectionQuery(next) } })
+  if (next && document.activeElement instanceof HTMLElement) returnFocus = document.activeElement
+  void router.push({ name: 'dashboard', hash: route.hash === '#monitor' && next ? '' : route.hash, query: { ...route.query, ...selectionQuery(next) } }).then(async failure => {
+    if (failure) return
+    await nextTick()
+    if (!next) {
+      const target = returnFocus?.isConnected ? returnFocus : monitorPanel.value
+      target?.focus({ preventScroll: true })
+      if (!desktop.value) target?.scrollIntoView?.({ block: 'nearest' })
+      return
+    }
+    const detail = dashboard.value?.querySelector<HTMLElement>('[data-testid="overview-selection"]')
+    detail?.focus({ preventScroll: true })
+    detail?.scrollIntoView?.({ block: 'nearest' })
+  })
 }
 
 function selectMapObject(next: NonNullable<OverviewSelection>): void {
-  if (!mapMounted.value) mapOpened.value = true
   setSelection(next)
 }
 
 function selectMonitorRegion(regionCode: string): void {
   if (regionCode === monitorRegion.value) return
-  setSelection(regionCode ? { kind: 'region', regionCode } : null)
+  void router.push({ name: 'dashboard', hash: '#monitor', query: { ...route.query, ...selectionQuery(regionCode ? { kind: 'region', regionCode } : null) } })
 }
 
 function refreshDashboard(): void {
   manualRefresh.value++
+  if (online.value) incompatibleMap.value = false
   void refresh()
 }
 
@@ -272,6 +294,7 @@ function rememberScroll(): void {
     mapOpen: mapOpened.value,
     monitorOpen: monitorOpened.value,
     inboxOpen: inboxOpened.value,
+    objectsOpen: objectsOpen.value,
     globalSnapshot: globalSnapshot.value,
     panel: panel.value,
     focusedHref: focused && dashboard.value?.contains(focused) ? focused.getAttribute('href') : null,
@@ -297,17 +320,54 @@ function restoreScroll(): void {
     resize.observe(page)
   }
   if (rememberedNavigation.focusedHref) {
-    const links = dashboard.value?.querySelectorAll<HTMLAnchorElement>('a[href]')
-    Array.from(links ?? []).find((link) => link.getAttribute('href') === rememberedNavigation.focusedHref)?.focus({ preventScroll: true })
+    const previousLink = () => Array.from(page.querySelectorAll<HTMLAnchorElement>('a[href]'))
+      .find(link => link.getAttribute('href') === rememberedNavigation.focusedHref)
+    const link = previousLink()
+    if (link) link.focus({ preventScroll: true })
+    else if (rememberedNavigation.inboxOpen) {
+      // 预览是异步加载的，用户开始其它操作后不再抢回焦点。
+      const observer = new MutationObserver(() => {
+        const target = previousLink()
+        if (!target) return
+        target.focus({ preventScroll: true })
+        stopFocusRestore?.()
+      })
+      const timeout = window.setTimeout(() => stopFocusRestore?.(), 12000)
+      const gestures = new AbortController()
+      stopFocusRestore = () => { observer.disconnect(); gestures.abort(); clearTimeout(timeout) }
+      observer.observe(page, { childList: true, subtree: true })
+      for (const event of ['pointerdown', 'keydown']) {
+        document.addEventListener(event, stopFocusRestore, { once: true, signal: gestures.signal })
+      }
+    }
   }
 }
 
 onBeforeRouteLeave(rememberScroll)
 
 watch(selection, (current) => {
-  if (current) panel.value = current.kind
+  locationMissing.value = false
+  if (current) {
+    panel.value = current.kind
+  }
   monitorRegion.value = current?.regionCode ?? ''
 }, { immediate: true })
+
+function focusMonitorToggle() {
+  monitorPanel.value?.querySelector<HTMLButtonElement>('[aria-controls="overview-monitor-details"]')?.focus({ preventScroll: true })
+}
+
+async function monitorReady() {
+  await nextTick()
+  if (document.activeElement === monitorPanel.value) focusMonitorToggle()
+}
+
+async function toggleMonitor() {
+  monitorOpened.value = !monitorOpened.value
+  await nextTick()
+  if (monitorOpened.value) monitorPanel.value?.focus({ preventScroll: true })
+  else focusMonitorToggle()
+}
 
 async function followAnchor(hash: string): Promise<void> {
   if (hash !== '#monitor' && hash !== '#risk-map') return
@@ -329,812 +389,395 @@ onMounted(() => {
   } else if (route.hash) void followAnchor(route.hash)
 })
 onBeforeUnmount(() => {
+  if (mapTimeout !== undefined) clearTimeout(mapTimeout)
   if (viewportFrame !== undefined) window.cancelAnimationFrame(viewportFrame)
   if (savedScrollFrame !== undefined) window.cancelAnimationFrame(savedScrollFrame)
   stopScrollRestore?.()
+  stopFocusRestore?.()
 })
 </script>
 
 <template>
-  <div ref="dashboard" class="dashboard">
-    <PageHero class="overview-heading" hide-ridge title="态势总览" :status="headingStatus"
-      caption="选择区划、站点或预警，在地图上定位并查看明细。">
+  <div ref="dashboard" class="overview">
+    <PageHero class="overview-heading" title="态势总览" :status="headingStatus" :caption="headingCaption" hide-ridge>
       <template #actions>
-        <a-button class="overview-action" :loading="refreshing" data-testid="dashboard-refresh" @click="refreshDashboard">
-          <template #icon><ReloadOutlined aria-hidden="true" /></template>刷新
-        </a-button>
-        <RouterLink class="overview-action overview-action--primary" to="/monitor#drill" data-testid="dashboard-drill">
-          <PlayCircleOutlined aria-hidden="true" /> 处置演练
-        </RouterLink>
+        <button type="button" class="overview-action" :aria-busy="refreshing" data-testid="dashboard-refresh" @click="refreshDashboard">
+          <ReloadOutlined aria-hidden="true" /> {{ requestFailed ? '重试' : '刷新' }}
+        </button>
       </template>
     </PageHero>
 
-    <div class="overview-inbox" role="group" aria-label="值班待办">
-      <button type="button" class="overview-counter overview-counter--alerts" :class="{ 'has-alerts': typeof alertCount === 'number' && alertCount > 0 }"
-        :aria-expanded="inboxOpened === 'alerts'" aria-controls="overview-inbox-details" @click="toggleInbox('alerts')"
-        :data-testid="alertCount && alertCount !== '—' ? 'alert-banner' : undefined">
-        <span class="overview-counter__icon" aria-hidden="true"><BellOutlined /></span>
-        <strong class="overview-counter__label" data-testid="alert-banner-text">红橙告警待确认</strong>
-        <b class="overview-counter__value">{{ alertCount }}</b>
-        <small v-if="alerts?.status === 'unavailable' || requestFailed || !online">{{ statusText(alerts) }}</small>
-        <small v-else-if="alerts?.data?.urgent_drill_count">含 {{ alerts.data.urgent_drill_count }} 条演练</small>
-        <span class="overview-counter__link">{{ inboxOpened === 'alerts' ? '收起' : '展开告警' }}<DownOutlined aria-hidden="true" /></span>
-      </button>
-      <button type="button" class="overview-counter" data-testid="dashboard-todos"
-        :aria-expanded="inboxOpened === 'workflows'" aria-controls="overview-inbox-details" @click="toggleInbox('workflows')">
-        <span class="overview-counter__icon" aria-hidden="true"><FileDoneOutlined /></span>
-        <strong class="overview-counter__label">待核签工单</strong>
-        <b class="overview-counter__value">{{ workflows?.data?.waiting_count ?? '—' }}</b>
-        <small v-if="workflows?.status === 'unavailable' || requestFailed || !online">{{ statusText(workflows) }}</small>
-        <span class="overview-counter__link">{{ inboxOpened === 'workflows' ? '收起' : '展开工单' }}<DownOutlined aria-hidden="true" /></span>
-      </button>
-
-      <section v-show="inboxOpened" id="overview-inbox-details" class="overview-card overview-inbox-detail"
-        aria-labelledby="overview-inbox-title" :aria-busy="inboxLoading">
-        <header class="overview-card__head">
-          <h2 id="overview-inbox-title">{{ inboxOpened === 'alerts' ? '待确认告警' : '待核签工单明细' }}</h2>
-          <RouterLink class="overview-follow" :to="inboxOpened === 'alerts' ? '/warnings#handling' : '/workflow'">
-            {{ inboxOpened === 'alerts' ? '前往告警处置' : '前往流程编排' }} <ArrowRightOutlined aria-hidden="true" />
-          </RouterLink>
-        </header>
-        <div v-if="inboxUnavailable" class="overview-inbox-message" role="status">
-          <span>{{ !online ? '网络已断开' : inboxShown ? '更新暂停，显示上次读取结果。' : '明细暂不可用。' }}</span>
-          <button v-if="online" type="button" class="overview-action" @click="inboxRefresh++">重试</button>
-        </div>
-        <p v-else-if="inboxLoading && !inboxShown" class="overview-empty" role="status">正在读取明细…</p>
-        <p v-else-if="!inboxShown" class="overview-empty" role="status">
-          {{ inboxTotal ? '当前明细尚未同步，可前往处理页查看。' : inboxOpened === 'alerts' ? '暂无待确认的红橙告警。' : '暂无待核签工单。' }}
-        </p>
-        <ul v-if="inboxOpened === 'alerts' && alertRows.length" class="overview-inbox-rows" aria-label="待确认告警列表">
-          <li v-for="alert in alertRows" :key="alert.alert_id">
-            <RouterLink class="overview-inbox-row overview-inbox-row--link"
-              :to="{ path: '/warnings', hash: '#handling', query: { warning: alert.warning_id } }">
-              <div>
-                <strong>{{ alert.title || warningTitles.get(alert.warning_id) || '区划 ' + alert.region_code + ' 告警' }}</strong>
-                <small>{{ alert.region_code }}<template v-if="alert.drill"> · 演练</template> · <time :datetime="alert.created_at" title="北京时间（UTC+8）">{{ formatOperatingTime(alert.created_at) }}</time></small>
-              </div>
-              <span class="overview-inbox-severity" :style="{ color: 'var(--aeg-risk-text-' + alert.level + ')' }">
-                {{ alert.level === 1 ? '红色' : '橙色' }}
-              </span>
-            </RouterLink>
-          </li>
-        </ul>
-        <ul v-if="inboxOpened === 'workflows' && waitingRows.length" class="overview-inbox-rows" aria-label="待核签工单列表">
-          <li v-for="order in waitingRows" :key="order.instance_id">
-            <RouterLink class="overview-inbox-row overview-inbox-row--link"
-              :to="{ path: '/workflow', query: { instance: order.instance_id, workflow: order.workflow_id } }">
-              <div>
-                <strong>{{ reviewTitle(order) }}</strong>
-                <small><template v-if="typeof order.payload.region_code === 'string'">{{ order.payload.region_code }} · </template>
-                  <template v-if="order.payload.is_drill === true">演练 · </template><time :datetime="order.created_at" title="北京时间（UTC+8）">{{ formatOperatingTime(order.created_at) }}</time>
-                </small>
-              </div>
-              <ArrowRightOutlined aria-hidden="true" />
-            </RouterLink>
-          </li>
-        </ul>
-        <p v-if="inboxShown && inboxTotal != null && inboxTotal > inboxShown" class="overview-empty">显示 {{ inboxShown }} 条，共 {{ inboxTotal }} 条。</p>
-      </section>
-    </div>
+    <OverviewInbox v-model="inboxOpened" :alerts="alerts" :workflows="workflows" :drill-risks="risk?.data?.drill_items"
+      :online="online" :request-failed="requestFailed" :refresh-key="manualRefresh" />
 
     <div class="overview-summary">
       <section id="risk-map" ref="mapPanel" class="overview-card overview-map" aria-labelledby="risk-map-title" tabindex="-1">
         <header class="overview-card__head">
-          <div>
+          <div class="overview-map__title">
             <h2 id="risk-map-title"><AimOutlined aria-hidden="true" /> 区域风险地图</h2>
-            <p>现场研判 · 最近 {{ navigation?.scope.risk_window ?? 20 }} 条链路</p>
+            <p v-if="riskUnavailable" role="status" data-testid="dashboard-error">{{ riskMessage }}</p>
+            <p v-else>{{ riskMessage }}<template v-if="regions.length"> {{ regions.length }} 个</template></p>
           </div>
           <RouterLink class="overview-action" :to="mapLink"><ExpandOutlined aria-hidden="true" /> 全屏查看</RouterLink>
         </header>
         <div ref="mapViewport" class="overview-map__viewport" :class="{ 'is-active': mapMounted, 'has-debug-tools': 'mapDebug' in route.query }">
           <Suspense v-if="mapMounted">
             <MapView embedded :snapshot="mapSnapshot" :selection="selection"
-              @select="setSelection" @ready="mapReady = true" @refresh="refreshDashboard" />
+              @select="setSelection" @unlocated="locationMissing = $event" @ready="mapReady = true" @unavailable="incompatibleMap = true" @refresh="refreshDashboard" />
           </Suspense>
           <div v-if="!mapReady" class="overview-map__preview">
             <TerrainOverview :cells="terrainRegions" :has-snapshot="!!risk?.data"
-              :selected-id="selection?.regionCode || null"
+              :status-label="riskMessage" :selected-id="selection?.regionCode || null"
               @select="selectMapObject({ kind: 'region', regionCode: $event })">
               <template #action>
-                <button v-if="!mapMounted" type="button" class="overview-action overview-map__open" @click="mapOpened = true">
-                  <EnvironmentOutlined aria-hidden="true" /> 打开交互地图
+                <button v-if="!mapMounted" type="button" class="overview-action overview-map__open" @click="openInteractiveMap">
+                  <EnvironmentOutlined aria-hidden="true" /> {{ incompatibleMap ? '重试交互地图' : '打开交互地图' }}
                 </button>
                 <span v-else class="overview-map__loading" role="status">正在加载底图</span>
               </template>
             </TerrainOverview>
           </div>
         </div>
+        <p v-if="incompatibleMap" class="overview-inline-status" role="status">{{ online ? '交互底图暂不可用，当前显示本地地形预览。' : '当前为本地地形预览，联网后将恢复交互地图。' }}</p>
 
-        <section class="overview-objects" aria-labelledby="overview-objects-title">
-          <header class="overview-objects__bar">
-            <h3 id="overview-objects-title">地图对象</h3>
+        <details class="overview-objects" :open="objectsOpen" aria-labelledby="overview-objects-title" @toggle="objectsOpen = ($event.currentTarget as HTMLDetailsElement).open">
+          <summary id="overview-objects-title">
+            <UnorderedListOutlined aria-hidden="true" /><strong>地图名单</strong>
+            <span>风险区划、站点与预警</span>
+            <DownOutlined class="overview-objects__toggle" aria-hidden="true" />
+          </summary>
+          <div class="overview-objects__bar">
             <div class="overview-tabs" role="group" aria-label="地图对象类型">
               <button v-for="item in PANELS" :key="item.id" type="button" :aria-pressed="panel === item.id" @click="panel = item.id">
-                {{ item.label }}<span v-if="item.id === 'region' && risk?.data" class="overview-tab-count"> {{ regions.length }}</span>
+                {{ item.label }}
               </button>
             </div>
-            <span v-if="risk?.as_of && risk.data?.field_regions_assessed !== 0" class="overview-muted" data-testid="dashboard-updated">研判 {{ statusText(risk) }} · UTC+8</span>
-          </header>
+            <small v-if="panel === 'region' && risk?.as_of && risk.data?.field_regions_assessed !== 0" data-testid="dashboard-updated">
+              研判 {{ statusText(risk) }}（北京时间）
+            </small>
+          </div>
 
           <ul v-if="panel === 'region' && regions.length" class="overview-list" aria-label="区域风险">
             <li v-for="row in regions" :key="row.region_code">
               <button type="button" :aria-pressed="selection?.kind === 'region' && selection.regionCode === row.region_code"
                 @click="selectMapObject({ kind: 'region', regionCode: row.region_code })">
-                <span><strong>{{ row.region_name || row.region_code }}</strong>
-                  <small>{{ HAZARD_LABELS[row.hazard_type] }}<template v-if="row.is_mock"> · 演练</template></small></span>
-                <b class="overview-severity" :style="{ color: 'var(--aeg-risk-text-' + row.risk_level + ')' }">{{ RISK_LABELS[row.risk_level] }}</b>
+                <span><strong>{{ row.region_name || row.region_code }}</strong><small>{{ HAZARD_LABELS[row.hazard_type] }}</small></span>
+                <b :style="{ color: 'var(--aeg-risk-text-' + row.risk_level + ')' }">{{ RISK_LABELS[row.risk_level] }}</b>
               </button>
             </li>
           </ul>
-          <ul v-else-if="panel === 'station' && stations.length" class="overview-list" aria-label="已登记站点">
+          <ul v-else-if="panel === 'station' && stations.length" class="overview-list" aria-label="地图站点">
             <li v-for="station in stations" :key="station.station_id">
               <button type="button" :aria-pressed="selection?.kind === 'station' && selection.stationId === station.station_id"
                 @click="selectMapObject({ kind: 'station', stationId: station.station_id, regionCode: station.region_code ?? '' })">
-                <span><strong>{{ station.name_zh || station.station_id }}</strong><small>{{ station.region_code || '区划未登记' }}</small></span>
-                <b>{{ readingText(latest.get(station.station_id)) }}</b>
+                <span><strong>{{ station.name_zh || station.station_id }}</strong><small>{{ station.region_code || '未分区' }}</small></span>
+                <b>{{ latest.has(station.station_id) ? readingText(latest.get(station.station_id)) : '暂无读数' }}</b>
               </button>
             </li>
           </ul>
-          <ul v-else-if="panel === 'warning' && warningRows.length" class="overview-list" aria-label="预警">
+          <ul v-else-if="panel === 'warning' && warningRows.length" class="overview-list" aria-label="地图预警">
             <li v-for="{ warning, regionCode } in warningRows" :key="warning.warning_id + '@' + regionCode">
               <button type="button"
                 :aria-pressed="selection?.kind === 'warning' && selection.warningId === warning.warning_id && selection.regionCode === regionCode"
                 @click="selectMapObject({ kind: 'warning', warningId: warning.warning_id, regionCode })">
-                <span><strong>{{ warning.title_zh }}</strong><small>{{ regionCode || '区划未登记' }}</small></span>
-                <b class="overview-severity" :style="{ color: 'var(--aeg-risk-text-' + warning.risk_level + ')' }">{{ RISK_LABELS[warning.risk_level] }}</b>
+                <span><strong>{{ warning.title_zh }}</strong><small>{{ regionCode || '未定位' }} · 现场</small></span>
+                <b :style="{ color: 'var(--aeg-risk-text-' + warning.risk_level + ')' }">{{ RISK_LABELS[warning.risk_level] }}</b>
               </button>
             </li>
           </ul>
-          <p v-else class="overview-empty"
-            :class="{ 'overview-empty--region-count': panel === 'region' && risk?.data && risk.status !== 'unavailable' && !requestFailed }"
-            :data-testid="panel === 'region' && (risk?.status === 'unavailable' || requestFailed) ? 'dashboard-error' : undefined">
-            {{ panel === 'region'
-              ? (risk?.data ? (risk.data.field_regions_assessed ? '近期现场研判未标记风险区划' : '近期没有现场研判记录') : statusText(risk))
-              : panel === 'station'
-                ? (monitor?.data ? '当前没有监测站点' : statusText(monitor))
-                : (warnings?.data ? '当前没有预警记录' : statusText(warnings)) }}
+          <p v-else class="overview-inline-status">
+            {{ panel === 'region' ? riskMessage : panel === 'station'
+              ? (monitor?.data ? '暂无可查看的站点' : statusText(monitor))
+              : (warnings?.status === 'unavailable' ? statusText(warnings) : '暂无可上图的现场预警') }}
           </p>
-          <p v-if="panel === 'region' && regions.length && (risk?.status === 'unavailable' || requestFailed)" class="overview-empty" role="status" data-testid="dashboard-error">研判更新暂停，显示上次读取结果。</p>
-          <p v-if="panel === 'region' && risk?.data?.unverified_regions" class="overview-empty">
-            {{ risk.data.unverified_regions }} 个区划的历史研判缺少来源凭证。
+          <p v-if="panel === 'region' && risk?.data?.unverified_regions" class="overview-inline-status">
+            {{ risk.data.unverified_regions }} 个区划的历史研判来源待核实。
           </p>
-          <details v-if="panel === 'region' && risk?.data?.drill_items?.length" class="overview-drill-risks">
-            <summary>演练研判 · {{ risk.data.drill_items.length }} 个区划</summary>
-            <ul class="overview-list" aria-label="演练风险">
-              <li v-for="row in risk.data.drill_items" :key="row.region_code" class="overview-drill-risk">
-                <span>{{ row.region_name || row.region_code }} · {{ HAZARD_LABELS[row.hazard_type] }}</span>
-                <b class="overview-severity" :style="{ color: 'var(--aeg-risk-text-' + row.risk_level + ')' }">{{ RISK_LABELS[row.risk_level] }}</b>
-              </li>
-            </ul>
-          </details>
-          <p v-if="panel === 'station' && monitor?.data?.unlocated_count" class="overview-empty">有 {{ monitor.data.unlocated_count }} 个站点缺少地图坐标。</p>
-          <p v-if="panel === 'station' && monitor?.data?.stations_truncated" class="overview-empty">此处显示站点摘要，完整读数见现场监测。</p>
-          <p v-if="panel === 'warning' && warnings?.data?.truncated" class="overview-empty">此处显示近期预警摘要。</p>
-
-          <div v-if="selection" class="overview-selection" role="region" aria-label="选中对象">
-            <header><strong>{{ selectionTitle }}</strong>
-              <button type="button" class="overview-icon" aria-label="清除选择" @click="setSelection(null)"><CloseOutlined aria-hidden="true" /></button>
-            </header>
-            <p v-if="selection.kind === 'station' && snapshot?.monitor.data?.selected_station_status === 'outside_scope'">此站不属于链接中的区划。</p>
-            <p v-else-if="selection.kind === 'station' && snapshot?.monitor.data?.selected_station_status === 'not_found'">当前站点未登记。</p>
-            <template v-else-if="selection.kind === 'station'">
-              <p>{{ selectedReading || snapshot && snapshot.monitor.status !== 'unavailable' ? readingText(selectedReading) : statusText(snapshot?.monitor) }}<template v-if="selectedReading"> · {{ formatOperatingTime(selectedReading.observed_at) }}（UTC+8）<template v-if="selectedReading.quality_flag !== 'ok' && selectedReading.quality_flag !== 'missing'"> · 待核验</template><template v-if="snapshot?.monitor.status === 'unavailable' || requestFailed || !online"> · 更新暂停</template></template></p>
-              <p v-if="selectedStationUnlocated">此站坐标未登记。</p>
-            </template>
-            <p v-else-if="selectedRisk">{{ HAZARD_LABELS[selectedRisk.hazard_type] }} · {{ RISK_LABELS[selectedRisk.risk_level] }}<template v-if="selectedRisk.is_mock"> · 演练</template></p>
-            <p v-else-if="selection.regionCode">{{ selection.regionCode }}</p>
-            <RouterLink v-if="selection.kind === 'warning'" class="overview-follow"
-              :to="{ path: '/data-processing', query: { warning: selection.warningId } }">查看关联数据 <ArrowRightOutlined aria-hidden="true" /></RouterLink>
-            <RouterLink v-else class="overview-follow"
-              :to="{ name: 'dashboard', hash: '#monitor', query: route.query }">查看现场监测 <ArrowRightOutlined aria-hidden="true" /></RouterLink>
-          </div>
-        </section>
+          <p v-if="panel === 'station' && monitor?.data?.stations_truncated" class="overview-inline-status">仅显示前 20 个站点，可展开监测查看更多。</p>
+          <p v-if="panel === 'warning' && warnings?.data?.truncated" class="overview-inline-status">当前只展示部分预警，<RouterLink to="/warnings">查看预警台账</RouterLink></p>
+        </details>
       </section>
 
-      <section id="monitor" ref="monitorPanel" class="overview-card overview-monitor" aria-labelledby="overview-monitor-title" tabindex="-1">
-        <header class="overview-card__head">
+      <section v-show="!desktop || !selection || route.hash === '#monitor'" id="monitor" ref="monitorPanel"
+        class="overview-card overview-monitor" aria-labelledby="overview-monitor-title" tabindex="-1">
+        <header v-if="!monitorOpened" class="overview-card__head">
           <div>
             <h2 id="overview-monitor-title"><AreaChartOutlined aria-hidden="true" /> 现场监测</h2>
-            <p>{{ stationCount }} 个站点 · {{ statusText(monitor) }}<template v-if="monitor?.as_of"> · UTC+8</template></p>
+            <p v-if="latestReadings.length">{{ stationCount }} 个站点 · 最新观测 {{ statusText(monitor) }}</p>
+            <p v-else-if="monitor?.data && monitor.status !== 'unavailable' && !requestFailed && online" class="overview-monitor__compact">暂无现场监测数据</p>
+            <p v-else>{{ statusText(monitor) }}</p>
           </div>
-          <button type="button" class="overview-action" :aria-expanded="monitorOpened" aria-controls="overview-monitor-details"
-            @click="monitorOpened = !monitorOpened">{{ monitorOpened ? '收起监测' : '展开监测' }}</button>
+          <button type="button" class="overview-action" aria-expanded="false" aria-controls="overview-monitor-details"
+            @click="toggleMonitor">展开监测 <DownOutlined aria-hidden="true" /></button>
         </header>
         <div v-if="monitorOpened" id="overview-monitor-details">
-          <Suspense>
-            <MonitorView :region-code="monitorRegion" embedded :refresh-key="manualRefresh" @update:region-code="selectMonitorRegion" />
-            <template #fallback><p class="overview-empty" role="status">正在加载监测明细</p></template>
+          <Suspense @resolve="monitorReady">
+            <MonitorView :region-code="monitorRegion" embedded :refresh-key="manualRefresh" @update:region-code="selectMonitorRegion">
+              <template #monitor-actions>
+                <button type="button" class="overview-action" aria-label="收起监测" aria-expanded="true"
+                  aria-controls="overview-monitor-details" @click="toggleMonitor">收起 <DownOutlined aria-hidden="true" /></button>
+              </template>
+            </MonitorView>
+            <template #fallback><p id="overview-monitor-title" class="overview-inline-status" role="status">正在加载现场监测明细</p></template>
           </Suspense>
         </div>
-        <template v-else>
-          <ul v-if="latestReadings.length" class="overview-readings" aria-label="站点最新读数">
-            <li v-for="{ reading, name } in latestReadings" :key="reading.station_id">
-              <button type="button" :aria-pressed="selection?.kind === 'station' && selection.stationId === reading.station_id"
-                @click="setSelection({ kind: 'station', stationId: reading.station_id, regionCode: reading.region_code })">
-                <span class="overview-readings__station">
-                  <span class="overview-readings__name" :title="name">{{ name }}</span>
-                  <small>{{ operatingClock(reading.observed_at) }}<template v-if="reading.source === 'simulator'"> · 模拟</template></small>
-                </span>
-                <strong>{{ readingText(reading) }}</strong>
-                <ArrowRightOutlined aria-hidden="true" />
-              </button>
-            </li>
-          </ul>
-          <p v-else class="overview-empty">{{ monitor?.status === 'empty' || monitor?.data ? '当前没有监测读数。' : statusText(monitor) }}</p>
-        </template>
+        <ul v-else-if="latestReadings.length" class="overview-list" aria-label="站点最新读数">
+          <li v-for="{ reading, name } in latestReadings" :key="reading.station_id">
+            <button type="button" :aria-pressed="selection?.kind === 'station' && selection.stationId === reading.station_id"
+              @click="setSelection({ kind: 'station', stationId: reading.station_id, regionCode: reading.region_code })">
+              <span><strong>{{ name }}</strong><small>{{ operatingClock(reading.observed_at) }}</small></span>
+              <b>{{ readingText(reading) }}</b>
+            </button>
+          </li>
+        </ul>
+        <div v-else-if="monitor?.data" class="overview-empty">
+          <svg viewBox="0 0 240 86" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <g opacity=".38">
+              <path d="M5 65 32 54 46 55 71 38 91 52 102 48 118 60M142 58 173 34 185 43 192 41 215 56 234 60"/>
+              <path d="m53 51 15-3 5 4 5-5 8 2m69-1 13-4 3 4 8-5 12 5M17 73h32m144 1h28M42 33h21m-5-6h14m107-6h17"/>
+            </g>
+            <path opacity=".7" d="m13 68 35-5 15 3 27-6 18 7 13-2 14 4 17-3 14-7 28 6 16-3 18 5M70 76h101"/>
+            <circle cx="120" cy="24" r="3.4" fill="currentColor"/>
+            <path stroke-width="2" d="m109 73 11-44 11 44m-18-14 14 1-11-12h8l-11 12 17 13h-20l17-13M111 15a13 13 0 0 0 0 18m18 0a13 13 0 0 0 0-18"/>
+            <path opacity=".55" d="M105 9a21 21 0 0 0 0 30m30 0a21 21 0 0 0 0-30"/>
+          </svg>
+          <strong>{{ requestFailed || !online || monitor.status === 'unavailable' ? '上次更新时暂无现场监测数据' : '暂无现场监测数据' }}</strong>
+          <span v-if="online && !requestFailed && monitor.status !== 'unavailable'">{{ stations.length ? '已登记 ' + stationCount + ' 个站点，暂未收到观测值' : '现场站点接入后，将显示最新读数' }}</span>
+        </div>
       </section>
-      <AgentBoard class="overview-card overview-agents" :online="online" :expanded-by-default="desktop" :refresh-key="manualRefresh" />
-    </div>
 
-    <section class="overview-card overview-secondary" aria-labelledby="overview-cases-title">
-      <header class="overview-card__head">
-        <div><h2 id="overview-cases-title">历史灾害案例</h2><p>档案时间与现场监测分开显示。</p></div>
-      </header>
-      <div class="overview-case-links">
-        <RouterLink to="/map/cases/atami-izusan"><span><strong>热海伊豆山</strong><small>2021 · 泥石流三维复盘</small></span><ArrowRightOutlined aria-hidden="true" /></RouterLink>
-        <RouterLink :to="{ name: 'map', query: { view: 'gyirong' } }"><span><strong>吉隆口岸</strong><small>2026 · 地形与降水档案</small></span><ArrowRightOutlined aria-hidden="true" /></RouterLink>
-      </div>
-    </section>
+      <OverviewObjectDetail v-if="selection && (!desktop || route.hash !== '#monitor')" class="overview-selection"
+        :selection="selection" :title="selectionTitle || selection.regionCode" :reading="selectedReading"
+        :risk="selectedRisk" :warning="selectedWarning" :status="selectedStatus" :unlocated="unlocated"
+        :pending="refreshing" :unavailable="!online || requestFailed || selectedSection?.status === 'unavailable'"
+        @clear="setSelection(null)" />
+      <AgentBoard class="overview-card overview-agents" :online="online" :expanded-by-default="false" :refresh-key="manualRefresh" />
+      <nav class="overview-card overview-cases" aria-label="历史灾害案例">
+        <h2><ClockCircleOutlined aria-hidden="true" /> 历史案例</h2>
+        <RouterLink :to="{ name: 'map', query: { view: 'gyirong' } }">
+          <svg viewBox="0 0 72 46" aria-hidden="true">
+            <path d="m1 37 15-14 7 6 14-16 19 21 6-7 9 9M26 26l7-3 4 4 4-5 6 2M15 40l13-7 16 4 9 5"/>
+            <path d="M8 16h16a5 5 0 0 0-4-8 6 6 0 0 0-11 1 3.6 3.6 0 0 0-1 7ZM12 19l-2 4m8-4-1 2M53 10h10m-4 6h10"/>
+          </svg>
+          <span>吉隆口岸<small>河谷地形与同期降水</small></span><ArrowRightOutlined aria-hidden="true" />
+        </RouterLink>
+        <RouterLink to="/map/cases/atami-izusan">
+          <svg viewBox="0 0 72 46" aria-hidden="true">
+            <path d="m4 27 30 13 34-14M4 33l30 13 34-14M4 21l16-8 8 2L42 3l13 6 13 11-34 14z"/>
+            <path d="m14 25 11-6 8 1L44 9l9 3 9 10M22 29l11-6 5 1 9-10 5 3 4 7M29 31l8-4 5 1 6-9 4 6"/>
+          </svg>
+          <span>热海伊豆山<small>灾前灾后三维地形对比</small></span><ArrowRightOutlined aria-hidden="true" />
+        </RouterLink>
+      </nav>
+    </div>
   </div>
 </template>
 
 <style scoped>
-.overview-drill-risks { margin: 0 12px 12px; color: var(--aeg-color-text-secondary); }
-.overview-drill-risks summary { cursor: pointer; padding: 8px 0; }
-.overview-drill-risk { display: flex; justify-content: space-between; gap: 8px; padding: 8px 0; }
-.dashboard {
-  display: grid;
-  min-width: 0;
-  gap: 16px;
-  container: dashboard / inline-size;
-  --overview-face: var(--aeg-color-card);
-  --overview-border: color-mix(in srgb, var(--aeg-color-border-surface) 82%, transparent);
+.overview {
+  --overview-radius: 15px;
+  --overview-accent: var(--aeg-color-brand-hover);
+  --overview-muted: var(--aeg-color-text-secondary);
+  --overview-face: var(--aeg-color-overview-panel);
+  --overview-border: var(--aeg-color-border-surface);
   --overview-subtle: var(--aeg-color-sunken);
-  --overview-rule: color-mix(in srgb, var(--aeg-color-border-surface) 55%, transparent);
-  --overview-hover: color-mix(in srgb, var(--aeg-color-brand) 7%, var(--overview-face));
+  --overview-hover: var(--aeg-color-overview-tile);
+  --overview-gleam: color-mix(in srgb, var(--aeg-color-overview-accent) 28%, transparent);
+  --overview-wash: color-mix(in srgb, var(--aeg-color-overview-accent) 9%, transparent);
+  --overview-surface:
+    radial-gradient(ellipse 75% 115px at 18% -24px, var(--overview-wash), transparent),
+    linear-gradient(127deg, var(--aeg-color-overview-tile), var(--aeg-color-command-raised) 65%, var(--overview-face));
+  --overview-shadow: inset 0 1px 0 var(--aeg-color-glass-border), inset 0 0 16px var(--aeg-color-brand-soft),
+    0 4px 18px var(--aeg-color-command-glow);
+  --overview-highlight: linear-gradient(105deg, var(--aeg-color-overview-accent), var(--aeg-color-brand-hover));
+  display: grid;
+  gap: 14px;
+  width: min(100%, 1800px);
+  margin-inline: auto;
+  min-width: 0;
+  color: var(--aeg-color-text);
 }
-html[data-theme='dark'] .dashboard {
-  --overview-face: color-mix(in srgb, var(--aeg-color-command-deep) 69%, var(--aeg-color-command-panel));
-  --overview-border: color-mix(in srgb, var(--dash-sky-light) 31%, var(--aeg-color-border-surface));
-  --dash-detail-face: var(--overview-face);
-  --dash-detail-rim: var(--overview-border);
-  --dash-sky-light: var(--aeg-color-overview-accent);
-  --overview-blue: var(--aeg-color-brand-alt);
+html[data-theme='dark'] .overview {
+  --overview-face: color-mix(in srgb, var(--aeg-color-overview-tile) 57%, var(--aeg-color-overview-panel));
+  --overview-border: var(--aeg-color-border-surface);
+  --overview-subtle: color-mix(in srgb, var(--aeg-color-command-deep) 52%, var(--overview-face));
+  --overview-muted: color-mix(in srgb, var(--aeg-color-text-secondary) 72%, var(--aeg-color-text));
+  --overview-accent: color-mix(in srgb, var(--aeg-color-overview-accent) 76%, var(--aeg-color-text));
+  --overview-hover: color-mix(in srgb, var(--overview-face) 89%, var(--aeg-color-text));
+  --overview-gleam: color-mix(in srgb, var(--aeg-color-terrain-accent) 54%, transparent);
+  --overview-wash: color-mix(in srgb, var(--aeg-color-overview-accent) 23%, transparent);
+  --overview-surface:
+    radial-gradient(ellipse 64% 132px at 20% -45px, var(--overview-wash), transparent),
+    linear-gradient(132deg, var(--aeg-color-command-raised), var(--overview-face) 46%, var(--aeg-color-command-panel));
+  --overview-shadow: inset 0 1px var(--aeg-color-glass-border), inset 0 0 18px var(--aeg-color-brand-soft),
+    0 0 17px color-mix(in srgb, var(--aeg-color-brand) 18%, transparent), 0 6px 18px var(--aeg-color-command-deep);
 }
-.overview-heading { margin: 0; padding: 8px 2px 3px 13px; position: relative; }
-.overview-heading::before {
-  position: absolute;
-  inset: 11px auto auto 0;
-  inline-size: 4px;
-  block-size: clamp(22px, 2.3cqi, 32px);
-  border-radius: var(--aeg-radius-pill);
-  background: var(--aeg-color-brand);
-  content: '';
+.overview-heading { margin-bottom: 0; padding: 0 2px; }
+.overview-heading :deep(.page-head__row) { gap: 8px 16px; flex-wrap: nowrap; }
+.overview-heading :deep(.page-head__title) { font-size: clamp(22px, 2vw, 28px); white-space: nowrap; text-shadow: 0 0 18px var(--aeg-color-command-glow); }
+.overview-heading :deep(.page-head__actions) { flex: none; margin-inline-start: auto; }
+.overview-heading :deep(.page-head__status) { flex: 0 1 auto; font-size: 13px; font-variant-numeric: tabular-nums; color: var(--overview-muted); }
+.overview-heading .overview-action {
+  border-color: var(--overview-gleam);
+  background: var(--overview-surface);
+  box-shadow: inset 0 1px var(--aeg-color-glass-border), 0 0 12px var(--aeg-color-command-glow);
 }
-html[data-theme='dark'] .overview-heading::before {
-  background: linear-gradient(var(--dash-sky-light), var(--aeg-color-brand));
-  box-shadow: 0 0 14px color-mix(in srgb, var(--dash-sky-light) 55%, transparent);
-}
-.overview-heading :deep(.page-head__title) { font-size: clamp(24px, 3cqi, 34px); }
-.overview-heading :deep(.page-head__caption) { margin-block-start: 4px; color: var(--aeg-color-text-secondary); font-size: 12px; }
+.overview-heading .overview-action:hover { border-color: var(--overview-accent); }
+
 .overview-summary {
-  display: grid;
-  grid-template: 'risk monitor' auto 'risk agents' 1fr / minmax(0, 1.25fr) minmax(0, 1fr);
-  gap: 16px;
-  align-items: start;
+  display: grid; align-items: start; gap: 12px 14px;
+  grid-template-columns: minmax(0, 2fr) minmax(280px, 1fr);
+  grid-template-rows: auto auto 1fr;
+  grid-template-areas: 'map summary' 'map agents' 'map cases';
 }
-.overview-map { grid-area: risk; }
-.overview-monitor { grid-area: monitor; scroll-margin-top: 8px; }
+.overview-card {
+  background-color: var(--overview-face); background-image: var(--overview-surface);
+  border: 1px solid var(--overview-border); border-top-color: var(--overview-gleam);
+  box-shadow: var(--overview-shadow);
+  border-radius: var(--overview-radius); min-width: 0;
+}
+.overview-map { grid-area: map; border-color: var(--overview-gleam); box-shadow: var(--overview-shadow), 0 0 18px var(--aeg-color-command-glow); }
+.overview-monitor, .overview-selection { grid-area: summary; }
 .overview-agents { grid-area: agents; }
-.overview-objects, #overview-monitor-details { border-top: 1px solid var(--overview-rule); }
-.overview-readings {
-  display: grid;
-  margin: 0;
-  padding: 0 18px 6px;
-  list-style: none;
+.overview-map, .overview-monitor { scroll-margin-block-start: 8px; }
+.overview-card__head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px 14px;
+  min-height: 64px; padding: 10px 14px;
 }
-.overview-readings li { border-top: 1px solid var(--overview-rule); }
-.overview-readings button {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto 14px;
-  gap: 12px;
-  align-items: center;
-  width: 100%;
-  min-width: 0;
-  padding: 8px 2px;
-  border: 0;
-  border-radius: 5px;
-  background: transparent;
-  color: var(--aeg-color-text);
-  font: inherit;
-  text-align: start;
-  cursor: pointer;
+.overview-card__head h2, .overview-cases h2 { display: flex; align-items: center; gap: 9px; margin: 0; font-size: 17px; font-weight: 650; }
+.overview-card__head h2 .anticon, .overview-cases h2 .anticon { color: var(--overview-accent); font-size: 17px; }
+.overview-card h2 .anticon, .overview-agents :deep(h2 .anticon), .overview-objects summary .anticon { filter: drop-shadow(0 0 5px var(--overview-gleam)); }
+.overview-agents :deep(.agent-panel__summary i) { box-shadow: 0 0 9px var(--aeg-color-status-success); }
+.overview-card__head p { margin: 3px 0 0; font-size: 13px; color: var(--overview-muted); overflow-wrap: anywhere; }
+.overview-map__title { display: flex; flex-wrap: wrap; align-items: center; gap: 0 16px; }
+.overview-map__title p { margin: 0; padding-left: 16px; border-left: 1px solid var(--overview-border); }
+.overview-monitor__compact { display: none; }
+.overview-empty {
+  border-top: 1px solid var(--overview-border); text-align: center; padding: 18px 10px 25px;
+  display: grid; justify-items: center; gap: 6px;
+  background: radial-gradient(ellipse 47% 57% at 50% 35%, var(--overview-wash), transparent);
 }
-.overview-readings button:is(:hover, [aria-pressed='true']) { background: var(--overview-hover); }
-.overview-readings__station { display: grid; gap: 1px; min-width: 0; }
-.overview-readings__name { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 13px; font-weight: 650; }
-.overview-readings strong { font-size: 17px; font-variant-numeric: tabular-nums; font-weight: 650; }
-.overview-readings small { color: var(--aeg-color-text-secondary); font-size: 11px; }
-.overview-readings button > :deep(.anticon) { color: var(--aeg-color-text-secondary); font-size: 11px; }
-.overview-card, .overview-counter {
-  min-width: 0;
-  border: 1px solid var(--overview-border);
-  border-radius: 14px;
-  background: var(--overview-face);
-}
-.overview-card { overflow: hidden; }
-html[data-theme='dark'] .overview-card,
-html[data-theme='dark'] .overview-counter {
-  --overview-wash: var(--dash-sky-light);
-  --overview-reflection: var(--overview-blue);
-  border-color: transparent;
-  background:
-    radial-gradient(ellipse 49% 88px at 1% -5%, color-mix(in srgb, var(--overview-wash) 36%, transparent), transparent) padding-box,
-    radial-gradient(ellipse 32% 49px at 67% -4%, color-mix(in srgb, var(--dash-sky-light) 27%, transparent), transparent) padding-box,
-    radial-gradient(ellipse 59% 43px at 74% 108%, color-mix(in srgb, var(--overview-reflection) 56%, transparent), transparent) padding-box,
-    linear-gradient(153deg, color-mix(in srgb, var(--overview-blue) 16%, var(--overview-face)), var(--overview-face) 68%) padding-box,
-    linear-gradient(126deg, color-mix(in srgb, var(--overview-wash) 72%, var(--overview-border)), var(--overview-border) 32% 78%,
-      color-mix(in srgb, var(--overview-blue) 41%, var(--overview-border))) border-box;
-  box-shadow: 0 8px 24px -12px color-mix(in srgb, var(--overview-blue) 29%, var(--aeg-color-command-deep));
-}
-.overview-card__head > div { min-width: 0; }
-.overview-card__head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 14px; padding: 14px 18px; }
-.overview-card__head h2 { display: flex; align-items: center; gap: 8px; margin: 0; color: var(--aeg-color-text); font-size: 17px; font-weight: 650; }
-.overview-card__head h3 { margin: 0; color: var(--aeg-color-text); font-size: 14px; }
-.overview-card__head h2 :deep(.anticon) { color: var(--aeg-color-brand); }
-html[data-theme='dark'] .overview-map > .overview-card__head h2 :deep(.anticon),
-html[data-theme='dark'] .overview-monitor > .overview-card__head h2 :deep(.anticon),
-html[data-theme='dark'] .overview-agents :deep(.agent-panel__title h2 .anticon) {
-  color: color-mix(in srgb, var(--dash-sky-light) 48%, var(--aeg-color-text));
-  filter: drop-shadow(0 0 1px var(--dash-sky-light))
-    drop-shadow(0 0 4px color-mix(in srgb, var(--dash-sky-light) 76%, transparent));
-}
-.overview-card__head p { margin: 3px 0 0; font-size: 12px; }
-.overview-card__head p, .overview-muted { color: var(--aeg-color-text-secondary); }
-.overview-muted { font-size: 11px; }
+.overview-empty svg { color: var(--overview-accent); width: 215px; max-width: 90%; margin-bottom: 6px; filter: drop-shadow(0 0 5px var(--overview-gleam)); }
+.overview-empty strong { font-size: 16px; font-weight: 600; }
+.overview-empty span { font-size: 13px; color: var(--overview-muted); }
 .overview-action {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  min-height: 38px;
-  padding: 0 10px;
-  border: 1px solid var(--overview-border);
-  border-radius: 8px;
-  background: transparent;
-  color: var(--aeg-color-text);
-  font: inherit;
-  font-size: 13px;
-  text-decoration: none;
-  white-space: nowrap;
-  cursor: pointer;
+  display: inline-flex; flex: none; align-items: center; justify-content: center; gap: 6px;
+  min-height: 40px; padding: 5px 10px;
+  border: 1px solid var(--overview-border); border-radius: 8px; background: var(--overview-face);
+  color: var(--aeg-color-text); font: inherit; font-size: 13px; text-decoration: none; cursor: pointer; white-space: nowrap;
 }
-.overview-action:hover { border-color: var(--aeg-color-brand); background: var(--overview-hover); }
-html[data-theme='light'] .overview-heading .overview-action:not(.overview-action--primary) {
-  background: color-mix(in srgb, var(--overview-face) 78%, transparent);
-}
-html[data-theme='light'] .overview-heading .overview-action:not(.overview-action--primary):hover {
-  background: var(--overview-hover);
-}
-.overview-action--primary {
-  border-color: var(--aeg-color-brand);
-  background: var(--aeg-color-brand);
-  color: var(--aeg-color-masthead-tab-ink);
-  font-weight: 650;
-}
-.overview-action--primary:hover { background: var(--aeg-color-brand); color: var(--aeg-color-masthead-tab-ink); }
-html[data-theme='dark'] .overview-action--primary {
-  border-color: var(--dash-sky-light);
-  background: linear-gradient(165deg, color-mix(in srgb, var(--dash-sky-light) 72%, white), var(--dash-sky-light) 42%, var(--aeg-color-brand));
-  color: var(--aeg-color-command-deep);
-  box-shadow: 0 3px 15px color-mix(in srgb, var(--dash-sky-light) 30%, transparent);
-}
-html[data-theme='dark'] .overview-action--primary:hover { filter: brightness(1.1); }
-.overview-counter:focus-visible, .overview-readings button:focus-visible, .overview-action:focus-visible {
-  outline: 2px solid var(--aeg-color-brand);
-  outline-offset: -2px;
-}
-.overview-map, .overview-secondary { scroll-margin-top: 8px; }
-.overview-secondary > .overview-card__head { padding-inline-end: 66px; }
+.overview-card__head .overview-action, .overview-monitor .overview-action { color: var(--overview-accent); border-color: transparent; background: transparent; padding-inline: 6px; }
+.overview-action[aria-expanded=true] .anticon { transform: rotate(180deg); }
+.overview-action:hover { border-color: var(--overview-border); color: var(--aeg-color-text); background: var(--overview-hover); }
+.overview :is(a, button, summary):focus-visible { outline: 2px solid var(--aeg-color-overview-accent); outline-offset: 1px; }
+
 .overview-map__viewport {
-  position: relative;
-  height: clamp(330px, 41svh, 515px);
-  margin-inline: 5px;
-  overflow: hidden;
-  border: 1px solid var(--overview-rule);
-  border-radius: 9px;
-  background: var(--overview-subtle);
+  position: relative; overflow: hidden;
+  height: clamp(340px, calc(100svh - 425px), 640px);
+  border-block: 1px solid var(--overview-border); background: var(--overview-subtle);
 }
 .overview-map__viewport :deep(.map-shell) { min-height: 0; }
-html[data-theme='dark'] .overview-map__viewport {
-  --aeg-color-map-floatbar-bg: color-mix(in srgb, var(--overview-face) 87%, transparent);
-  --aeg-color-map-panel-border: var(--overview-border);
+.overview-map__preview { position: absolute; inset: 0; z-index: 1; background: var(--aeg-color-terrain-bg); }
+.overview-map__preview :deep(.terrain-preview) { height: 100%; min-height: 0; }
+.overview-map__loading, .overview-map__open {
+  position: absolute; bottom: 12px; left: 50%; transform: translateX(-50%);
+  border-color: var(--overview-accent); white-space: nowrap;
 }
-html[data-theme='dark'] .overview-readings {
-  padding: 0;
-  border-radius: 10px;
-  background: linear-gradient(160deg, color-mix(in srgb, var(--dash-sky-light) 11%, var(--aeg-color-command-panel)), var(--overview-face));
+.overview-map__open, .overview-map__open:hover {
+  color: var(--aeg-color-command-deep); background: var(--overview-highlight); font-weight: 650;
+  box-shadow: inset 0 1px var(--aeg-color-glass-border), 0 0 19px var(--overview-gleam);
 }
-html[data-theme='dark'] .overview-readings li:first-child { border-top-color: transparent; }
-.overview-objects__bar {
-  display: grid;
-  grid-template-columns: max-content minmax(0, 1fr) max-content;
-  align-items: center;
-  gap: 12px;
-  min-height: 51px;
-  padding-inline: 24px 18px;
-}
-.overview-objects__bar h3 { margin: 0; color: var(--aeg-color-text); font-size: 15px; }
-.overview-objects__bar > .overview-muted { justify-self: end; white-space: nowrap; }
-.overview-map__preview {
-  position: absolute;
-  inset: 0;
-  z-index: 1;
-  background: var(--aeg-color-terrain-bg);
-}
-.overview-map__preview :deep(.terrain-preview) {
-  height: 100%;
-  min-height: 0;
-}
-.overview-map__open, .overview-map__loading { margin-inline-start: auto; }
-.overview-map__loading {
-  padding: 5px 8px;
-  border-radius: 6px;
-  background: var(--aeg-color-terrain-bg);
-  color: var(--aeg-color-terrain-ink);
-  font-size: 12px;
-}
-.overview-inbox { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; min-width: 0; }
-.overview-counter {
-  --counter-accent: var(--aeg-color-brand);
-  display: grid;
-  grid-template: 'value icon label action' auto 'value icon note action' auto / minmax(48px, max-content) auto minmax(0, 1fr) auto;
-  align-content: center;
-  align-items: center;
-  column-gap: clamp(7px, 1cqi, 14px);
-  min-height: 77px;
-  padding: 11px 15px;
-  color: var(--aeg-color-text);
-  font: inherit;
-  text-align: start;
-  cursor: pointer;
-}
-.overview-counter:hover { background: var(--overview-hover); }
-.overview-counter[aria-expanded='true'] {
-  border-color: color-mix(in srgb, var(--aeg-color-brand) 58%, var(--overview-border));
-  background: var(--overview-hover);
-}
-.overview-counter--alerts { --counter-accent: var(--aeg-color-status-warning); }
-.overview-counter.has-alerts { --counter-accent: var(--aeg-color-status-danger); }
-html[data-theme='dark'] .overview-counter {
-  --counter-glow: var(--dash-sky-light);
-  --counter-core: color-mix(in srgb, var(--counter-glow) 28%, var(--aeg-color-text));
-}
-html[data-theme='dark'] .overview-counter--alerts {
-  --counter-glow: var(--counter-accent);
-  --overview-wash: var(--counter-accent);
-  --overview-reflection: color-mix(in srgb, var(--counter-accent) 65%, var(--overview-blue));
-}
-html[data-theme='dark'] .overview-counter.has-alerts {
-  --counter-core: color-mix(in srgb, var(--aeg-color-status-warning) 32%, var(--aeg-color-text));
-}
-html[data-theme='dark'] .overview-counter:is(:hover, [aria-expanded='true']) {
-  border-color: color-mix(in srgb, var(--counter-glow) 50%, transparent);
-}
-.overview-counter__icon {
-  grid-area: icon;
-  display: grid;
-  place-items: center;
-  inline-size: 37px;
-  block-size: 37px;
-  border: 1px solid color-mix(in srgb, var(--counter-accent) 44%, transparent);
-  border-radius: 10px;
-  background: radial-gradient(ellipse at 25% 0%, color-mix(in srgb, var(--counter-accent) 21%, transparent), transparent 85%);
-  color: var(--counter-accent);
-  font-size: 18px;
-}
-html[data-theme='dark'] .overview-counter__icon {
-  border-color: color-mix(in srgb, var(--aeg-color-text) 8%, transparent);
-  background: color-mix(in srgb, var(--aeg-color-command-deep) 18%, transparent);
-  color: var(--counter-core);
-}
-html[data-theme='dark'] .overview-counter__icon :deep(svg) {
-  stroke: currentColor;
-  stroke-width: 14px;
-  stroke-linejoin: round;
-  paint-order: stroke fill;
-  filter: drop-shadow(0 0 1px var(--counter-glow))
-    drop-shadow(0 0 3px var(--counter-glow))
-    drop-shadow(0 0 7px color-mix(in srgb, var(--counter-glow) 68%, transparent));
-}
-.overview-counter__label { grid-area: label; min-width: 0; font-size: 14px; font-weight: 650; }
-.overview-counter small { grid-area: note; color: var(--aeg-color-text-secondary); font-size: 12px; }
-.overview-counter__value {
-  grid-area: value;
-  padding-inline-end: 16px;
-  border-inline-end: 1px solid var(--overview-rule);
-  color: var(--aeg-color-text);
-  font-size: clamp(32px, 3cqi, 40px);
-  font-weight: 650;
-  font-variant-numeric: tabular-nums;
-  line-height: 1;
-}
-.overview-counter.has-alerts .overview-counter__value { color: var(--counter-accent); }
-.overview-counter__link {
-  grid-area: action;
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  justify-self: end;
-  color: var(--aeg-color-text-secondary);
-  font-size: 12px;
-  white-space: nowrap;
-}
-.overview-counter:is(:hover, :focus-visible) .overview-counter__link { color: var(--aeg-color-text); }
-.overview-counter[aria-expanded='true'] .overview-counter__link :deep(.anticon) { transform: rotate(180deg); }
-.overview-inbox-detail { grid-column: 1 / -1; }
-.overview-inbox-detail .overview-card__head { padding-block: 8px; }
-.overview-inbox-detail :deep(.overview-follow .anticon) { font-size: 12px; }
-.overview-inbox-message {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px 12px;
-  padding: 0 18px 12px;
-  color: var(--aeg-color-text-secondary);
-  font-size: 12px;
-}
-.overview-inbox-rows { margin: 0; padding: 0 18px 8px; list-style: none; }
-.overview-inbox-rows > li { border-top: 1px solid var(--overview-rule); }
-.overview-inbox-row {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  gap: 10px;
-  align-items: center;
-  min-height: 52px;
-  padding: 7px 4px;
-  color: var(--aeg-color-text);
-  text-decoration: none;
-}
-.overview-inbox-row div { min-width: 0; display: grid; gap: 2px; }
-.overview-inbox-row strong { font-size: 13px; font-weight: 650; overflow-wrap: anywhere; }
-.overview-inbox-row small { color: var(--aeg-color-text-secondary); font-size: 11px; }
-.overview-inbox-row--link { border-radius: 5px; }
-.overview-inbox-row--link:hover { background: var(--overview-hover); }
-.overview-inbox-row--link:focus-visible { outline: 2px solid var(--aeg-color-brand); outline-offset: -2px; }
-.overview-inbox-row--link :deep(.anticon) { color: var(--aeg-color-text-secondary); font-size: 12px; }
-.overview-inbox-severity { font-size: 12px; font-weight: 650; }
-.overview-tabs {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 8px;
-  margin: 0;
-}
-.overview-tabs button, .overview-list button, .overview-icon, button.overview-follow {
-  border: 0;
-  background: transparent;
-  color: inherit;
-  font: inherit;
-  cursor: pointer;
-}
-.overview-tabs button {
-  position: relative;
-  min-height: 36px;
-  color: var(--aeg-color-text-secondary);
-  font-size: 13px;
-}
-.overview-tabs button + button::before {
-  position: absolute;
-  inset: 25% auto 25% 0;
-  border-inline-start: 1px solid var(--overview-rule);
-  content: '';
-}
-.overview-tabs button[aria-pressed='true'] {
-  color: var(--aeg-color-text);
-  font-weight: 650;
-}
-.overview-tabs button:is(:hover, :focus-visible) { color: var(--aeg-color-text); background: var(--overview-hover); }
-.overview-tabs button:focus-visible { outline: 2px solid var(--aeg-color-brand); outline-offset: -2px; }
-.overview-tab-count { margin-inline-start: 4px; color: var(--aeg-color-text-secondary); font-variant-numeric: tabular-nums; }
-.overview-list { display: grid; max-height: 250px; margin: 0; padding: 0 18px 10px; overflow: auto; list-style: none; }
-.overview-list li + li { border-top: 1px solid var(--overview-rule); }
+.overview-map__loading { border-radius: 6px; padding: 5px 8px; background: var(--aeg-color-terrain-bg); color: var(--aeg-color-terrain-ink); font-size: 12px; }
+
+.overview-objects { padding: 0 16px; }
+.overview-objects summary { display: flex; align-items: center; gap: 9px; cursor: pointer; padding: 8px 0; min-height: 48px; font-size: 14px; }
+.overview-objects summary::-webkit-details-marker { display: none; }
+.overview-objects summary span { color: var(--overview-muted); font-size: 13px; }
+.overview-objects summary .anticon { color: var(--overview-accent); font-size: 16px; }
+.overview-objects summary .overview-objects__toggle { margin-left: auto; font-size: 13px; }
+.overview-objects[open] .overview-objects__toggle { transform: rotate(180deg); }
+.overview-objects[open] { padding-bottom: 8px; }
+.overview-objects__bar { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 4px 10px; padding-bottom: 4px; }
+.overview-objects__bar small, .overview-inline-status { font-size: 12px; color: var(--aeg-color-text-secondary); }
+.overview-inline-status { margin: 5px 12px 8px; }
+.overview-tabs { display: flex; gap: 4px; }
+.overview-tabs button { border: 0; border-radius: 8px; padding: 5px 12px; min-height: 40px; background: transparent; color: var(--aeg-color-text-secondary); cursor: pointer; font: inherit; font-size: 13px; }
+.overview-tabs button:is(:hover, [aria-pressed='true']) { background: var(--overview-hover); color: var(--aeg-color-text); }
+.overview-list { margin: 0; padding: 0 8px 7px; list-style: none; }
+.overview-list li { border-top: 1px solid var(--overview-border); }
 .overview-list button {
-  display: flex;
-  width: 100%;
-  min-height: 42px;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 6px 4px;
-  border-radius: 5px;
-  text-align: left;
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  width: 100%; min-height: 44px; padding: 6px 8px; color: var(--aeg-color-text);
+  border: 0; background: transparent; font: inherit; text-align: start; cursor: pointer; line-height: 1.45;
 }
-.overview-list button:is(:hover, [aria-pressed='true']) {
-  background: var(--overview-hover);
-}
-.overview-list button > span { display: grid; min-width: 0; }
-.overview-list strong, .overview-selection strong { overflow-wrap: anywhere; }
-.overview-list strong { font-size: 13px; font-weight: 650; }
-.overview-list small { color: var(--aeg-color-text-secondary); font-size: 11px; }
-.overview-list b { font-size: 12px; white-space: nowrap; font-variant-numeric: tabular-nums; }
-.overview-empty { margin: 0; padding: 8px 18px 13px; color: var(--aeg-color-text-secondary); font-size: 12px; }
-.overview-selection { padding: 8px 12px; border-top: 1px solid var(--overview-border); background: var(--overview-subtle); }
-.overview-selection header { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
-.overview-selection p { margin: 1px 0 6px; color: var(--aeg-color-text-secondary); font-size: 12px; }
-.overview-icon { width: 38px; height: 38px; }
-.overview-icon:hover, .overview-follow:hover { color: var(--aeg-color-brand); }
-.overview-follow, button.overview-follow {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  min-height: 36px;
-  padding: 0;
-  color: var(--aeg-color-brand);
-  font-size: 13px;
-  text-decoration: none;
-}
-.overview-case-links { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; padding: 0 18px 10px; }
-.overview-case-links a {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 5px;
-  min-height: 54px;
-  padding: 6px 4px;
-  border-top: 1px solid var(--overview-rule);
-  color: var(--aeg-color-text);
-  text-decoration: none;
-}
-.overview-case-links a:hover { background: var(--overview-hover); }
-.overview-case-links span { display: grid; }
-.overview-case-links small { color: var(--aeg-color-text-secondary); font-size: 11px; }
-.overview-case-links :deep(.anticon) { color: var(--aeg-color-brand); }
-html[data-theme='dark'] .overview-agents :deep(.agent-board__labels) {
-  background: var(--aeg-color-command-panel);
-}
-html[data-theme='dark'] .overview-agents :deep(.agent:not(:hover):nth-of-type(even)) {
-  background: color-mix(in srgb, var(--dash-sky-light) 4%, transparent);
-}
-html[data-theme='dark'] .overview-case-links a {
-  position: relative;
-  isolation: isolate;
-  overflow: hidden;
-  padding-inline: 12px;
-  border: 1px solid var(--overview-rule);
-  border-radius: 9px;
-  background: linear-gradient(135deg, var(--overview-hover), var(--overview-face));
-}
-html[data-theme='dark'] .overview-case-links a:hover { border-color: var(--overview-border); }
-html[data-theme='dark'] .overview-case-links a::before {
-  position: absolute;
-  z-index: -1;
-  inset: 0 6% 0 auto;
-  width: 48%;
-  background: url('/backgrounds/aegis-glacier-ridge.png') right bottom / auto 100% no-repeat;
-  mask-image: linear-gradient(90deg, transparent, black 70%);
-  opacity: .28;
-  content: '';
-  pointer-events: none;
-}
-@container dashboard (min-width: 1100px) {
-  .overview-heading { padding: 8px 7px 0 26px; }
-  .overview-heading::before { inset: 12px auto auto 2px; inline-size: 6px; block-size: 36px; }
-  html[data-theme='dark'] .overview-heading { isolation: isolate; }
-  html[data-theme='dark'] .overview-heading::after {
-    position: absolute;
-    z-index: -1;
-    inset: -10px 12% -20px auto;
-    width: 37%;
-    background: color-mix(in srgb, var(--dash-sky-light) 22%, transparent);
-    mask: url('/backgrounds/aegis-overview-contours.svg') center / 100% 100% no-repeat;
-    content: '';
-    pointer-events: none;
+.overview-list button:is(:hover, [aria-pressed='true']) { background: var(--overview-hover); }
+.overview-list strong, .overview-list b { font-size: 13px; }
+.overview-list small { display: block; color: var(--aeg-color-text-secondary); font-size: 12px; }
+.overview-list button span { min-width: 0; overflow-wrap: anywhere; }
+.overview-list button b { text-align: end; font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+.overview-cases { grid-area: cases; padding: 0 16px 5px; }
+@media (min-width: 900px) {
+  .overview-summary:has(#overview-monitor-details) .overview-map { position: sticky; top: 0; }
+  .overview-summary:not(:has(.overview-objects[open], #overview-monitor-details, .agent-board)) .overview-cases {
+    align-self: stretch; display: grid; grid-template-rows: auto 1fr 1fr;
   }
-  .overview-heading :deep(.page-head__row) { gap: 24px; }
-  .overview-heading :deep(.page-head__title) { font-size: clamp(32px, 2.4cqi, 39px); line-height: 1.18; }
-  .overview-heading :deep(.page-head__status), .overview-heading :deep(.page-head__caption) { font-size: 16px; }
-  .overview-heading :deep(.page-head__caption) { line-height: 1.38; }
-  .overview-heading :deep(.page-head__status-dot) { width: 9px; height: 9px; }
-  .overview-heading :deep(.page-head__actions) { gap: 16px; }
-  .overview-heading .overview-action { min-width: 104px; transform: translateY(6px); }
-  .overview-heading .overview-action.ant-btn { min-height: 44px; }
-  .overview-heading .overview-action--primary { min-width: 122px; }
-  .overview-action { min-height: 44px; padding-inline: 13px; border-radius: 12px; font-size: 16px; }
-  .overview-inbox { gap: 20px; }
-  .overview-counter {
-    grid-template-columns: clamp(56px, 4.8cqi, 79px) auto minmax(0, 1fr) auto;
-    min-height: 83px;
-    column-gap: clamp(11px, 1.35cqi, 24px);
-    padding: 8px 22px 8px 26px;
-  }
-  .overview-counter__value { font-size: clamp(38px, 3.1cqi, 51px); }
-  .overview-counter__icon { inline-size: 62px; block-size: 62px; border-radius: 12px; font-size: 30px; }
-  .overview-counter__label { font-size: 20px; }
-  .overview-counter:not(.overview-counter--alerts) { grid-template-columns: clamp(48px, 3.8cqi, 64px) auto minmax(0, 1fr) auto; }
-  .overview-counter:not(:has(small)) .overview-counter__label { grid-row: 1 / -1; }
-  .overview-counter small, .overview-counter__link { font-size: 16px; }
-  .overview-summary {
-    grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr);
-    gap: 13px 19px;
-    margin-top: 4px;
-  }
-  .overview-map > .overview-card__head, .overview-monitor > .overview-card__head {
-    min-height: 75px;
-    padding: 12px 18px 13px 27px;
-  }
-  .overview-map > .overview-card__head { min-height: 83px; }
-  .overview-card__head h2, .overview-agents :deep(.agent-panel__head h2) { gap: 13px; font-size: 22px; font-weight: 700; }
-  .overview-agents :deep(.agent-panel__title h2 .anticon) { font-size: 20px; }
-  .overview-card__head p, .overview-agents :deep(.agent-panel__head p) { font-size: 16px; }
-  .overview-map__viewport { height: clamp(310px, 40.4svh, 510px); margin-inline: 15px 11px; border-radius: 12px; }
-  .overview-map__viewport :deep(.map-camera-controls button) { width: 46px; height: 43px; }
-  .overview-map__viewport :deep(.map-floatbar .map-settings-toggle.ant-btn-default) { width: 44px; height: 44px; }
-  .overview-objects__bar { min-height: 52px; padding-inline: 25px 18px; gap: 20px; }
-  .overview-objects__bar h3 { font-size: 17px; }
-  .overview-objects__bar .overview-muted, .overview-tabs button { font-size: 16px; }
-  .overview-empty--region-count { display: none; }
-  .overview-readings, html[data-theme='dark'] .overview-readings { margin: 0 16px 13px; }
-  .overview-readings { padding: 0; }
-  .overview-readings button { min-height: 52px; padding: 3px 15px 3px 17px; }
-  .overview-readings__name { font-size: 16px; }
-  .overview-readings strong { font-size: 20px; }
-  .overview-readings small, .overview-readings button > :deep(.anticon) { font-size: 14px; }
-  .overview-agents :deep(.agent-panel__head) { min-height: 72px; padding: 10px 17px 9px 26px; }
-  .overview-agents :deep(.agent-panel__summary) { font-size: 15px; }
-  .overview-agents :deep(.agent-panel__toggle) { width: 41px; height: 40px; border-radius: 11px; }
-  .overview-agents :deep(.agent-board) {
-    --agent-grid: minmax(0, 1.15fr) minmax(52px, .85fr) 58px 100px 14px;
-    max-height: 180px;
-    margin: 0 15px 28px;
-    padding: 0;
-    border-top: 0;
-  }
-  .overview-agents :deep(.agent-board__labels) { min-height: 34px; }
-  .overview-agents :deep(.agent) { min-height: 36px; }
-  .overview-agents :deep(.agent-board__labels), .overview-agents :deep(.agent) { padding-inline: 13px; font-size: 14px; }
-  .overview-agents :deep(.agent__id), .overview-agents :deep(.agent__type),
-  .overview-agents :deep(.agent__load), .overview-agents :deep(.agent__served) { font-size: 14px; }
-  .overview-secondary { margin-block-start: clamp(32px, 6.4svh, 63px); }
 }
-@container dashboard (max-width: 790px) {
-  .overview-summary { grid-template: 'monitor' 'risk' 'agents' / minmax(0, 1fr); gap: 10px; }
-  .overview-map__viewport { height: clamp(200px, 29svh, 260px); }
-  .overview-map__viewport.is-active { height: clamp(304px, 37svh, 410px); }
+.overview-cases h2 { min-height: 55px; }
+.overview-cases a {
+  display: flex; align-items: center; gap: 14px; min-height: 80px;
+  border-top: 1px solid var(--overview-border); text-decoration: none; color: var(--aeg-color-text); font-weight: 600; font-size: 15px;
+}
+.overview-cases a > svg {
+  width: 72px; flex-shrink: 0; padding: 4px 0; border-radius: 8px; color: var(--overview-accent);
+  stroke: currentColor; fill: none; stroke-width: 1.35; stroke-linejoin: round; stroke-linecap: round;
+  background: linear-gradient(145deg, color-mix(in srgb, currentColor 22%, transparent), var(--aeg-color-brand-soft) 72%, transparent);
+  box-shadow: inset 0 1px color-mix(in srgb, currentColor 45%, transparent), 0 3px 13px var(--aeg-color-brand-soft);
+}
+.overview-cases a > svg path { filter: drop-shadow(0 0 4px var(--overview-gleam)); }
+.overview-cases a:last-child > svg { color: var(--aeg-color-brand-hover); }
+.overview-cases a:hover { color: var(--overview-accent); }
+.overview-cases small { display: block; margin-top: 3px; color: var(--overview-muted); font-size: 13px; font-weight: 400; }
+.overview-cases a .anticon { margin-inline-start: auto; color: var(--overview-muted); }
+@media (prefers-reduced-motion: no-preference) {
+  .overview-objects__toggle, .overview-action .anticon { transition: transform var(--aeg-motion-fast); }
+  .overview-selection { animation: detail-enter var(--aeg-motion-fast) ease-out; }
+  @keyframes detail-enter { from { opacity: .65; transform: translateY(4px); } }
+}
+@media (max-width: 899px) {
+  .overview { gap: 10px; --overview-radius: 12px; }
+  .overview-summary { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto; grid-template-areas: 'summary' 'map' 'detail' 'agents' 'cases'; gap: 10px; }
+  .overview-map { position: static; }
+  .overview-selection { grid-area: detail; }
+  .overview-summary:not(:has(.overview-selection)) { grid-template-areas: 'summary' 'map' 'agents' 'cases'; }
+  .overview-map__title { display: block; }
+  .overview-map__title p { border: 0; padding: 0; margin-top: 3px; }
+  .overview-monitor__compact { display: block; }
+  .overview-empty, .overview-cases a > svg, .overview-cases small, .overview-cases h2 .anticon { display: none; }
+  .overview-cases { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; padding: 0 1px; justify-content: space-between; border: 0; background: none; box-shadow: none; }
+  .overview-cases a, .overview-cases h2 { min-height: 44px; font-size: 13px; border: 0; gap: 4px; }
+  .overview-cases a { color: var(--overview-accent); }
+  .overview-card__head h2 { font-size: 16px; }
+  .overview-card__head { min-height: 56px; padding: 9px 11px; }
+  .overview-card__head p { font-size: 12px; }
+  .overview-objects { padding-inline: 11px; }
+  .overview-objects summary { min-height: 44px; }
+  .overview-objects summary span { font-size: 12px; }
+  .overview-map__viewport { height: clamp(186px, 26svh, 288px); }
+  .overview-map__viewport.is-active { height: clamp(300px, 44svh, 425px); }
   .overview-map__viewport.is-active.has-debug-tools { height: clamp(535px, 75svh, 660px); }
-  .overview-map__preview :deep(.terrain-preview__regions) { display: none; }
 }
-@media (max-width: 640px) {
-  .overview-secondary > .overview-card__head { padding-inline-end: 14px; }
+@media (max-width: 470px) {
+  .overview-heading :deep(.page-head__row) { gap: 3px 8px; }
+  .overview-heading :deep(.page-head__status) { flex: 1; font-size: 12px; }
+  .overview-heading :deep(.page-head__actions) { margin-inline-start: 0; }
+  .overview-action { min-height: 44px; padding-inline: 7px; font-size: 13px; }
+  .overview-map__open { padding-inline: 15px; }
 }
-@container dashboard (max-width: 470px) {
-  .overview-heading { padding: 4px 0 4px 11px; }
-  .overview-heading::before { inset-block-start: 10px; }
-  .overview-heading :deep(.page-head__row) { display: grid; grid-template: 'title actions' auto 'status status' auto / minmax(0, 1fr) auto; }
-  .overview-heading :deep(.page-head__title) { grid-area: title; }
-  .overview-heading :deep(.page-head__actions) { grid-area: actions; gap: 6px; }
-  .overview-heading :deep(.page-head__status) { grid-area: status; }
-  .overview-card__head { padding: 11px 12px; }
-  .overview-inbox { gap: 10px; }
-  .overview-counter {
-    grid-template: 'icon label label' minmax(27px, auto) 'value value action' 32px 'note note note' auto / auto minmax(0, 1fr) auto;
-    align-content: start;
-    gap: 5px 4px;
-    min-height: 104px;
-    padding: 10px 11px;
-  }
-  .overview-counter__icon { inline-size: 27px; block-size: 27px; border-radius: 7px; font-size: 14px; }
-  .overview-counter__label, .overview-counter small { font-size: 12px; }
-  .overview-counter__value { align-self: end; padding: 0; border: 0; font-size: 32px; }
-  .overview-counter__link { align-self: end; gap: 4px; font-size: 11px; }
-  .overview-inbox-message, .overview-inbox-rows { padding-inline: 12px; }
-  .overview-readings, .overview-list, .overview-empty { padding-inline: 12px; }
-  .overview-objects__bar { grid-template-columns: 1fr auto; gap: 0 6px; padding: 8px 12px 4px; }
-  .overview-objects__bar .overview-muted { grid-area: 1 / 2; }
-  .overview-tabs { grid-column: 1 / -1; }
-  .overview-case-links { padding-inline: 12px; }
-  .overview-map__open { padding-inline: 7px; font-size: 12px; }
-}
-@media (forced-colors: active) {
-  .overview-card, .overview-counter, .overview-counter__icon { border-color: ButtonText; }
+@media (max-width: 470px) and (max-height: 700px) {
+  .overview, .overview-summary { gap: 7px; }
+  .overview-card__head { min-height: 52px; padding-block: 5px; }
+  .overview-map__viewport:not(.is-active) { height: 155px; }
+  .overview-map__open { bottom: 6px; }
 }
 </style>

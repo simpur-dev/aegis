@@ -83,6 +83,7 @@ export interface TelemetryQuery {
   station_id?: string
   metric?: string
   region_code?: string
+  field_only?: boolean
   limit?: number
 }
 

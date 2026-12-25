@@ -87,7 +87,7 @@ let sceneSeq = 0
 /** 画布内部读不到 CSS 变量，所以主题要显式喂给场景（见 `@/theme/map`）。 */
 const { resolved: themeMode } = useTheme()
 const props = defineProps<{ embedded?: boolean; snapshot?: OverviewSnapshot | null; selection?: OverviewSelection }>()
-const emit = defineEmits<{ select: [selection: OverviewSelection]; ready: []; refresh: [] }>()
+const emit = defineEmits<{ select: [selection: OverviewSelection]; ready: []; unavailable: []; refresh: []; unlocated: [value: boolean] }>()
 const route = useRoute()
 const router = useRouter()
 const overviewEmbedded = computed(() => !!props.embedded && props.snapshot !== undefined)
@@ -441,9 +441,7 @@ let mapReadySent = false
 const overviewMonitor = computed(() => props.snapshot?.monitor.data)
 const overviewRiskRows = computed(() => props.snapshot?.risk.data?.items)
 const overviewWarningRows = computed(() => {
-  const fieldWarnings = new Set(overviewRiskRows.value?.map((risk) => risk.warning_id))
-  const selected = props.selection?.kind === 'warning' ? props.selection.warningId : undefined
-  return props.snapshot?.warnings.data?.items.filter((row) => fieldWarnings.has(row.warning_id) || row.warning_id === selected)
+  return props.snapshot?.warnings.data?.items.filter(row => row.source_scope === 'field' && row.released_at && !row.revoked_at)
 })
 const overviewFeatures = computed(() => props.snapshot?.map?.data?.features)
 
@@ -729,7 +727,8 @@ async function initScene(): Promise<void> {
   } catch (error) {
     if (seq !== sceneSeq) return
     sceneError.value = error instanceof Error ? error.message : String(error)
-    message.error('三维地图加载失败，可继续查看图层面板')
+    if (overviewEmbedded.value) emit('unavailable')
+    else message.error('三维地图加载失败，可继续查看图层面板')
   } finally {
     if (seq === sceneSeq) sceneLoading.value = false
   }
@@ -852,6 +851,7 @@ const selectionTarget = computed(() => {
   let selectionRegion = selection.regionCode
   if (selection.kind === 'station') featureId = `station:${selection.stationId}`
   if (selection.kind === 'warning') {
+    if (overviewEmbedded.value && !overviewWarningRows.value?.some(row => row.warning_id === selection.warningId)) return null
     if (!selectionRegion) {
       const warningList = overviewEmbedded.value ? overviewWarningRows.value : warnings.value
       selectionRegion = warningList?.find((warning) => warning.warning_id === selection.warningId)?.region_codes[0] ?? ''
@@ -881,6 +881,7 @@ watch(() => JSON.stringify(selectionTarget.value), () => {
   const target = selectionTarget.value
   selectedId.value = target?.featureId ?? null
   if (overviewEmbedded.value) regionCode.value = target?.selectionRegion ?? ''
+  if (overviewEmbedded.value) emit('unlocated', !!target && !target.extent)
   focusNote.value = target?.note ?? ''
   if (!target?.extent) return
   const { west, south, east, north } = target.extent
@@ -1486,7 +1487,7 @@ watch(visibility, (value) => {
         <button type="button" aria-label="缩小地图" @click="zoomMap(-1)"><MinusOutlined /></button>
       </div>
     </div>
-    <div v-else-if="!tibetDisplay && (!settingsOpen || (isCase && !compact)) && (weatherOpen || (compact ? mobilePane === null : panelsCollapsed || localSatellite))" class="map-camera-controls" role="group" aria-label="地图视角">
+    <div v-else-if="!tibetDisplay && (summaryTools || (!settingsOpen || (isCase && !compact)) && (weatherOpen || (compact ? mobilePane === null : panelsCollapsed || localSatellite)))" class="map-camera-controls" role="group" aria-label="地图视角">
       <button v-if="!localSatellite" type="button" :aria-label="overhead ? '切换倾斜视角' : '切换俯视视角'" :title="overhead ? '切换倾斜视角' : '切换俯视视角'" @click="changePerspective">
         <CompassOutlined aria-hidden="true" />
       </button>
@@ -1699,7 +1700,8 @@ watch(visibility, (value) => {
       </a-button>
     </div>
 
-    <div v-if="!isCase || embedded || tilesLoading" class="scene-bar" :class="{ 'is-compact': compact }" v-show="!compact || (mobilePane === null && !weatherOpen)">
+    <div v-if="summaryTools ? plottedTotal || unlocated.length || tilesLoading : !isCase || embedded || tilesLoading"
+      class="scene-bar" :class="{ 'is-compact': compact }" v-show="!compact || (mobilePane === null && !weatherOpen)">
       <!-- 视野与缩放是 Cesium 相机的量，高德档下没有这两个数，别摆一个假"未就绪" -->
       <span v-if="!wideWorkspace && !compact && !isCase && basemapMode === 'offline'">
         视野：{{
@@ -1708,11 +1710,12 @@ watch(visibility, (value) => {
             : '未就绪'
         }}
       </span>
-      <span v-if="!isCase || embedded">业务上图 {{ plottedTotal }} · 未定位 {{ unlocated.length }}</span>
+      <span v-if="summaryTools && (plottedTotal || unlocated.length)">已定位 {{ plottedTotal }}<template v-if="unlocated.length"> · 未定位 {{ unlocated.length }}</template></span>
+      <span v-else-if="!summaryTools && (!isCase || embedded)">业务上图 {{ plottedTotal }} · 未定位 {{ unlocated.length }}</span>
       <span v-if="!wideWorkspace && !compact && !isCase && basemapMode === 'offline'">· 缩放 {{ zoom }}</span>
       <span v-if="!compact && plan.clustered" class="hint">· 已按网格聚合（圆点上的数字=该格要素数）</span>
       <!-- 底图来源与坐标系要说在画面上：只写在代码注释里，看图的人无从知道落点被纠过偏 -->
-      <span v-if="compact" class="hint">· {{ basemapSummary }}</span>
+      <span v-if="compact && !summaryTools" class="hint">· {{ basemapSummary }}</span>
       <span v-if="basemapMode === 'offline' && tilesLoading" class="scene-bar__loading">地形瓦片加载中</span>
     </div>
   </div>

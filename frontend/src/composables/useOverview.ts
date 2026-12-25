@@ -54,14 +54,26 @@ export function useOverview(scope: Readonly<Ref<OverviewScopeQuery>>, previousGl
     }
     const attempt = new AbortController()
     const requestScope = scope.value
+    const scoped = !!(requestScope.region_code || requestScope.station_id || requestScope.warning_id || requestScope.metric)
+    // 选中后只先读取目标。后续轮询同时更新仍在地图上的其它区划，共用取消信号。
+    const updateContext = scoped && !!globalSnapshot.value && !!snapshot.value
     controller = attempt
     refreshing.value = true
     try {
-      const next = await fetchOverview(attempt.signal, requestScope)
+      const [next, context] = await Promise.all([
+        fetchOverview(attempt.signal, requestScope),
+        updateContext ? fetchOverview(attempt.signal).catch(() => null) : undefined,
+      ])
       if (disposed || attempt.signal.aborted) return
-      snapshot.value = mergeOverview(snapshot.value, next)
-      if (!requestScope.region_code && !requestScope.station_id && !requestScope.metric) globalSnapshot.value = snapshot.value
-      requestFailed.value = false
+      if (context) globalSnapshot.value = mergeOverview(globalSnapshot.value, context)
+      const previous = snapshot.value
+      snapshot.value = mergeOverview(previous, next)
+      if (!scoped) globalSnapshot.value = snapshot.value
+      else if (!previous && globalSnapshot.value) {
+        snapshot.value.alerts = retainSection(globalSnapshot.value.alerts, next.alerts)
+        snapshot.value.workflows = retainSection(globalSnapshot.value.workflows, next.workflows)
+      }
+      requestFailed.value = context === null
     } catch {
       if (!attempt.signal.aborted && !disposed) requestFailed.value = true
     } finally {
@@ -103,7 +115,7 @@ export function useOverview(scope: Readonly<Ref<OverviewScopeQuery>>, previousGl
     refreshing.value = false
     requestFailed.value = false
     const current = scope.value
-    snapshot.value = !current.region_code && !current.station_id && !current.metric ? globalSnapshot.value : null
+    snapshot.value = !current.region_code && !current.station_id && !current.warning_id && !current.metric ? globalSnapshot.value : null
     void refresh()
   }, { flush: 'sync' })
 

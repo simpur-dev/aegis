@@ -13,6 +13,7 @@ import {
 } from '@ant-design/icons-vue'
 
 import api from '@/api/client'
+import { authRejected, serviceToken } from '@/api/serviceToken'
 import ServiceTokenBar from '@/components/ServiceTokenBar.vue'
 import AssistantDock from '@/components/assistant/AssistantDock.vue'
 import { useAlerts } from '@/composables/useAlerts'
@@ -70,7 +71,7 @@ function placeNavHighlight(animate = false): void {
   highlight.style.setProperty('--nav-highlight-x', `${target}px`)
   highlight.style.width = `${width}px`
   if (!frame || Math.abs(travel) < 1) return
-
+  const duration = route.name === 'dashboard' ? 240 : 380
   const direction = Math.sign(travel)
   const stretch = Math.min(0.13, Math.abs(travel) / width * 0.075)
   const transformAt = (x: number, scaleX = 1, scaleY = 1) => `translateX(${x}px) scale(${scaleX}, ${scaleY})`
@@ -79,14 +80,14 @@ function placeNavHighlight(animate = false): void {
     { transform: transformAt(from + travel * 0.66 - width * stretch * 0.4, 1 + stretch, 0.95), offset: 0.38 },
     { transform: transformAt(target + direction * 2.5, 0.993), offset: 0.82 },
     { transform: transformAt(target) },
-  ], { duration: 380, easing: 'cubic-bezier(.2,.66,.34,1)' })
+  ], { duration, easing: 'cubic-bezier(.2,.66,.34,1)' })
   const shineStops = ['translateX(-108%)', 'translateX(169%)']
   if (direction < 0) shineStops.reverse()
   shineMotion = shine.animate([
     { opacity: 0, transform: shineStops[0] },
     { opacity: 0.42, offset: 0.46 },
     { opacity: 0, transform: shineStops[1] },
-  ], { duration: 360, easing: 'ease-out' })
+  ], { duration: duration - 20, easing: 'ease-out' })
 }
 
 const resetNavHighlight = () => placeNavHighlight()
@@ -122,14 +123,21 @@ let timer: number | undefined
 let uninstallSelectA11y: (() => void) | undefined
 
 async function probe(): Promise<void> {
+  if (!navigator.onLine) {
+    health.value = null
+    return
+  }
   try {
-    health.value = await api.health()
+    const result = await api.health()
+    health.value = navigator.onLine ? result : null
   } catch {
     health.value = null
   }
 }
 
 onMounted(() => {
+  window.addEventListener('online', probe)
+  window.addEventListener('offline', probe)
   void probe()
   uninstallSelectA11y = installSelectA11y()
   reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)')
@@ -146,6 +154,8 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  window.removeEventListener('online', probe)
+  window.removeEventListener('offline', probe)
   if (timer) window.clearInterval(timer)
   uninstallSelectA11y?.()
   reduceMotion?.removeEventListener('change', resetNavHighlight)
@@ -327,7 +337,11 @@ const statusTitle = computed<string>(() =>
             <component :is="Component" v-else />
           </RouterView>
           <!-- 服务令牌条常驻页脚：一台机器填一次，但"这台开了鉴权"必须每页都说得出口（§4.8.1） -->
-          <ServiceTokenBar v-if="!immersive && route.name !== 'metrics' && route.name !== 'monitor'" />
+          <details v-if="route.name === 'dashboard'" class="overview-settings" :open="authRejected">
+            <summary>服务令牌设置 · {{ authRejected ? '验证失败' : serviceToken ? '已设置' : '未设置' }}</summary>
+            <ServiceTokenBar />
+          </details>
+          <ServiceTokenBar v-else-if="!immersive && route.name !== 'metrics' && route.name !== 'monitor'" />
           <!-- 页脚跟着内容走，不钉在视口底：钉着的话每一页都永久吃掉一条，
                而编排页那种"占满一屏"的布局还要去猜它的高度 -->
           <footer v-if="!immersive" class="footer">
@@ -1228,17 +1242,32 @@ html[data-theme='dark'] .is-assistant {
   --workspace-ambient: radial-gradient(ellipse at 57% 65%, var(--aeg-color-command-panel), transparent 68%);
 }
 html[data-theme='dark'] .is-dashboard {
-  --workspace-ambient: radial-gradient(ellipse 65% 44% at 54% 26%,
-      color-mix(in srgb, var(--aeg-color-brand-alt) 17%, transparent), transparent),
-    radial-gradient(ellipse 56% 130px at 66% 100%,
-      color-mix(in srgb, var(--workspace-sky) 13%, transparent), transparent);
+  --workspace-ambient:
+    radial-gradient(ellipse 62% 60% at 88% 53%, color-mix(in srgb, var(--aeg-color-brand-active) 28%, transparent), transparent),
+    radial-gradient(ellipse 72% 46% at 19% 98%, var(--aeg-color-command-glow), transparent);
 }
-html[data-theme='dark'] .is-dashboard > .app-backdrop {
-  background: linear-gradient(171deg, var(--aeg-color-command-panel), var(--aeg-color-command-deep) 73%);
+.app-shell.is-dashboard .topnav__item[aria-current] .topnav__number {
+  border-color: var(--aeg-color-glass-border);
+  background: linear-gradient(140deg, var(--workspace-sky), var(--aeg-color-brand-hover));
+  color: var(--aeg-color-command-deep);
+  box-shadow: 0 0 15px var(--aeg-color-command-glow), inset 0 1px var(--aeg-color-glass-border);
 }
-html[data-theme='dark'] .is-dashboard .workspace-footer-mesh {
-  mask-image: linear-gradient(180deg, transparent, black 44%, black 62%, transparent);
-  opacity: .64;
+.is-dashboard .workspace-nav__item { position: relative; border-radius: 10px; }
+.is-dashboard .workspace-nav__item[aria-current]::after {
+  content: ''; position: absolute; inset: auto 10% -1px;
+  height: 2px; border-radius: 4px;
+  background: linear-gradient(90deg, transparent, var(--workspace-sky) 28%, var(--workspace-sky) 72%, transparent);
+  box-shadow: 0 0 12px var(--workspace-sky);
+}
+.is-dashboard .mobile-nav {
+  background: linear-gradient(180deg, var(--aeg-color-command-panel), var(--aeg-color-masthead-bg));
+  border-color: color-mix(in srgb, var(--workspace-sky) 52%, var(--aeg-color-border));
+  box-shadow: 0 -4px 20px var(--aeg-color-command-glow);
+}
+.is-dashboard .mobile-nav__item[aria-current] .mobile-nav__icon {
+  background: linear-gradient(145deg, var(--workspace-sky), var(--aeg-color-brand-hover));
+  color: var(--aeg-color-command-deep);
+  box-shadow: 0 0 16px var(--aeg-color-command-glow), inset 0 1px var(--aeg-color-glass-border);
 }
 @media (max-width: 1219px) {
   .app-shell { --workspace-masthead-height: 151px; }
@@ -1247,7 +1276,21 @@ html[data-theme='dark'] .is-dashboard .workspace-footer-mesh {
   .app-shell { --workspace-masthead-height: 101px; }
 }
 .main-content.is-overview {
-  padding-top: var(--aeg-space-s4);
+  padding-top: 8px;
+}
+.overview-settings {
+  max-width: 1800px; margin: 20px auto 0; font-size: 13px; color: var(--aeg-color-text-secondary);
+}
+.overview-settings summary { cursor: pointer; min-height: 44px; padding: 11px 0; width: fit-content; }
+.overview-settings .tok { flex-wrap: wrap; }
+.overview-settings .tok__hint { flex-basis: 100%; white-space: normal; }
+.overview-settings :is(.tok__input, .tok__btn) { min-height: 40px; }
+@media (min-width: 641px) {
+  .app-shell.is-dashboard .assistant-dock.is-overview {
+    top: calc(var(--workspace-masthead-height) - 45px); bottom: auto;
+    right: var(--workspace-header-gutter, 24px); width: 38px; height: 38px;
+    border: 1px solid var(--aeg-color-border-strong); box-shadow: none; filter: none;
+  }
 }
 @media (min-width: 1220px) {
   .app-shell {

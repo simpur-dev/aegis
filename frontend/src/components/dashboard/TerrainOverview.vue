@@ -1,11 +1,10 @@
 <script setup lang="ts">
-import { EnvironmentOutlined } from '@ant-design/icons-vue'
 import { computed } from 'vue'
 
 import { RISK_COLORS, RISK_LABELS } from '@/api/types'
 import type { RiskCell } from './RiskWall.vue'
 
-const props = defineProps<{ cells: RiskCell[]; hasSnapshot: boolean; selectedId: string | null }>()
+const props = defineProps<{ cells: RiskCell[]; hasSnapshot: boolean; selectedId: string | null; statusLabel: string }>()
 const emit = defineEmits<{ select: [region: string] }>()
 
 const riskRegions = computed(() => props.cells.filter((cell) => cell.level < 5 && cell.region !== '未标注区域'))
@@ -14,7 +13,7 @@ const featuredRegions = computed(() => {
   const selected = riskRegions.value.find((cell) => cell.region === props.selectedId)
   return selected && !priority.includes(selected) ? [...priority.slice(0, 2), selected] : priority
 })
-const levels = [1, 2, 3, 4, 5] as const
+const levels = [1, 2, 3, 4] as const
 const legend = computed(() => levels.map((level) => ({
   level,
   count: riskRegions.value.filter((region) => region.level === level).length,
@@ -22,10 +21,9 @@ const legend = computed(() => levels.map((level) => ({
 </script>
 
 <template>
-  <section class="terrain-preview" aria-label="风险概览" data-testid="dashboard-terrain">
+  <section class="terrain-preview" :aria-label="'风险概览 · ' + statusLabel" data-testid="dashboard-terrain">
     <img class="terrain-preview__image" src="/backgrounds/tibet-relief.webp" alt="" width="2124" height="740" />
     <header class="terrain-preview__head">
-      <span class="terrain-preview__pill"><EnvironmentOutlined aria-hidden="true" /> 风险区域 <strong>{{ hasSnapshot ? riskRegions.length : '—' }}</strong></span>
       <small class="terrain-preview__credit">地形示意</small>
       <slot name="action" />
     </header>
@@ -45,7 +43,7 @@ const legend = computed(() => levels.map((level) => ({
         </button>
       </li>
     </ul>
-    <aside class="terrain-preview__key" aria-label="风险等级图例">
+    <aside v-if="riskRegions.length" class="terrain-preview__key" aria-label="风险等级图例">
       <ul class="terrain-preview__legend">
         <li v-for="entry in legend" :key="entry.level" :style="{ '--risk-color': RISK_COLORS[entry.level] }">
           <span class="terrain-preview__dot" aria-hidden="true"></span>
@@ -132,9 +130,6 @@ html[data-theme='dark'] .terrain-preview__key {
   border-color: var(--dash-detail-rim);
   background: var(--dash-detail-face);
 }
-.terrain-preview__head .terrain-preview__pill > :first-child {
-  color: var(--aeg-color-terrain-accent);
-}
 .terrain-preview__pill {
   display: inline-flex;
   align-items: center;
@@ -196,31 +191,26 @@ html[data-theme='dark'] .terrain-preview__key {
 .terrain-preview__mock {
   color: var(--aeg-color-terrain-accent);
 }
-@container dashboard (max-width: 520px) {
+@media (max-width: 899px) {
   .terrain-preview {
-    grid-template: 'head' auto 'regions' 1fr 'key' auto / minmax(0, 1fr);
-    min-height: 300px;
+    grid-template: 'head' auto 'regions' 1fr / minmax(0, 1fr);
+    min-height: 0;
+    padding: 8px 10px 60px;
   }
   .terrain-preview__image {
     object-fit: contain;
-    object-position: center 25%;
+    object-position: center;
+    height: calc(100% - 44px);
   }
   html[data-theme='dark'] .terrain-preview__image {
-    --terrain-fade-top: 12%;
-    --terrain-fade-bottom: 88%;
-    inset-block: 45px auto;
-    height: auto;
-    object-position: center;
+    mask-image: none;
   }
   .terrain-preview__regions {
-    align-self: end;
+    align-self: end; flex-wrap: nowrap; overflow-x: auto; scroll-snap-type: x proximity;
   }
-  .terrain-preview__key {
-    width: auto;
-  }
-  .terrain-preview__legend {
-    display: flex;
-    flex-wrap: wrap;
-  }
+  .terrain-preview__regions li { flex-shrink: 0; scroll-snap-align: start; }
+  .terrain-preview__key { display: none; }
+  .terrain-preview__credit { font-size: 12px; }
+  .terrain-preview__region { min-height: 40px; }
 }
 </style>

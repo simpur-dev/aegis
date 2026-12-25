@@ -270,11 +270,15 @@ const ledgerReadings = computed<TelemetryReading[]>(() =>
  */
 let requestToken = 0
 
+function telemetryWindow(): TelemetryQuery {
+  return props.embedded ? { limit: WINDOW_LIMIT, field_only: true } : { limit: WINDOW_LIMIT }
+}
+
 async function load(): Promise<void> {
   const token = ++requestToken
   loading.value = true
   try {
-    const query: TelemetryQuery = { limit: WINDOW_LIMIT }
+    const query = telemetryWindow()
     if (region.value !== '') query.region_code = region.value
     if (metric.value !== '') query.metric = metric.value
     const data = await api.telemetry(query)
@@ -294,7 +298,7 @@ async function load(): Promise<void> {
 
 /** 下拉底仓：锚点清单给全量区域，一次不筛的取样给指标名。任一失败都退回"至少还能用读数推"。 */
 async function loadCatalog(): Promise<void> {
-  const [anchors, sample] = await Promise.allSettled([mapApi.regionAnchors(), api.telemetry({ limit: WINDOW_LIMIT })])
+  const [anchors, sample] = await Promise.allSettled([mapApi.regionAnchors(), api.telemetry(telemetryWindow())])
   const anchorList = anchors.status === 'fulfilled' ? normalizeAnchors(anchors.value) : []
   const sampleList = sample.status === 'fulfilled' ? sample.value.items : []
   catalog.value = {
@@ -469,14 +473,15 @@ onBeforeUnmount(() => {
 
     <a-card v-if="!drillView" class="monitor-card data-workspace-panel monitor-filter" size="small">
       <template #title>
-        <h2 class="monitor-card__title">
+        <h2 :id="embedded ? 'overview-monitor-title' : undefined" class="monitor-card__title">
           <AreaChartOutlined v-if="embedded" aria-hidden="true" />
           <SlidersOutlined v-else aria-hidden="true" />
           {{ embedded ? '现场监测' : '数据筛选' }}
         </h2>
       </template>
       <template v-if="embedded" #extra>
-        <a-button size="small" type="primary" data-testid="open-report" @click="reportOpen = true">人工上报</a-button>
+        <a-button size="small" data-testid="open-report" @click="reportOpen = true">人工上报</a-button>
+        <slot name="monitor-actions" />
       </template>
       <div class="ops-filters">
         <div class="ops-filters__field">
@@ -500,7 +505,7 @@ onBeforeUnmount(() => {
       <FreshnessBar
         :fetched-at="fetchedAt"
         :stacked="compact"
-        :label="`最近 ${WINDOW_LIMIT} 条 · 每 ${REFRESH_MS / 1000} 秒刷新`"
+        :label="`${fetchedAt ? '已读取 ' + readings.length + ' 条 · ' : ''}每 ${REFRESH_MS / 1000} 秒刷新`"
         :interval-ms="REFRESH_MS"
         class="monitor-freshness"
       />
@@ -777,6 +782,8 @@ onBeforeUnmount(() => {
 .is-monitor-embedded .monitor-card :deep(.ant-card-head) { min-height: 42px; border-bottom: 0; padding-inline: 14px; }
 .is-monitor-embedded .monitor-card :deep(.ant-card-body) { padding: 6px 14px 12px; }
 .is-monitor-embedded .monitor-card__title { gap: 7px; font-size: 16px; }
+.is-monitor-embedded .monitor-filter :deep(.ant-card-extra) { display: flex; align-items: center; gap: 6px; }
+.is-monitor-embedded .monitor-filter :deep(.ant-card-head) { padding-top: 6px; }
 .is-monitor-embedded .monitor-filter.data-workspace-panel { border-bottom: 1px solid var(--duty-border, var(--aeg-color-border)); }
 .is-monitor-embedded .monitor-filter .ops-filters {
   width: 100%; min-width: 0; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px;

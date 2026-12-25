@@ -89,6 +89,7 @@ describe('监测页的实时性：标题写着"最新"，数据就不能冻在�
     await wrapper.setProps({ regionCode: '540121' })
     await flushPromises()
     expect(mockedTelemetry).toHaveBeenLastCalledWith(expect.objectContaining({ region_code: '540121' }))
+    expect(mockedTelemetry.mock.calls.every(([query]) => query?.field_only)).toBe(true)
     expect(wrapper.find('details.monitor-ledger-wrap').attributes('open')).toBeUndefined()
     expect(wrapper.get('[data-testid="open-report"]').text()).toContain('人工上报')
     expect(wrapper.text()).toContain('现场监测')

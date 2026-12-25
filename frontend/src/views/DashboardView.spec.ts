@@ -4,19 +4,16 @@ import { createMemoryHistory, createRouter, RouterView } from 'vue-router'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { api } from '@/api/client'
-import type { AlertDto } from '@/api/alerts'
-import { fetchOverview, type OverviewRisk, type OverviewSnapshot } from '@/api/overview'
-import type { InstanceDetail } from '@/api/workflow/contract'
+import { fetchOverview, fetchOverviewInbox, type OverviewRisk, type OverviewSnapshot } from '@/api/overview'
 import type { StreamEvent } from '@/composables/useEventStream'
 import DashboardView from '@/views/DashboardView.vue'
 
 vi.mock('@/api/overview', async (importOriginal) => ({
   ...await importOriginal<typeof import('@/api/overview')>(),
   fetchOverview: vi.fn(),
+  fetchOverviewInbox: vi.fn(),
 }))
 vi.mock('@/api/client', () => ({ api: { agents: vi.fn() } }))
-const listWorkflows = vi.hoisted(() => vi.fn())
-vi.mock('@/api/workflow/client', () => ({ createDefaultWorkflowClient: () => ({ instances: listWorkflows }) }))
 vi.mock('@/views/MapView.vue', () => ({
   default: {
     props: ['snapshot', 'selection'],
@@ -30,13 +27,11 @@ vi.mock('@/views/MonitorView.vue', () => ({
 }))
 const stream = { events: ref<StreamEvent[]>([]), connected: ref(false) }
 vi.mock('@/composables/useEventStream', () => ({ useEventStream: () => stream }))
-const alertLedger = { urgentCards: ref<AlertDto[]>([]), syncing: ref(false), syncError: ref(''), refresh: vi.fn() }
-vi.mock('@/composables/useAlerts', () => ({ useAlerts: () => alertLedger }))
 
 const STAMP = '2026-11-30T02:35:00Z'
 const PRIORITY: OverviewRisk = {
   region_code: '540121', hazard_type: 'landslide', risk_level: 1, confidence: 0.82,
-  is_mock: true, degraded: false, trace_id: 'trc_sample',
+  is_mock: false, degraded: false, trace_id: 'trc_sample',
 }
 
 function snapshot(): OverviewSnapshot {
@@ -44,8 +39,10 @@ function snapshot(): OverviewSnapshot {
     scope: { region_code: null, metric: null, risk_window: 20 },
     generated_at: STAMP,
     risk: { status: 'ready', as_of: STAMP, data: { items: [PRIORITY] } },
-    alerts: { status: 'ready', as_of: STAMP, data: { urgent_count: 3, urgent_drill_count: 1 } },
-    workflows: { status: 'ready', as_of: STAMP, data: { waiting_count: 2 } },
+    alerts: { status: 'ready', as_of: STAMP, data: { urgent_count: 3, urgent_drill_count: 1, field_level: 2,
+      source_counts: { field: 2, drill: 1, replay: 0, unverified: 0 } } },
+    workflows: { status: 'ready', as_of: STAMP, data: { waiting_count: 3,
+      source_counts: { field: 2, drill: 0, replay: 0, unverified: 1 } } },
     monitor: { status: 'ready', as_of: STAMP, data: {
       stations: [{ station_id: 'STA1', name_zh: '站点一', region_code: '540121' }],
       readings: [{ station_id: 'STA1', region_code: '540121', metric: 'rain_10min', value: 0, unit: 'mm',
@@ -63,7 +60,7 @@ async function render(path = '/dashboard') {
     routes: [
       { path: '/dashboard', name: 'dashboard', component: DashboardView },
       { path: '/map', name: 'map', component: empty },
-      ...['/assistant', '/monitor', '/workflow', '/map/cases/atami-izusan', '/data-processing'].map((path) => ({ path, component: empty })),
+      ...['/assistant', '/monitor', '/workflow', '/warnings', '/map/cases/atami-izusan', '/data-processing'].map((path) => ({ path, component: empty })),
     ],
   })
   await router.push(path)
@@ -77,9 +74,7 @@ async function render(path = '/dashboard') {
 beforeEach(() => {
   vi.mocked(fetchOverview).mockReset().mockResolvedValue(snapshot())
   vi.mocked(api.agents).mockReset().mockResolvedValue({ online: 0, items: [], gateway_counters: {} })
-  listWorkflows.mockReset().mockResolvedValue({ count: 0, items: [] })
-  alertLedger.urgentCards.value = []
-  alertLedger.refresh.mockClear()
+  vi.mocked(fetchOverviewInbox).mockReset().mockResolvedValue({ status: 'empty', as_of: STAMP, data: { total: 0, items: [] } })
   stream.events.value = []
   stream.connected.value = false
   Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true })
@@ -92,10 +87,11 @@ describe('态势总览', () => {
     expect(fetchOverview).toHaveBeenCalledTimes(1)
     expect(wrapper.get('#risk-map h2').text()).toContain('区域风险地图')
     expect(wrapper.find('#risk-map [aria-labelledby="overview-objects-title"]').exists()).toBe(true)
-    expect(wrapper.get('[data-testid="alert-banner"]').text()).toContain('3')
+    expect(wrapper.get('[data-testid="alert-banner"]').text()).toContain('现场2条')
+    expect(wrapper.get('[data-testid="inbox-alerts-drill"]').text()).toContain('演练1条')
+    expect(wrapper.get('[data-testid="inbox-workflows-unverified"]').text()).toContain('来源待核实1条')
     expect(wrapper.get('[data-testid="dashboard-todos"]').text()).toContain('2')
-    expect(listWorkflows).not.toHaveBeenCalled()
-    expect(alertLedger.refresh).not.toHaveBeenCalled()
+    expect(fetchOverviewInbox).not.toHaveBeenCalled()
     expect(wrapper.get('[href="/map/cases/atami-izusan"]').text()).toContain('热海伊豆山')
     expect(wrapper.find('[data-testid="map-target"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="monitor-body"]').exists()).toBe(false)
@@ -107,36 +103,65 @@ describe('态势总览', () => {
   })
 
   it('在页内切换待办明细，工单只显示待核签并可直达实例', async () => {
-    alertLedger.urgentCards.value = [{
-      alert_id: 'alert1', warning_id: 'wrn_1', region_code: '540121', title: '滑坡演练告警', level: 1, drill: true, status: 'raised',
-      ack_by: null, ack_at: null, assigned_to: null, snooze_until: null, escalated_at: null, created_at: STAMP,
-    }]
-    const waiting: InstanceDetail = {
-      instance_id: 'wfi_waiting', workflow_id: 'wf_review', workflow_version: 1, lineage_id: 'wf_review',
-      trace_id: 'trc_workflow', status: 'waiting', error: null, preview: false, preview_id: null,
-      created_at: STAMP, finished_at: null, payload: { note: '演练巡查待核签', region_code: '540121', is_drill: true },
-      results: {}, nodes: [], graph: { nodes: [], edges: [], positions: {} },
-    }
-    listWorkflows.mockResolvedValue({ count: 2, items: [waiting, { ...waiting, instance_id: 'wfi_done', status: 'completed' }] })
+    vi.mocked(fetchOverviewInbox).mockResolvedValueOnce({ status: 'ready', as_of: STAMP, data: { total: 1, items: [{
+      id: 'wrn_1', region_code: '540121', title: '滑坡演练告警', level: 1, source: 'drill', status: 'raised',
+      workflow_id: null, created_at: STAMP,
+    }] } }).mockResolvedValueOnce({ status: 'ready', as_of: STAMP, data: { total: 1, items: [{
+      id: 'wfi_waiting', workflow_id: 'wf_review', status: 'waiting', level: null,
+      created_at: STAMP, title: '巡查待核签', region_code: '540121', source: 'field',
+    }] } })
     const { wrapper, router } = await render()
-    const alertCard = wrapper.get('[data-testid="alert-banner"]')
+    const alertCard = wrapper.get('[data-testid="inbox-alerts-drill"]')
     const workCard = wrapper.get('[data-testid="dashboard-todos"]')
     await alertCard.trigger('click')
+    await flushPromises()
     expect(alertCard.attributes('aria-expanded')).toBe('true')
     expect(wrapper.get('#overview-inbox-details').text()).toContain('滑坡演练告警')
-    expect(listWorkflows).not.toHaveBeenCalled()
+    expect(wrapper.get('.inbox-row').attributes('href')).toBe('/warnings?warning=wrn_1#handling')
+    expect(fetchOverviewInbox).toHaveBeenCalledWith({ kind: 'alerts', source: 'drill' }, expect.any(AbortSignal))
     await workCard.trigger('click')
     await vi.dynamicImportSettled()
     await flushPromises()
     expect(router.currentRoute.value.path).toBe('/dashboard')
     expect(alertCard.attributes('aria-expanded')).toBe('false')
     expect(workCard.attributes('aria-expanded')).toBe('true')
-    expect(wrapper.findAll('[aria-label="待核签工单列表"] li')).toHaveLength(1)
-    expect(wrapper.get('[aria-label="待核签工单列表"] a').attributes('href')).toBe('/workflow?instance=wfi_waiting&workflow=wf_review')
-    const signal = listWorkflows.mock.calls[0][0] as AbortSignal
+    expect(vi.mocked(fetchOverviewInbox).mock.calls[0][1].aborted).toBe(true)
+    expect(wrapper.findAll('[aria-label="现场 · 待核签工单"] li')).toHaveLength(1)
+    expect(wrapper.get('[aria-label="现场 · 待核签工单"] a').attributes('href')).toBe('/workflow?instance=wfi_waiting&workflow=wf_review')
+    const signal = vi.mocked(fetchOverviewInbox).mock.calls[1][1]
     await workCard.trigger('click')
     expect(workCard.attributes('aria-expanded')).toBe('false')
     expect(signal.aborted).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('演练记录只在演练明细中展示，未研判与研判无风险分开显示', async () => {
+    const sample = snapshot()
+    sample.risk.data = { items: [], field_regions_assessed: 0, drill_items: [{ ...PRIORITY, is_mock: true }] }
+    vi.mocked(fetchOverview).mockResolvedValueOnce(sample)
+      .mockResolvedValueOnce({ ...sample, risk: { ...sample.risk, data: { items: [], field_regions_assessed: 1 } } })
+    const { wrapper } = await render()
+    expect(wrapper.get('#risk-map').text()).toContain('近期暂无现场研判')
+    expect(wrapper.find('.inbox-drill').exists()).toBe(false)
+    await wrapper.get('[data-inbox-key="alerts:drill"]').trigger('click')
+    expect(wrapper.get('.inbox-drill a').attributes('href')).toContain('trace=trc_sample')
+    await wrapper.get('[data-testid="dashboard-refresh"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('#risk-map').text()).toContain('近期研判未标出风险')
+    wrapper.unmount()
+  })
+
+  it('精确读取旧预警，未找到时有明确提示，清除后回到总览', async () => {
+    const sample = snapshot()
+    sample.warnings.data!.selected_status = 'not_found'
+    vi.mocked(fetchOverview).mockResolvedValueOnce(sample)
+    const { wrapper, router } = await render('/dashboard?warning=wrn_legacy&region=540121')
+    expect(fetchOverview).toHaveBeenCalledWith(expect.any(AbortSignal), expect.objectContaining({ warning_id: 'wrn_legacy' }))
+    expect(wrapper.get('[aria-label="选中对象"]').text()).toContain('未查到这条预警')
+    await wrapper.get('[aria-label="清除选择"]').trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.query).toEqual({})
+    expect(wrapper.find('[aria-label="选中对象"]').exists()).toBe(false)
     wrapper.unmount()
   })
 

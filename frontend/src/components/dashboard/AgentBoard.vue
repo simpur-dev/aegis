@@ -135,10 +135,11 @@ onBeforeUnmount(() => request?.abort())
   gap: 8px;
 }
 .agent-panel__head {
+  position: relative;
   gap: 8px 16px;
   flex-wrap: wrap;
   justify-content: space-between;
-  padding: 14px 18px;
+  padding: 12px 16px;
 }
 .agent-panel__head h2 {
   display: flex;
@@ -149,7 +150,7 @@ onBeforeUnmount(() => request?.abort())
   font-weight: 650;
   color: var(--aeg-color-text);
 }
-.agent-panel__head h2 :deep(.anticon) { color: var(--aeg-color-brand); font-size: 14px; }
+.agent-panel__head h2 :deep(.anticon) { color: var(--overview-accent); font-size: 17px; }
 .agent-panel__head p, .agent-panel__empty {
   margin: 4px 0 0;
   color: var(--aeg-color-text-secondary);
@@ -182,7 +183,9 @@ onBeforeUnmount(() => request?.abort())
   color: var(--aeg-color-text-secondary);
   cursor: pointer;
 }
-.agent-panel__toggle:hover { color: var(--aeg-color-text); background: var(--aeg-color-sunken); }
+.agent-panel__actions .agent-panel__toggle { width: 24px; border: none; color: var(--overview-accent); }
+.agent-panel__actions .agent-panel__toggle::after { content: ''; position: absolute; inset: 0; border-radius: var(--overview-radius); }
+.agent-panel__toggle:hover { color: var(--aeg-color-text); background: var(--overview-hover); }
 .agent-panel__toggle:focus-visible { outline: 2px solid var(--aeg-color-brand); outline-offset: 2px; }
 .agent-panel__toggle[aria-expanded='true'] :deep(.anticon) { transform: rotate(180deg); }
 .agent-board {
@@ -327,7 +330,7 @@ onBeforeUnmount(() => request?.abort())
   .agent__chevron { grid-area: chevron; }
 }
 @container agent-panel (max-width: 340px) {
-  .agent-panel__head { gap: 8px; }
+  .agent-panel__head { gap: 5px; padding: 9px 10px; }
   .agent-panel__head h2 { gap: 6px; font-size: 15px; }
   .agent-panel__actions { gap: 6px; }
   .agent-panel__summary { gap: 5px; font-size: 11px; }

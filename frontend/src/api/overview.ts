@@ -12,6 +12,29 @@ export interface OverviewSection<T> {
   reason?: string | null
 }
 
+export type OverviewSource = 'field' | 'drill' | 'replay' | 'unverified'
+export type OverviewInboxKind = 'alerts' | 'workflows'
+export interface OverviewInboxSelection { kind: OverviewInboxKind; source: OverviewSource }
+export type OverviewSourceCounts = Record<OverviewSource, number>
+export const OVERVIEW_SOURCE_LABELS: Record<OverviewSource, string> = {
+  field: '现场', drill: '演练', replay: '历史回放', unverified: '来源待核实',
+}
+
+export interface OverviewInboxItem {
+  id: string
+  title: string
+  source: OverviewSource
+  created_at: string
+  status: string
+  region_code: string | null
+  level: RiskLevel | null
+  workflow_id: string | null
+}
+
+export interface OverviewInboxPreview { total: number; items: OverviewInboxItem[] }
+
+export type OverviewWarning = WarningRecord & { source_scope?: OverviewSource; revoked_at?: string | null }
+
 export interface OverviewReading extends Omit<TelemetryReading, 'value' | 'ingested_at'> {
   value: number | null
   ingested_at: string | null
@@ -37,14 +60,15 @@ export interface OverviewRisk {
   disclaimer?: string
   trace_id: string
   warning_id?: string | null
+  rationale?: string
 }
 
 export interface OverviewSnapshot {
   scope: { region_code: string | null; metric: string | null; station_id?: string | null; risk_window: number }
   generated_at: string
-  alerts: OverviewSection<{ urgent_count: number; urgent_drill_count: number }>
-  workflows: OverviewSection<{ waiting_count: number }>
-  risk: OverviewSection<{ items: OverviewRisk[]; drill_items?: OverviewRisk[]; field_regions_assessed?: number; unverified_regions?: number }>
+  alerts: OverviewSection<{ urgent_count: number; urgent_drill_count: number; source_counts?: OverviewSourceCounts; field_level?: RiskLevel | null }>
+  workflows: OverviewSection<{ waiting_count: number; source_counts?: OverviewSourceCounts }>
+  risk: OverviewSection<{ items: OverviewRisk[]; drill_items?: OverviewRisk[]; field_regions_assessed?: number; unverified_regions?: number; selected?: OverviewRisk | null }>
   monitor: OverviewSection<{
     stations: StationDto[]
     readings: OverviewReading[]
@@ -53,7 +77,11 @@ export interface OverviewSnapshot {
     selected_station_status?: 'outside_scope' | 'not_found' | 'selected' | null
     metrics: string[]
   }>
-  warnings: OverviewSection<{ items: WarningRecord[]; truncated?: boolean }>
+  warnings: OverviewSection<{
+    items: OverviewWarning[]
+    truncated?: boolean
+    selected_status?: 'outside_scope' | 'not_found' | 'selected' | null
+  }>
   map?: OverviewSection<{ features: OverviewMapFeature[]; feature_limit: number; truncated: boolean }>
 }
 
@@ -67,6 +95,7 @@ export interface OverviewScopeQuery {
   region_code?: string
   metric?: string
   station_id?: string
+  warning_id?: string
 }
 
 type OverviewWire = Pick<OverviewSnapshot, 'scope' | 'generated_at' | 'risk'> & {
@@ -82,6 +111,14 @@ type OverviewWire = Pick<OverviewSnapshot, 'scope' | 'generated_at' | 'risk'> & 
 
 const http = axios.create({ baseURL: '/', timeout: 12_000 })
 installServiceToken(http)
+
+export async function fetchOverviewInbox(
+  selection: OverviewInboxSelection,
+  signal: AbortSignal,
+): Promise<OverviewSection<OverviewInboxPreview>> {
+  const { data } = await http.get<OverviewSection<OverviewInboxPreview>>('/api/v1/overview/inbox', { signal, params: selection })
+  return data
+}
 
 export async function fetchOverview(
   signal: AbortSignal,
@@ -106,7 +143,7 @@ export async function fetchOverview(
 }
 
 function queryValue(value: unknown): string {
-  return typeof value === 'string' && /^[\w.:-]{1,100}$/.test(value) ? value : ''
+  return typeof value === 'string' && /^[\w.:-]{1,128}$/.test(value) ? value : ''
 }
 
 export function overviewSelection(query: Record<string, unknown>): OverviewSelection {
