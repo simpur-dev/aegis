@@ -81,5 +81,10 @@ def data_normalize_tool(cleaned_data: dict, normalize_precision: dict) -> dict:
         "cleaning_report": cleaned_data.get("cleaning_report", {}),
         "normalization_applied": applied,
         "data_source": cleaned_data.get("data_source", "unknown"),
+        # 取数时刻原样透传（见 data_clean_tool 的同名字段）：时效检查读的是它，不是事件发生时刻。
+        "fetch_timestamp": cleaned_data.get("fetch_timestamp"),
+        # 区域过滤事实与数据源说明原样透传（报告/前端据此说清"按区域筛过"）。
+        "region_filter": cleaned_data.get("region_filter", {}),
+        "observation_note": cleaned_data.get("observation_note", ""),
     }
     return result

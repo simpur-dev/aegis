@@ -186,10 +186,17 @@ class AssistantService:
         session.active = True
         try:
             yield meta
-            async with contextlib.aclosing(self._respond_turn(
-                session, body, operator=operator, reporter=reporter, region_code=region_code,
-                idempotency_key=idempotency_key, identity_kind=identity_kind,
-            )) as events:
+            async with contextlib.aclosing(
+                self._respond_turn(
+                    session,
+                    body,
+                    operator=operator,
+                    reporter=reporter,
+                    region_code=region_code,
+                    idempotency_key=idempotency_key,
+                    identity_kind=identity_kind,
+                )
+            ) as events:
                 async for event in events:
                     yield event
         finally:
@@ -211,8 +218,15 @@ class AssistantService:
         )
 
     async def _respond_turn(
-        self, session: AssistantSession, body: str, *, operator: Operator | None, reporter: str | None,
-        region_code: str | None, idempotency_key: str | None, identity_kind: str,
+        self,
+        session: AssistantSession,
+        body: str,
+        *,
+        operator: Operator | None,
+        reporter: str | None,
+        region_code: str | None,
+        idempotency_key: str | None,
+        identity_kind: str,
     ) -> AsyncGenerator[AssistantEvent, None]:
         if not body:
             yield AssistantEvent("error", {"message": "消息为空"})
@@ -291,10 +305,12 @@ class AssistantService:
                 answer_parts.append(str(event.data.get("text", "")))
             yield event
 
-        session.history.extend((
-            {"role": "user", "text": body[:500]},
-            {"role": "assistant", "text": " ".join(answer_parts)[:500]},
-        ))
+        session.history.extend(
+            (
+                {"role": "user", "text": body[:500]},
+                {"role": "assistant", "text": " ".join(answer_parts)[:500]},
+            )
+        )
 
     async def confirm(
         self,
@@ -618,9 +634,15 @@ class AssistantService:
             raise ActionError("E_ACTION_NOT_ALLOWED", "取消其他席位的提案需要值班长权限")
         if record["status"] != "revoked":
             audit = AuditRecord(
-                phase="result", action_id=action_id, operator_id=operator.operator_id, role=operator.role.value,
-                action=record["action"], space_id=record.get("space_id"),
-                resolved_args=record.get("resolved_args") or {}, after={"cancelled": True, "was": "proposed"}, identity_kind=identity_kind,
+                phase="result",
+                action_id=action_id,
+                operator_id=operator.operator_id,
+                role=operator.role.value,
+                action=record["action"],
+                space_id=record.get("space_id"),
+                resolved_args=record.get("resolved_args") or {},
+                after={"cancelled": True, "was": "proposed"},
+                identity_kind=identity_kind,
             )
             if await self._repo.cancel_proposal(action_id, audit=audit) is None:
                 current = await self._repo.get_action(action_id)

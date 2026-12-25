@@ -130,11 +130,13 @@ class PrecipDailySource(DataSource):
                 )
             for row in reader:
                 sample = {
-                    "date": row.get("date"), "station_id": row.get("station_id"),
-                    "region_code": row.get("region_code"), "value": raw_number(row.get("precip_mm")),
+                    "date": row.get("date"),
+                    "station_id": row.get("station_id"),
+                    "region_code": row.get("region_code"),
+                    "value": raw_number(row.get("precip_mm")),
                 }
                 if probe is not None:
-                    probe.capture(**sample)
+                    probe.capture_sample(sample)
                 reading = self._to_reading(row, today)
                 if reading is None:
                     try:
@@ -144,7 +146,7 @@ class PrecipDailySource(DataSource):
                     if other_day:
                         history += 1
                     elif probe is not None:
-                        probe.note("invalid_row", "逐日降水行缺测或字段格式有误", **sample)
+                        probe.note_sample("invalid_row", "逐日降水行缺测或字段格式有误", sample)
                     continue
                 readings.append(reading)
         if probe is not None:

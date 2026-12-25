@@ -101,7 +101,7 @@ describe('HandlingBar', () => {
   it('没有空间时给空态说明，而不是空白一块', async () => {
     const wrapper = mount(HandlingBar)
     await flushPromises()
-    expect(byTestid(wrapper, 'space-empty').text()).toContain('一预警一空间')
+    expect(byTestid(wrapper, 'space-empty').text()).toContain('预警落地后会自动建立处置空间')
     expect(wrapper.find('[data-testid="space-tasks"]').exists()).toBe(false)
   })
 

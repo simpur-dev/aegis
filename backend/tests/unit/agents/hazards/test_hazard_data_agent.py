@@ -15,6 +15,8 @@ Data Agent 测试套件（面向西藏五类山地地质灾害）
   .venv\\Scripts\\python.exe -m agents.data_agent.test_data_agent
 """
 
+import contextlib
+import functools
 import sys
 from datetime import UTC
 from pathlib import Path
@@ -71,6 +73,34 @@ def test_real_catalog_keeps_source_and_missing_factors(tmp_path: Path, monkeypat
 # ============================================================
 # 第一层：注册表与工具测试（不依赖 LLM，必跑）
 # ============================================================
+
+
+@contextlib.contextmanager
+def mock_data_source():
+    """钉住 Mock 数据源模式（用完即还原，避免污染其他用例）。
+
+    这些用例测的是 **Mock 数据源** 管线（mock 事件 id、is_mock=True）；而注册表默认
+    已改为真实历史目录（DATA_SOURCE_MODE=real）。只钉数据源模式，不放宽任何断言。
+    """
+    import aegis.agents.hazards.data_agent.tools.hazard_data_registry as hdr
+
+    original = hdr.DATA_SOURCE_MODE
+    hdr.DATA_SOURCE_MODE = "mock"
+    try:
+        yield
+    finally:
+        hdr.DATA_SOURCE_MODE = original
+
+
+def _with_mock_source(func):
+    """装饰器：整条用例在 Mock 数据源模式下执行，结束后还原。"""
+
+    @functools.wraps(func)
+    def wrapper(*args, **kwargs):
+        with mock_data_source():
+            return func(*args, **kwargs)
+
+    return wrapper
 
 
 def test_registry_five_hazards():
@@ -157,6 +187,7 @@ def test_mock_data_source_contract():
     print("  √ test_mock_data_source_contract")
 
 
+@_with_mock_source
 def test_clean_tool_parameterized():
     """清洗工具：按传入的灾种必需字段去重与标记缺失（以泥石流为例）。"""
     req = get_hazard_data_requirements("debris_flow")
@@ -202,6 +233,7 @@ def test_clean_tool_keeps_records_without_event_id():
     print("  √ test_clean_tool_keeps_records_without_event_id")
 
 
+@_with_mock_source
 def test_normalize_tool_parameterized():
     """标准化工具：时间/坐标通用 + 观测字段按注册表精度处理（以滑坡为例）。"""
     req = get_hazard_data_requirements("landslide")
@@ -345,6 +377,7 @@ def test_registry_class_fields_declared():
     print("  √ test_registry_class_fields_declared")
 
 
+@_with_mock_source
 def test_capabilities_declaration():
     """能力清单：五灾种全部显式声明 Mock 与缺失能力。"""
     caps = list_hazard_data_capabilities()
@@ -382,6 +415,7 @@ def _run_graph(task, hazard_type):
     return build_data_agent_graph().invoke(initial_state)
 
 
+@_with_mock_source
 def test_graph_normal_per_hazard():
     """五灾种正常流程：数据可获取、灾种写入输出、Mock 标记存在。"""
     for key in ALL_HAZARDS:

@@ -43,12 +43,8 @@ class IndexedRow:
 
 
 @runtime_checkable
-class HybridIndex(Protocol):
-    """一个能同时提供密集腿与词法腿候选的索引。
-
-    `status()` 属于端口的一部分：装配面要如实回答"这台引擎建成了什么形态"
-    （解析器、维度、已灌条数、最近一次失败），而这些只有在启动期之后才成立。
-    """
+class SearchIndex(Protocol):
+    """只提供候选召回的检索源，包括数据工作台的已启用版本。"""
 
     async def dense_topk(
         self,
@@ -65,6 +61,15 @@ class HybridIndex(Protocol):
         limit: int,
         filter: IndexFilter,
     ) -> Sequence[IndexedRow]: ...
+
+
+@runtime_checkable
+class HybridIndex(SearchIndex, Protocol):
+    """一个能同时提供密集腿与词法腿候选的索引。
+
+    `status()` 属于端口的一部分：装配面要如实回答"这台引擎建成了什么形态"
+    （解析器、维度、已灌条数、最近一次失败），而这些只有在启动期之后才成立。
+    """
 
     def status(self) -> Mapping[str, object]: ...
 

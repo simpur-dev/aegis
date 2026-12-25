@@ -23,6 +23,7 @@ Simulation Agent 入口 / 独立测试
 
 import json
 import logging
+import os
 import sys
 
 from aegis.agents.hazards.simulation_agent.graph import create_simulation_agent
@@ -58,6 +59,13 @@ def run_simulation_agent(
     返回:
         simulation_result（最终交付物 dict，见 simulation_output_node）
     """
+    mode = (os.environ.get("AEGIS_SIMULATION_MODE") or "professional").strip().lower()
+    if mode != "legacy":
+        from aegis.agents.hazards.simulation_agent.professional import run_professional_simulation
+
+        log.info("[Simulation Agent] professional 模式：定量准入 + 定性情景推演（不调用 MOCK 模型）")
+        return run_professional_simulation(task, data_result or {}, risk_result or {}, hazard_type)
+
     agent = create_simulation_agent()
 
     initial_state: SimulationAgentState = {

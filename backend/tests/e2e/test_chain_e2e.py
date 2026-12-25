@@ -46,6 +46,11 @@ def surge_readings():
     return simulator.collect_at(_now())
 
 
+def delivery_readings():
+    """用相同数值构造站点输入，交付只接测试容器的模拟通道。演练源不能触发外发。"""
+    return [reading.model_copy(update={"source": "test_station"}) for reading in surge_readings()]
+
+
 def normal_readings():
     from aegis.connectors.simulator import HazardScenarioSimulator
 
@@ -76,7 +81,7 @@ class TestDegradedPath:
     async def test_full_chain_without_agents(self, settings: Settings) -> None:
         container = await build_container(settings)
         try:
-            readings = surge_readings()
+            readings = delivery_readings()
             grouped = group(readings)
             assert len(grouped) == len(REGIONS), "模拟器应覆盖三个风险区域"
 
@@ -92,6 +97,16 @@ class TestDegradedPath:
                 assert result.degradations == []
             assert container.store.warnings.size >= 1
             assert container.store.tasks.size >= 5
+        finally:
+            await container.shutdown()
+
+    async def test_simulator_does_not_dispatch_or_count_reach(self, settings: Settings) -> None:
+        container = await build_container(settings)
+        try:
+            results = await container.chain.process_many(group(surge_readings()))
+            assert any(result.warning for result in results)
+            assert all(not result.warning.deliveries for result in results if result.warning)
+            assert "warning_reach_ms" not in container.latency_report()["metrics"]
         finally:
             await container.shutdown()
 
@@ -219,7 +234,7 @@ class TestFatalDeliveryFailure:
 
         container = await build_container(settings, channels={Channel.SMS: DeadChannel()})
         try:
-            results = await container.chain.process_many(group(surge_readings()))
+            results = await container.chain.process_many(group(delivery_readings()))
             fatal = [r for r in results if r.errors]
             assert fatal, "全部通道失败必须记为致命错误"
             for result in fatal:
@@ -277,7 +292,7 @@ class TestMetricEvidence:
         try:
             await start_mock_agents(container.transport, latency_ms=6.0, heartbeat_interval=0.05)
             await asyncio.sleep(0.05)
-            container.ingest.add_source(StaticSource("static_replay", [surge_readings(), surge_readings()]))
+            container.ingest.add_source(StaticSource("test_station", [delivery_readings(), delivery_readings()]))
             report = await container.ingest.ingest_once()
             assert report.readings > 0 and report.ok
 

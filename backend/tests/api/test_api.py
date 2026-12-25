@@ -701,6 +701,63 @@ class TestHazardWorkflowEndpoint:
         response = await client.post("/api/v1/hazards/workflow", json={"hazard_type": "debris_flow", "timeout_ms": 10_000_000})
         assert response.status_code == 422
 
+
+class TestHazardMultiWorkflowEndpoint:
+    """多灾种入口（阶段 18）：逐灾种独立闭环，不合并成单一结论。"""
+
+    async def _post(self, client: httpx.AsyncClient, container: PlatformContainer, payload: dict):
+        from aegis.agents.mock import start_mock_agents
+
+        agents = await start_mock_agents(container.transport, latency_ms=2.0, heartbeat_interval=0.05)
+        try:
+            await container.transport.idle()
+            return await client.post("/api/v1/hazards/workflow/multi", json=payload)
+        finally:
+            for agent in agents:
+                await agent.stop()
+
+    async def test_显式指定多个灾种时逐条独立返回(self, client: httpx.AsyncClient, container: PlatformContainer) -> None:
+        response = await self._post(client, container, {"hazard_types": ["landslide", "debris_flow"], "region": "西藏林芝市波密县"})
+
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["hazard_types"] == ["landslide", "debris_flow"]
+        assert len(body["results"]) == 2
+        assert {item["hazard_type"] for item in body["results"]} == {"landslide", "debris_flow"}
+        assert "不把多个灾种合并成单一风险结论" in body["aggregate"]["note"]
+
+    async def test_未指定灾种时从研究内容识别(self, client: httpx.AsyncClient, container: PlatformContainer) -> None:
+        response = await self._post(
+            client,
+            container,
+            {"user_request": "同时研究滑坡和泥石流风险，分析主要危险因素和可能的触发条件", "region": "西藏林芝市波密县"},
+        )
+
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert set(body["hazard_types"]) == {"landslide", "debris_flow"}
+        assert body["hazard_resolution"]["method"] == "inferred"
+
+    async def test_识别不到灾种时明确拒绝而不是猜(self, client: httpx.AsyncClient) -> None:
+        response = await client.post("/api/v1/hazards/workflow/multi", json={"user_request": "看看这个地区怎么样"})
+
+        assert response.status_code == 422
+        detail = response.json()["detail"]
+        assert detail["code"] == "HAZARD_NOT_IDENTIFIED"
+
+    async def test_范围外灾种如实列出(self, client: httpx.AsyncClient) -> None:
+        response = await client.post("/api/v1/hazards/workflow/multi", json={"user_request": "分析地震和洪水风险"})
+
+        assert response.status_code == 422
+        detail = response.json()["detail"]
+        assert "地震" in detail["out_of_scope_terms"]
+
+    async def test_显式给了无效灾种名时列在invalid里(self, client: httpx.AsyncClient) -> None:
+        response = await client.post("/api/v1/hazards/workflow/multi", json={"hazard_types": ["地震"]})
+
+        assert response.status_code == 422
+        assert "地震" in response.json()["detail"]["invalid_hazard_names"]
+
     async def test_workflow_without_loop_agent_is_503(self, settings: Settings) -> None:
         """灾种模块不在册（runtime=off 没有智能体）时，端点必须如实 503，而不是编一份空报告。"""
         ctn = create_container(settings.model_copy(update={"agent_runtime": "off"}), with_simulator=False)

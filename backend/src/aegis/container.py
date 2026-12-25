@@ -95,6 +95,7 @@ from aegis.services.assistant.actions.query import (
     WarningExplain,
     WarningList,
 )
+from aegis.services.assistant.actions.research import ResearchQuery, ResearchStart
 from aegis.services.assistant.actions.rule_control import (
     RuleConfirmSuggestion,
     RuleRejectSuggestion,
@@ -623,8 +624,7 @@ class PlatformContainer:
         rounds: list[IngestReport] = []
         for offset in reversed(range(ticks)):
             readings = [
-                row for row in simulator.collect_at(end_at - offset * interval)
-                if region_code is None or row.region_code == region_code
+                row for row in simulator.collect_at(end_at - offset * interval) if region_code is None or row.region_code == region_code
             ]
             rounds.append(IngestReport(readings=len(readings), sources_ok=["drill_one_shot"]))
             for reading in readings:
@@ -635,7 +635,8 @@ class PlatformContainer:
             "rounds": [row.as_dict() for row in rounds],
             "regions": len(grouped),
             "chains": [
-                row.as_dict() if isinstance(row, ChainResult)
+                row.as_dict()
+                if isinstance(row, ChainResult)
                 else {"ok": False, "errors": [f"链路异常: {row}"], "degradations": [], "stages": []}
                 for row in results
             ],
@@ -1207,6 +1208,8 @@ def _build_assistant_registry(
         result = await container.run_drill(scenario=scenario, ticks=ticks, region_code=region_code)
         return {"ingest": result["rounds"], "regions": result["regions"], "chains": result["chains"]}
 
+    from aegis.services.runs.submission import resolve_duty_region, submit_research_run
+
     actions: list[Action] = [
         WarningList(store.warnings),
         WarningExplain(store.warnings, store),
@@ -1217,6 +1220,11 @@ def _build_assistant_registry(
         TaskGet(store.tasks),
         StationList(store),
         AgentList(registry, gateway),
+        ResearchQuery(),
+        ResearchStart(
+            lambda request: submit_research_run(container, request),
+            lambda code: resolve_duty_region(settings, code),
+        ),
         MetricReport(container.latency_report),
         PlanAsk(recall_plan if knowledge is not None else None),
         DrillStart(run_drill, available=simulator is not None),

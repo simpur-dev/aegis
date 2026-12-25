@@ -198,7 +198,12 @@ class AssessEvidenceBuilder:
             profile = profile.operational_view()
         field_only = intake == "telemetry" and bool(readings) and all(is_field_observation_source(r.source) for r in readings or ())
         raw, store_capped = self._collect(
-            region, readings or (), since, moment, include_store=intake not in {"replay", "drill"}, field_only=field_only,
+            region,
+            readings or (),
+            since,
+            moment,
+            include_store=intake not in {"replay", "drill"},
+            field_only=field_only,
         )
         notes: list[str] = []
         historical = []

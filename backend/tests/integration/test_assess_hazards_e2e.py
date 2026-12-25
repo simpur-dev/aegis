@@ -181,9 +181,11 @@ async def test_证据构建失败时研判降级且不产无风险结论(monkeyp
         modes = {stage.name: stage.mode for stage in result.stages}
         assert modes["assess"] == "local", result.as_dict()["stages"]
         assert any("研判证据构建降级" in item for item in result.degradations), result.degradations
-        # 本地兜底也必须带出处：证据没建成时是 unknown，不是 observed
+        # 证据包缺失时仍保留输入自带的模拟器出处，禁止把降级结果误报成现场观测。
         payload = result.verdict.as_payload()
-        assert payload["data_provenance"]["data_kind"] == "unknown"
+        provenance = payload["data_provenance"]
+        assert provenance["data_kind"] == "mock" and provenance["is_mock"] is True
+        assert "platform.telemetry:simulator" in provenance["sources"]
         assert payload["assessed_by"] != "assess.factor01"
     finally:
         await container.shutdown()

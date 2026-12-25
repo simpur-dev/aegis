@@ -38,6 +38,8 @@ Simulation Agent 灾种模型路由工具
 # 项目根目录入 sys.path，保证 "import hazard_registry" 在任何运行方式下可用
 
 # ★ 灾种常量/中文名/别名/归一化统一来自根目录 hazard_registry.py（单一事实来源）
+import os
+
 from aegis.agents.hazards.hazard_registry import (  # noqa: F401
     DEBRIS_FLOW,
     GLACIAL_LAKE_OUTBURST,
@@ -95,6 +97,16 @@ def get_model_requirements(hazard_type: str) -> dict:
     key = normalize_hazard_type(hazard_type)
     if not key or key not in _MODEL_REGISTRY:
         raise UnsupportedHazardError(f"不支持的灾种'{hazard_type}'。当前支持：{supported_hazards_text()}")
+    if _PROFESSIONAL_MODE:
+        # 正式链路不再使用 MOCK 参数菜单；保留同一注册表供审计/情景节点查询。
+        return {
+            **professional_requirements(key),
+            "required_inputs": [],
+            "optional_inputs": {},
+            "param_menu": [],
+            "required_metrics": [],
+            "n_steps": 0,
+        }
     model = _MODEL_REGISTRY[key]()
     param_menu = []
     for name, (lo, hi, desc) in model.param_constraints.items():
@@ -123,10 +135,57 @@ def get_model_requirements(hazard_type: str) -> dict:
     }
 
 
+_PROFESSIONAL_MODE = (os.environ.get("AEGIS_SIMULATION_MODE") or "professional").strip().lower() != "legacy"
+
+
+def professional_requirements(hazard_type: str) -> dict:
+    """正式链路（qualitative_scenario）的模型元信息；与 MOCK 注册表分开。"""
+    key = normalize_hazard_type(hazard_type)
+    if not key or key not in _MODEL_REGISTRY:
+        raise UnsupportedHazardError(f"不支持的灾种'{hazard_type}'。当前支持：{supported_hazards_text()}")
+    return {
+        "hazard_type": key,
+        "hazard_type_cn": HAZARD_CN_NAME[key],
+        "model_version": "QUAL-SCENARIO-v1",
+        "simulation_mode": "qualitative_scenario",
+        "is_real_prediction": False,
+        "is_mock": False,
+        "disclaimer": "定性情景推演，不是物理数值模拟；候选专业模型未接入，禁止用于实际预警决策",
+        "real_model_note": "候选模型仅登记，未接入",
+    }
+
+
+def get_model_meta(hazard_type: str) -> dict:
+    """当前运行模式下的模型元信息（供输出/审计使用）。"""
+    if _PROFESSIONAL_MODE:
+        return professional_requirements(hazard_type)
+    req = get_model_requirements(hazard_type)
+    return {
+        "model_version": req["model_version"],
+        "simulation_mode": req["simulation_mode"],
+        "is_real_prediction": req["is_real_prediction"],
+        "is_mock": True,
+        "disclaimer": req["disclaimer"],
+        "real_model_note": req["real_model_note"],
+    }
+
+
 def list_supported_hazards() -> list:
     """返回支持灾种清单：[{hazard_type, hazard_type_cn, model_version, simulation_mode, is_real_prediction}]。"""
     out = []
     for key in SUPPORTED_HAZARDS:
+        if _PROFESSIONAL_MODE:
+            meta = professional_requirements(key)
+            out.append(
+                {
+                    "hazard_type": key,
+                    "hazard_type_cn": HAZARD_CN_NAME[key],
+                    "model_version": meta["model_version"],
+                    "simulation_mode": meta["simulation_mode"],
+                    "is_real_prediction": False,
+                }
+            )
+            continue
         cls = _MODEL_REGISTRY[key]
         out.append(
             {

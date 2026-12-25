@@ -36,7 +36,7 @@ from aegis.retrieval.embedder import Embedder, embed_one
 from aegis.retrieval.fusion import RRF_K, FusedHit, Ranking, fuse
 from aegis.retrieval.lexical import LexicalIndex, rank
 from aegis.retrieval.onnx_io import RetrievalArgumentError
-from aegis.retrieval.port import HybridIndex, IndexedRow, IndexFilter, IndexWriter
+from aegis.retrieval.port import HybridIndex, IndexedRow, IndexFilter, IndexWriter, SearchIndex
 from aegis.retrieval.reranker import Reranker
 
 log = logging.getLogger("aegis.retrieval.service")
@@ -230,7 +230,7 @@ class HybridRetrievalService:
         if default_budget_ms <= 0:
             raise RetrievalArgumentError("default_budget_ms 必须为正", detail={"default_budget_ms": default_budget_ms})
         self._embedder = embedder
-        self.dataset_index: HybridIndex | None = None
+        self.dataset_index: SearchIndex | None = None
         self._lexicon = lexicon
         self._conn = conn
         self._acquire = acquire

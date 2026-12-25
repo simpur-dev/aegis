@@ -24,7 +24,7 @@ Risk Agent 的共享状态定义。
            写 risk_result（最终交付物）/ status
 """
 
-from typing import TypedDict
+from typing import NotRequired, TypedDict
 
 
 class RiskAgentState(TypedDict):
@@ -38,6 +38,17 @@ class RiskAgentState(TypedDict):
     site_profile: dict | None  # SiteProfile dump（可空）
     data_provenance: dict  # 请求证据的 DataProvenance dump（输出节点改写为本次研判口径）
     max_retries: int  # 最大允许重试次数（默认 3）
+
+    # === 定性路径输入（闭环：Data Agent 聚合的真实证据）===
+    historical_evidence: NotRequired[dict]  # 历史案例聚合（频度/烈度/触发印证/引用案例）
+    environment: NotRequired[dict]  # 当前环境数据探测（可用因子 + 不可用项）
+    research_intent: NotRequired[dict]  # 研究意图（focus/triggers/time_window/data_needs）
+    quantitative_ready: NotRequired[bool]  # 定量路径是否具备真实监测因子（Data 侧判定）
+    method_ready: NotRequired[bool]  # 定量方法是否通过准入（标定/验证/输入齐备，见 calibration_registry）
+    terrain: NotRequired[dict]  # 共享 DEM 地形指标（上一阶段）
+    danger_zones: NotRequired[dict]  # 重点危险区域识别结果（上一阶段）
+    # 阶段 20：用户在研究内容里给出的数据（解析结果；LangGraph 只保留 schema 里声明过的键）
+    user_provided: NotRequired[dict]
 
     # === 评估阶段（risk_assess 节点写入）===
     risk_factors: list  # 识别出的风险因素列表

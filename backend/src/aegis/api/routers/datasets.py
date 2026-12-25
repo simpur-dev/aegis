@@ -1,7 +1,7 @@
 """Registered data sources, asynchronous processing, and evidence receipts."""
 
 from datetime import datetime, timedelta
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
@@ -100,26 +100,35 @@ def build_router() -> APIRouter:
 
     @router.get("/{dataset_id}")
     async def detail(
-        dataset_id: str, ctn: Container, before: datetime | None = None, limit: int = Query(15, ge=1, le=50),
+        dataset_id: str,
+        ctn: Container,
+        before: datetime | None = None,
+        limit: int = Query(15, ge=1, le=50),
         version: str | None = Query(None, pattern=VERSION_PATTERN),
     ):
         asset = _asset(ctn, dataset_id)
-        history = {"jobs": [], "versions": [], "next_before": None}
+        history: dict[str, Any] = {"jobs": [], "versions": [], "next_before": None}
         if asset.kind == "case-scene":
             try:
                 _, scene, receipt = read_scene(ctn.datasets.root, version)
             except FileNotFoundError:
                 return {
-                    "dataset": asset.describe(), **history, "scene_receipt": None,
+                    "dataset": asset.describe(),
+                    **history,
+                    "scene_receipt": None,
                     "file_reason": "请求的三维场景版本尚未发布或已经下线。",
                 }
             except (ValueError, OSError):
                 return {
-                    "dataset": asset.describe(), **history, "scene_receipt": None,
+                    "dataset": asset.describe(),
+                    **history,
+                    "scene_receipt": None,
                     "file_reason": "三维场景的回执或产物未通过校验。",
                 }
             return {
-                "dataset": asset.describe(), **history, "scene_receipt": receipt,
+                "dataset": asset.describe(),
+                **history,
+                "scene_receipt": receipt,
                 "scene_version": scene.version,
             }
         if not asset.research_only or ctn.datasets.research:
@@ -176,6 +185,7 @@ def build_router() -> APIRouter:
                 raise HTTPException(403, "需要在岗值班长或管理员")
         else:
             operator = await require_operator(_service(ctn), operator_id, role=OperatorRole.LEAD)
+        options = request.replay or request.clean
         try:
             return await ctn.datasets.enqueue(
                 dataset_id,
@@ -183,7 +193,7 @@ def build_router() -> APIRouter:
                 request.version,
                 requested_by=operator.operator_id,
                 key=request.request_key,
-                options=(request.replay or request.clean).model_dump(mode="json") if request.replay or request.clean else {},
+                options=options.model_dump(mode="json") if options else {},
             )
         except (WorkbenchUnavailable, JobConflict, DatasetError) as exc:
             code = 503 if isinstance(exc, WorkbenchUnavailable) else 409 if isinstance(exc, JobConflict) else 422

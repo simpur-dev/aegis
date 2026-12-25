@@ -21,6 +21,7 @@ import time
 
 from aegis.agents.hazards.bus_context import current_bus_context
 from aegis.agents.hazards.manager_agent import dispatcher
+from aegis.agents.hazards.manager_agent.progress import emit_progress
 from aegis.agents.hazards.manager_agent.state import (
     AGENT_RESULT_KEY,
     ERROR_AGENT_EXECUTION,
@@ -54,6 +55,11 @@ def dispatch_node(state: dict) -> dict:
     }
 
     log.info(f"[Manager/Dispatch] >>> {agent}（第 {attempt} 次调用）")
+    # 真实进度：这一步**现在才开始跑**（不是定时器推的）
+    emit_progress(
+        str(state.get("event_id") or ""),
+        {"type": "agent_start", "agent": agent, "attempt": attempt},
+    )
     try:
         bus = current_bus_context()
         if bus is not None:
@@ -81,12 +87,21 @@ def dispatch_node(state: dict) -> dict:
         updates["error_history"].append({"agent": agent, "error_type": err_type, "message": str(e)[:300], "attempt": attempt})
         # Agent 留在队首，由 result_check → retry_decision 决定去留
         # from_dispatch_exception 标记：result_check 据此透传（区别于交付物核验）
+        emit_progress(
+            str(state.get("event_id") or ""),
+            {"type": "agent_failed", "agent": agent, "attempt": attempt, "error_type": err_type, "message": str(e)[:300]},
+        )
         updates["check_result"] = {
             "verdict": "failed",
             "agent": agent,
             "error_type": err_type,
             "message": str(e)[:300],
             "from_dispatch_exception": True,
+            # 平台错误对象自带"这条错误重试有没有意义"（AegisError.retryable）。
+            # 不透传的话，retry_decision 只能按 error_type 猜，会把明确不可重试的错误
+            # （如 SCHEMA_INVALID / INSUFFICIENT）照样重试，白烧预算。
+            # 非平台异常没有该属性 → None，交给 retry_decision 按原逻辑判断。
+            "retryable": getattr(e, "retryable", None),
         }
         log.info(f"[Manager/Dispatch] <<< {agent} 调用异常: {err_type}: {str(e)[:120]}")
         return updates
@@ -97,6 +112,18 @@ def dispatch_node(state: dict) -> dict:
         {"agent": agent, "attempt": attempt, "status": status or "(无status键)", "error": "", "elapsed_s": elapsed}
     )
     updates[result_key] = output
+    # 真实进度：这一步跑完并带回了交付物（失败时已完成的结果就靠它保留下来）
+    emit_progress(
+        str(state.get("event_id") or ""),
+        {
+            "type": "agent_done",
+            "agent": agent,
+            "attempt": attempt,
+            "status": status or "(no-status)",
+            "elapsed_s": elapsed,
+            "deliverable": output,
+        },
+    )
     # 清空上一轮核验结论（重试成功后不得沿用旧 failed 判定）
     updates["check_result"] = {"verdict": "pending", "agent": agent}
 

@@ -108,9 +108,7 @@ def build_stations_in_polygon(*, polygon_wkt: str, region_code: str | None = Non
     return sql, args
 
 
-def build_stations_list(
-    *, region_code: str | None = None, station_id: str | None = None, limit: int = MAX_LIMIT
-) -> tuple[str, list[Any]]:
+def build_stations_list(*, region_code: str | None = None, station_id: str | None = None, limit: int = MAX_LIMIT) -> tuple[str, list[Any]]:
     """站点维表清单：与半径/面查询不同，这里不带任何距离条件，唯一要求是 `station_id` 稳定升序。
 
     坐标是这一路的重点，所以必须把 `geom` 显式取回来（`STATION_FIELDS` 那四条查询不带坐标，

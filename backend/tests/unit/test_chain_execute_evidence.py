@@ -109,7 +109,9 @@ async def _acted(container: Any) -> list[Any]:
     from aegis.connectors.simulator import HazardScenarioSimulator
     from aegis.domain.messages import utc_now
 
-    readings = HazardScenarioSimulator(scenario="surge", seed=99).collect_at(utc_now())
+    # 这里验证交付通道的回执归属。演练源只允许内部广播，不会产生通道回执。
+    samples = HazardScenarioSimulator(scenario="surge", seed=99).collect_at(utc_now())
+    readings = [reading.model_copy(update={"source": "test_station"}) for reading in samples]
     grouped: dict[str, list[Any]] = {}
     for reading in readings:
         grouped.setdefault(reading.region_code, []).append(reading)

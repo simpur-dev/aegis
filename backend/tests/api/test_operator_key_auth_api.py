@@ -276,3 +276,29 @@ class TestChat路径写动作也要令牌:
             assert not any(frame.get("type") == "error" for frame in frames), frames
         finally:
             await ctn.shutdown()
+
+
+async def test_review_requires_authenticated_actor_and_rejects_stale_revision(monkeypatch) -> None:
+    from aegis.services.review import store as reviews
+
+    store = reviews.ReviewStore()
+    monkeypatch.setattr(reviews, "_review_store", store)
+    row = store.create(event_id="evt", hazard_type="landslide", region="波密", ai_analysis={}, ai_advice={"advice": [{"text": "原件"}]})
+    ctn, key = await _build(key_auth=True)
+    path = f"/api/v1/hazards/reviews/{row['review_id']}/actions"
+    payload = {"action": "approve", "reviewer": "untrusted", "expected_revision": 1}
+    headers = {"X-Aegis-Operator": "duty-01"}
+    try:
+        async with _client(ctn) as client:
+            assert (await client.post(path, json=payload, headers=headers)).status_code == 401
+            headers["X-Aegis-Operator-Key"] = key
+            result = await client.post(path, json=payload, headers=headers)
+            assert result.status_code == 200
+            assert result.json()["reviewer"] == "duty-01"
+            conflict = await client.post(path, json={**payload, "action": "reject"}, headers=headers)
+            assert conflict.status_code == 409
+            assert store.get(row["review_id"]) == result.json()
+            summary = (await client.get("/api/v1/hazards/reviews?compact=true")).json()["items"][0]
+            assert summary["status"] == "reviewed" and "ai_advice" not in summary
+    finally:
+        await ctn.shutdown()

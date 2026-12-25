@@ -8,7 +8,9 @@ retry_decision_node：异常分类与有限重试决策（全确定性处置矩�
       · Simulation 且 SIMULATION_OPTIONAL 且未强制 → skip_optional_agent
         （任务终态 partial，报告明示未获得模拟结果）
       · Data 的数据缺失/过期 → stop_with_insufficient_data（终态受控）
-      · 其他 → stop_with_error
+      · 其他 → stop_with_error（转人工复核）
+  错误对象标记 `retryable=False`（平台 AegisError 自带）：不重试，直接进入上述终局处置，
+    且不记 MAX_RETRIES_EXCEEDED（不是"重试耗尽"，是"重试无意义"）。
   致命错误（灾种串线 / Mock 冒充真实）：不重试（重试不改变错误性质），
     stop_with_error + 转人工复核。
   Feedback 自身失败：不推翻已有上游结果，stop + require_human_review。
@@ -19,6 +21,7 @@ retry_decision_node：异常分类与有限重试决策（全确定性处置矩�
 
 import logging
 
+from aegis.agents.hazards.manager_agent.progress import emit_progress
 from aegis.agents.hazards.manager_agent.state import (
     AGENT_DATA,
     AGENT_FEEDBACK,
@@ -63,6 +66,10 @@ def retry_decision_node(state: dict) -> dict:
     agent = check.get("agent", state.get("current_agent", ""))
     error_type = check.get("error_type", "")
     fatal = bool(check.get("fatal"))
+    # 平台错误对象自带的"重试有没有意义"（dispatch_node 透传）。
+    # None=未知（本地异常/交付物业务失败）→ 仍按 error_type 判定；
+    # False=明确不可重试（如 SCHEMA_INVALID / INSUFFICIENT）→ 不再重试。
+    non_retryable = check.get("retryable") is False
 
     retry_counts = dict(state.get("retry_counts") or {})
     used = retry_counts.get(agent, 0)
@@ -83,7 +90,7 @@ def retry_decision_node(state: dict) -> dict:
         updates["human_review_required"] = True
 
     # ---------- 分支 2：可重试且未达上限 ----------
-    elif error_type in RETRYABLE_ERRORS and used < limit:
+    elif error_type in RETRYABLE_ERRORS and used < limit and not non_retryable:
         action = "retry_current_agent"
         retry_counts[agent] = used + 1
         reason = f"{agent} 发生 {error_type}，重新调用（第 {used + 1}/{limit} 次重试）"
@@ -91,7 +98,7 @@ def retry_decision_node(state: dict) -> dict:
 
     # ---------- 分支 3：达上限 / 不可重试 → 终局处置 ----------
     else:
-        if error_type in RETRYABLE_ERRORS:
+        if error_type in RETRYABLE_ERRORS and not non_retryable:
             updates["error_history"].append(
                 {
                     "agent": agent,
@@ -101,7 +108,12 @@ def retry_decision_node(state: dict) -> dict:
                     "attempt": used + 1,
                 }
             )
-        reason_tail = f"重试上限已达（{used}/{limit}）" if error_type in RETRYABLE_ERRORS else f"错误类型 {error_type} 不属于可重试范围"
+        if non_retryable:
+            reason_tail = "错误被标记为不可重试（retryable=False），重试无意义"
+        elif error_type in RETRYABLE_ERRORS:
+            reason_tail = f"重试上限已达（{used}/{limit}）"
+        else:
+            reason_tail = f"错误类型 {error_type} 不属于可重试范围"
         # 处置矩阵声明"Simulation 且可选 → skip"：总线超时（ERROR_AGENT_TIMEOUT）与
         # SIMULATION_FAILURE 都是"这条腿没跑成"——重试耗尽后可选环节同样该跳过，
         # 而不是 stop_with_error 转人工（此前只认 FAILURE 一种，超时达上限整单失败）。
@@ -128,6 +140,9 @@ def retry_decision_node(state: dict) -> dict:
         else:
             action = "stop_with_error"
             reason = f"{agent} 未能成功且不再重试：{reason_tail}"
+            # 生产环节最终失败必须转人工：任务可能停在 partially_completed，
+            # 但缺了这一环的结果不应在无人复核的情况下被当作可用结论。
+            updates["human_review_required"] = True
 
     # 停止类动作：当前 Agent 记入 failed（若 result_check 尚未登记）
     if (
@@ -141,6 +156,10 @@ def retry_decision_node(state: dict) -> dict:
         updates["agent_status"][agent] = "failed"
 
     log.info(f"[Manager/Retry] {agent}（{error_type}）→ {action}｜{reason}")
+    emit_progress(
+        str(state.get("event_id") or ""),
+        {"type": "retry_decision", "agent": agent, "action": action, "reason": reason, "error_type": error_type},
+    )
     updates["check_result"] = {**check, "retry_action": action, "retry_reason": reason}
     updates["error_message"] = check.get("message", "") or reason
     return updates

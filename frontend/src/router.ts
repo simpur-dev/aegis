@@ -42,6 +42,7 @@ export const WORKSPACES = [
     key: 'research', label: '多智能体研究', short: '研究', to: '/workflow',
     pages: [
       { to: '/workflow', label: '流程编排' },
+      { to: '/reviews', label: '人工审核' },
       { to: '/metrics', label: '指标量测' },
     ],
   },
@@ -106,6 +107,12 @@ const routes: RouteRecordRaw[] = [
     name: 'workflow',
     component: () => import('./views/WorkflowView.vue'),
     meta: { title: '流程编排', workspace: 'research', immersive: true },
+  },
+  {
+    path: '/reviews',
+    name: 'reviews',
+    component: () => import('./views/ReviewsView.vue'),
+    meta: { title: '人工审核', workspace: 'research' },
   },
   {
     path: '/metrics',

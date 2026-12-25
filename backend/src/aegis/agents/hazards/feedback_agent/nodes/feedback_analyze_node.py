@@ -4,7 +4,9 @@ FeedbackAnalyze 节点（确定性检查 + LLM 解释）
 【本文件角色】
   1. 调用 feedback_check_tool.run_deterministic_checks 完成全部确定性检查
      （字段完整性 / 灾种一致性 / 状态级联 / 版本匹配 / 数据时效 /
-      Mock 声明一致性 / Warning 与上游一致性 / 灾种差异化关注项）；
+      Mock 声明一致性 / Warning 与上游一致性 / 灾种差异化关注项），
+     并在同一次调用里完成阶段 18 的**证据核查**（证据支持 / 编造引用 /
+      历史当现状 / 跨区当本地 / unknown→low / 等级超出数据 / 建议与危险因素）；
   2. （可选）LLM 仅对已发现的问题做通俗解释，不新增"问题判定"；
      LLM 不可用时跳过解释，流程不崩。
 
@@ -68,6 +70,8 @@ def feedback_analyze_node(state: FeedbackAgentState) -> dict[str, Any]:
         simulation_result=state.get("simulation_result", {}) or {},
         warning_result=state.get("warning_result", {}) or {},
         external_feedback=state.get("external_feedback") or None,
+        research_result=state.get("research_result", {}) or {},
+        advice_result=state.get("advice_result", {}) or {},
     )
 
     analysis_notes = _llm_commentary(state, issues)

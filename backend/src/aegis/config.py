@@ -140,6 +140,28 @@ class Settings(BaseSettings):
     # 0 = 不设预算（不控成本，budget_alerts 恒空）。
     llm_monthly_token_budget_default: int = 0
 
+    # 灾种模块（agents/hazards）自己的 LLM 凭据与模型：它有一套独立的 provider 配置面
+    # （`agents/hazards/config.py`）。这里登记这些键，是为了让 `.env` 里的值能被 pydantic
+    # Settings 读到——`agents/hazards/config.py` 先查进程环境变量，查不到再回落到这几个字段。
+    # 不登记的话，`.env` 里的 key 只能靠 `export` 才能生效（pydantic 不会把 .env 写回 os.environ）。
+    hazard_llm_api_key: str = ""
+    hazard_llm_model: str = "glm-4-flash"
+    hazard_llm_base_url: str = "https://open.bigmodel.cn/api/paas/v4/"
+    hazard_llm_max_retries: int = 0
+    hazard_llm_breaker_threshold: int = 3
+    hazard_llm_breaker_cooldown_seconds: float = 60.0
+    #: 站点画像文件（灾种模块环境探测腿读它；由 `api/app.py` 桥接到 os.environ）
+    site_profile_file: str = ""
+
+    # 外部文献检索（阶段 19 / P5，`agents/hazards/research_agent/literature.py`）。
+    # 同样只让灾种模块读 os.environ，所以在这里登记、由 `api/app.py` 桥接过去。
+    #: OpenAlex API key（**只从环境变量读**，不入库、不写日志）。没配也能跑（公共额度小）。
+    openalex_api_key: str = ""
+    #: 文献检索总开关（关掉就如实返回"未启用"，不留空壳）。
+    literature_enabled: bool = True
+    #: 礼貌使用的联系邮箱（不能是 example.com 之类的占位域，否则 Crossref 会 429）。
+    literature_mailto: str = ""
+
     # 语义交互（完善计划批次 B）：关掉就是"这个出口不存在"（路由一律 503），
     # 不是"看着能用其实不能用"——路由与配置面必须给外部同一个事实。
     assistant_enabled: bool = True

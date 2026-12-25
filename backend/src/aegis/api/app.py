@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import secrets
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
@@ -36,6 +37,8 @@ from aegis.api.routers import (
     datasets,
     drill,
     hazards,
+    hazards_image,
+    hazards_review,
     knowledge,
     memory,
     notifications,
@@ -96,8 +99,38 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             telemetry.shutdown_telemetry()
 
 
+def _bridge_hazard_env(cfg: Settings) -> None:
+    """把 `.env` 里的灾种模块配置导出到进程环境变量。
+
+    pydantic-settings 只把 `.env` 读进 Settings，**不写回** `os.environ`；
+    而灾种模块（`agents/hazards`）按依赖白名单只能读 os.environ、不许 import L4 的
+    `aegis.config`。这一步就是两者的桥：已在环境变量里的值不覆盖（环境变量优先）。
+    """
+    for env_name, attr in (
+        ("AEGIS_HAZARD_LLM_API_KEY", "hazard_llm_api_key"),
+        ("AEGIS_HAZARD_LLM_MODEL", "hazard_llm_model"),
+        ("AEGIS_HAZARD_LLM_BASE_URL", "hazard_llm_base_url"),
+        ("AEGIS_HAZARD_LLM_MAX_RETRIES", "hazard_llm_max_retries"),
+        ("AEGIS_HAZARD_LLM_BREAKER_THRESHOLD", "hazard_llm_breaker_threshold"),
+        ("AEGIS_HAZARD_LLM_BREAKER_COOLDOWN_SECONDS", "hazard_llm_breaker_cooldown_seconds"),
+        ("AEGIS_PRECIP_HOURLY_FILE", "precip_hourly_file"),
+        ("AEGIS_SITE_PROFILE_FILE", "site_profile_file"),
+        # 外部文献检索（阶段 19 / P5）：key 只在进程环境里，不进日志/响应
+        ("AEGIS_OPENALEX_API_KEY", "openalex_api_key"),
+        ("AEGIS_LITERATURE_ENABLED", "literature_enabled"),
+        ("AEGIS_LITERATURE_MAILTO", "literature_mailto"),
+    ):
+        if os.environ.get(env_name, "").strip():
+            continue
+        value = getattr(cfg, attr, "")
+        if value is not None and str(value).strip():
+            os.environ[env_name] = str(value).strip()
+
+
 def create_app(settings: Settings | None = None, *, container: PlatformContainer | None = None) -> FastAPI:
     cfg = settings or get_settings()
+    # 灾种模块只读 os.environ：在这里把 .env 配置桥接过去（必须在容器/装配之前）。
+    _bridge_hazard_env(cfg)
     app = FastAPI(
         title="AEGIS 山地灾害多智能体协同调控平台",
         version=__version__,
@@ -155,6 +188,8 @@ def create_app(settings: Settings | None = None, *, container: PlatformContainer
     app.include_router(rules.build_router())
     app.include_router(drill.build_router())
     app.include_router(hazards.build_router())
+    app.include_router(hazards_image.build_router())
+    app.include_router(hazards_review.build_router())
     app.include_router(warnings.build_router())
     app.include_router(agents.build_router())
     app.include_router(memory.build_router())

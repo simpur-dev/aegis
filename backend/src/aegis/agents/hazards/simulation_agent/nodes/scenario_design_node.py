@@ -72,29 +72,49 @@ class ScenarioPlan(BaseModel):
 
 
 def _build_data_summary(data_result: dict) -> str:
-    """Data Agent 数据摘要。如实说明：上游为灾种观测数据（当前为 Mock 构造）。"""
+    """Data Agent 数据摘要：如实反映真实来源、历史证据与环境可用性（不再一律标 Mock）。"""
     processed = data_result.get("processed_data", {}) or {}
     events = processed.get("events", []) or []
     source = processed.get("data_source") or processed.get("source") or "unknown"
-    hazard_key = processed.get("hazard_type") or data_result.get("hazard_type") or ""
     is_mock = processed.get("is_mock", source == "mock")
+    historical = data_result.get("historical_evidence") or {}
+    environment = data_result.get("environment") or {}
+    intent = data_result.get("research_intent") or {}
+
+    severity = historical.get("severity_profile") or {}
+    env_factors = environment.get("factors") or {}
+    env_note = (
+        f"可用因子={json.dumps(env_factors, ensure_ascii=False)}"
+        if environment.get("available")
+        else "当前环境数据不可用：" + "；".join(f"{u.get('name')}（{u.get('reason')}）" for u in (environment.get("unavailable") or []))
+    )
     return (
-        f"数据状态={data_result.get('status', 'unknown')}；数据源={source}（Mock 构造={bool(is_mock)}）；"
+        f"数据状态={data_result.get('status', 'unknown')}；数据源={source}（Mock={bool(is_mock)}）；"
         f"观测记录数={len(events)}；"
-        f"数据质量={json.dumps(data_result.get('data_quality', {}), ensure_ascii=False)[:200]}。"
-        f"注意：上游观测记录为 {hazard_key or '未标注灾种'} 的 Mock 合成数据，"
-        f"引用其中的数值时必须标注来源为 Mock，不得当作真实观测。"
+        f"历史证据：同类案例 {historical.get('case_count', 0)} 条，最大规模 '{severity.get('max_size_label') or '未记录'}'，"
+        f"触发匹配 {historical.get('matched_trigger_events', 0)} 条；"
+        f"{env_note}；"
+        f"研究意图：焦点={intent.get('focus', '')}，触发={intent.get('triggers', [])}；"
+        f"数据质量={json.dumps(data_result.get('data_quality', {}), ensure_ascii=False)[:160]}。"
+        + (
+            "注意：上游为 Mock 合成数据，引用数值时必须标注 Mock。"
+            if is_mock
+            else "注意：上游为真实历史目录，引用数值时须注明为历史事件而非当前观测。"
+        )
     )
 
 
 def _build_risk_summary(risk_result: dict) -> str:
-    """Risk Agent 研判摘要。"""
+    """Risk Agent 研判摘要（含评估路径与定性证据要点）。"""
+    qualitative = risk_result.get("qualitative") or {}
+    basis = qualitative.get("basis") or []
+    basis_text = "；".join(f"{b.get('rule')}:{str(b.get('detail'))[:60]}" for b in basis[:3])
     return (
         f"风险状态={risk_result.get('status', 'unknown')}；"
+        f"评估路径={risk_result.get('assessment_path', 'quantitative')}；"
         f"风险等级={risk_result.get('risk_level', 'unknown')}；"
-        f"结论摘要={str(risk_result.get('reasoning', ''))[:200]}；"
-        f"证据条数={len(risk_result.get('evidence', []) or [])}；"
-        f"不确定性条数={len(risk_result.get('uncertainties', []) or [])}。"
+        f"定依据={basis_text or str(risk_result.get('reasoning', ''))[:150]}；"
+        f"证据条数={len(risk_result.get('evidence', []) or [])}。"
     )
 
 

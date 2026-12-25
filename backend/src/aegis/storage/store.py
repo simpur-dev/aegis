@@ -176,7 +176,12 @@ class TelemetryStore:
         return rows[-limit:]
 
     def overview_readings(
-        self, *, region_code: str | None, station_id: str | None, metric: str | None, limit: int,
+        self,
+        *,
+        region_code: str | None,
+        station_id: str | None,
+        metric: str | None,
+        limit: int,
         field_only: bool = False,
     ) -> tuple[list[TelemetryReading], list[str]]:
         """Latest observation per station for one metric in the retained read view."""
@@ -1309,18 +1314,24 @@ class PlatformStore:
                 continue
             provenance = verdict.data_provenance
             if (
-                chain.stage_notes.get("data.drill") or provenance.is_mock or provenance.data_kind in {"mock", "demo"}
+                chain.stage_notes.get("data.drill")
+                or provenance.is_mock
+                or provenance.data_kind in {"mock", "demo"}
                 or verdict.assessed_by.startswith("assess.mock")
             ):
                 scope = "drill"
             else:
                 scope = "field" if provenance.data_kind in {"observed", "derived", "reported"} else "unverified"
             if len(scopes[scope]) < limit:
-                scopes[scope].append({
-                    "risk": verdict.as_payload(), "scope": scope, "trace_id": chain.trace_id,
-                    "warning_id": chain.warning.warning_id if chain.warning else None,
-                    "degradations": chain.degradations,
-                })
+                scopes[scope].append(
+                    {
+                        "risk": verdict.as_payload(),
+                        "scope": scope,
+                        "trace_id": chain.trace_id,
+                        "warning_id": chain.warning.warning_id if chain.warning else None,
+                        "degradations": chain.degradations,
+                    }
+                )
             if all(len(scope) == limit for scope in scopes.values()):
                 break
         return [row for scope in scopes.values() for row in scope]
@@ -1328,7 +1339,8 @@ class PlatformStore:
     async def search_warnings(self, filters: WarningFilter, *, limit: int, offset: int) -> tuple[list[WarningRecord], int]:
         term = filters.search.lower()
         matches = [
-            row for row in self.warnings.list(limit=self.warnings.size)
+            row
+            for row in self.warnings.list(limit=self.warnings.size)
             if (filters.region_code is None or filters.region_code in row.region_codes)
             and (filters.hazard_type is None or filters.hazard_type == row.hazard_type)
             and (filters.risk_level is None or filters.risk_level == int(row.risk_level))
@@ -1336,7 +1348,7 @@ class PlatformStore:
             and any(term in field.lower() for field in (row.warning_id, row.title_zh, str(row.hazard_type), *row.region_codes))
         ]
         matches.sort(key=lambda row: (parse_iso(row.generated_at), row.warning_id), reverse=True)
-        return matches[offset:offset + limit], len(matches)
+        return matches[offset : offset + limit], len(matches)
 
     async def load_warning(self, warning_id: str) -> WarningRecord | None:
         return self.warnings.get(warning_id)
@@ -1375,7 +1387,12 @@ class TelemetryPort(Protocol):
     ) -> list[TelemetryReading]: ...
 
     def overview_readings(
-        self, *, region_code: str | None, station_id: str | None, metric: str | None, limit: int,
+        self,
+        *,
+        region_code: str | None,
+        station_id: str | None,
+        metric: str | None,
+        limit: int,
         field_only: bool = False,
     ) -> tuple[list[TelemetryReading], list[str]]: ...
 

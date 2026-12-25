@@ -221,11 +221,20 @@ class _TelemetryFacade:
         return self._inner.query(station_id=station_id, metric=metric, region_code=region_code, since=since, until=until, limit=limit)
 
     def overview_readings(
-        self, *, region_code: str | None, station_id: str | None, metric: str | None, limit: int,
+        self,
+        *,
+        region_code: str | None,
+        station_id: str | None,
+        metric: str | None,
+        limit: int,
         field_only: bool = False,
     ) -> tuple[list[TelemetryReading], list[str]]:
         return self._inner.overview_readings(
-            region_code=region_code, station_id=station_id, metric=metric, limit=limit, field_only=field_only,
+            region_code=region_code,
+            station_id=station_id,
+            metric=metric,
+            limit=limit,
+            field_only=field_only,
         )
 
     @property
@@ -744,7 +753,12 @@ class PostgresStore:
     # ---------- 写面 ----------
 
     def enqueue_mapped(
-        self, kind: str, items: Sequence[Any], mapper: Callable[[Any], Any], *, receipt: WriteReceipt | None = None,
+        self,
+        kind: str,
+        items: Sequence[Any],
+        mapper: Callable[[Any], Any],
+        *,
+        receipt: WriteReceipt | None = None,
     ) -> int:
         """映射 + 入队。映射失败按丢弃计数而不抛出：一条脏数据不得打断预警链路。"""
         params: list[Any] = []
@@ -856,12 +870,19 @@ class PostgresStore:
         async with self.acquire() as conn, conn.transaction(isolation="repeatable_read", readonly=True):
             total = await conn.fetchval(f"SELECT count(*) {clauses}", *args)
             page = await conn.fetch(
-                f"SELECT * {clauses} ORDER BY generated_at DESC, warning_id DESC LIMIT $6 OFFSET $7", *args, limit, offset,
+                f"SELECT * {clauses} ORDER BY generated_at DESC, warning_id DESC LIMIT $6 OFFSET $7",
+                *args,
+                limit,
+                offset,
             )
-            attempts = await conn.fetch(
-                "SELECT * FROM warning_receipts WHERE warning_id = ANY($1::text[]) ORDER BY attempted_at",
-                [row["warning_id"] for row in page],
-            ) if page else []
+            attempts = (
+                await conn.fetch(
+                    "SELECT * FROM warning_receipts WHERE warning_id = ANY($1::text[]) ORDER BY attempted_at",
+                    [row["warning_id"] for row in page],
+                )
+                if page
+                else []
+            )
         by_warning: dict[str, list[Any]] = {}
         for attempt in attempts:
             by_warning.setdefault(attempt["warning_id"], []).append(attempt)
@@ -891,7 +912,8 @@ class PostgresStore:
                 ) AS runs
                 ORDER BY runs.finished_at DESC, runs.trace_id DESC
                 """,
-                region_code, limit,
+                region_code,
+                limit,
             )
         return [dict(record) for record in records]
 

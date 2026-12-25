@@ -285,7 +285,10 @@ async def _risk(ctn: PlatformContainer, region_code: str | None) -> tuple[RiskSu
         for scope in latest.values()
     )
     return RiskSummary(
-        items=items, drill_items=drill_items, field_regions_assessed=len(latest["field"]), unverified_regions=len(unverified),
+        items=items,
+        drill_items=drill_items,
+        field_regions_assessed=len(latest["field"]),
+        unverified_regions=len(unverified),
     ), bool(items or drill_items or unverified)
 
 
@@ -321,12 +324,16 @@ async def _monitor(ctn: PlatformContainer, scope: Scope) -> tuple[MonitorSummary
         else:
             selected_status = "selected"
             if all(station.station_id != selected.station_id for station in stations):
-                stations = [selected, *stations[:_STATION_LIMIT - 1]]
+                stations = [selected, *stations[: _STATION_LIMIT - 1]]
     raw_readings: list[TelemetryReading] = []
     metrics: list[str] = []
     if selected_status != "outside_scope":
         raw_readings, metrics = ctn.store.telemetry.overview_readings(
-            region_code=scope.region_code, station_id=scope.station_id, metric=scope.metric, limit=_STATION_LIMIT, field_only=True,
+            region_code=scope.region_code,
+            station_id=scope.station_id,
+            metric=scope.metric,
+            limit=_STATION_LIMIT,
+            field_only=True,
         )
     readings = [
         OverviewReading.from_reading(reading)
@@ -428,13 +435,10 @@ def _map_section(
         features.extend(MapFeature(kind="region", id=item.region_code, region_code=item.region_code) for item in risk.data.items)
     if warnings.data:
         features.extend(
-            MapFeature(kind="warning", id=item.warning_id, region_code=code)
-            for item in warnings.data.items
-            for code in item.region_codes
+            MapFeature(kind="warning", id=item.warning_id, region_code=code) for item in warnings.data.items for code in item.region_codes
         )
         features.extend(
-            MapFeature(kind="warning", id=item.warning_id, region_code=None)
-            for item in warnings.data.items if not item.region_codes
+            MapFeature(kind="warning", id=item.warning_id, region_code=None) for item in warnings.data.items if not item.region_codes
         )
         truncated |= warnings.data.truncated
     if all(section.status == "unavailable" for section in (monitor, risk, warnings)):

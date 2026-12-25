@@ -8,7 +8,7 @@ import io
 import json
 import math
 import zipfile
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -489,6 +489,7 @@ def prepare(
         )
     )
     originals: list[dict[str, Any]] = []
+    parsed: Iterable[tuple[str, Record]]
     if operation == "clean":
         parsed, originals = _clean(root, asset, checked, emit, clean or CleanSelection())
     else:
@@ -505,9 +506,9 @@ def prepare(
     errors: list[dict[str, Any]] = []
     rejected = 0
     duplicates = 0
-    duplicate_examples = []
+    duplicate_examples: list[Record] = []
     missing = 0
-    input_sample = []
+    input_sample: list[Record] = []
     positions: Counter[str] = Counter()
     for filename, row in parsed:
         positions[filename] += 1
@@ -646,7 +647,7 @@ def normalize(asset: Asset, row: dict[str, Any], filename: str, position: int) -
             occurred = datetime.fromisoformat(f"{date.fromisoformat(stamp)}T20:00:00").replace(tzinfo=ZoneInfo("Asia/Shanghai"))
         else:
             occurred = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
-            if occurred.utcoffset() is None or occurred.utcoffset().total_seconds() != 0:
+            if (offset := occurred.utcoffset()) is None or offset.total_seconds() != 0:
                 raise DatasetError("小时降水必须包含 UTC 时区")
         amount = None if raw_rain in (None, "", "NA", "missing") else float(raw_rain)
         if amount is not None and (not math.isfinite(amount) or amount < 0):
@@ -758,7 +759,7 @@ def run_tool(root: Path, asset: Asset, selection: ToolRun, *, export: bool = Fal
     seen: set[str] = set()
     kept = []
     missing = 0
-    timings: Counter[str] = Counter()
+    timings: defaultdict[str, float] = defaultdict(float)
     for item in files:
         path = item["path"]
         before = perf_counter()
@@ -906,10 +907,12 @@ def _clean(
         from scripts.external_data.nasa_glc import TIBET_EXCLUSIONS, _normalize_rows
 
         for path, data in sorted(raw.items(), reverse=True):
-            rows = read_csv_rows(data)
-            kept = [row for row in rows if row["event_id"] not in TIBET_EXCLUSIONS] if path.endswith("tibet_admin_labeled.csv") else rows
-            selected_out += len(rows) - len(kept)
-            output.extend((path, row) for row in _normalize_rows(kept))
+            events = read_csv_rows(data)
+            selected = (
+                [row for row in events if row["event_id"] not in TIBET_EXCLUSIONS] if path.endswith("tibet_admin_labeled.csv") else events
+            )
+            selected_out += len(events) - len(selected)
+            output.extend((path, row) for row in _normalize_rows(selected))
     elif asset.id == "glof-db":
         from scripts.external_data.glof_db import _records
         from scripts.external_data.table import read_all_sheets
@@ -917,10 +920,11 @@ def _clean(
         path, data = next(iter(raw.items()))
         output = [(path, row) for row in _records(read_all_sheets(data))]
     elif asset.id == "pangaea-debris-flow-magnitude":
-        from scripts.external_data.pangaea_debris_flow import _records, read_catalog
+        from scripts.external_data.pangaea_debris_flow import _records as debris_records
+        from scripts.external_data.pangaea_debris_flow import read_catalog
 
         path, data = next(iter(raw.items()))
-        output = [(path, row) for row in _records(read_catalog(data))]
+        output = [(path, row) for row in debris_records(read_catalog(data))]
     elif asset.id == "zenodo-parlung-zangbo-glacial-lakes":
         from scripts.external_data.table import read_first_sheet
         from scripts.external_data.zenodo_lakes import _records_from_sheet

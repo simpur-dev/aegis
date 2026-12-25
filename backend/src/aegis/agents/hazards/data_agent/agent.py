@@ -87,7 +87,12 @@ class DataQualityAgent(AgentKit):
         if not hazard_type:
             raise HazardRejected(ErrorCode.SCHEMA_INVALID, "取数路径必须给 hazard_type")
         task = str(payload.get("task") or "获取并处理观测数据")
-        state = await run_blocking(run_data_agent, task, hazard_type=hazard_type)
+        # region 是真实取数过滤条件：总线上同样要传下去，否则走总线时过滤静默失效，
+        # 结果与本地直调不一致（同一请求两条接法给出两批数据）。
+        # 闭环派单把它放在 `region_code` 里（契约既有字段，不新增键）。
+        region = str(payload.get("region") or payload.get("region_code") or "")
+        intent = payload.get("research_intent") or {}
+        state = await run_blocking(run_data_agent, task, hazard_type=hazard_type, region=region, research_intent=intent)
 
         quality = state.get("data_quality") or {}
         sufficiency = state.get("data_sufficiency") or {}
@@ -106,7 +111,8 @@ class DataQualityAgent(AgentKit):
         verdict["data_source"] = str(processed.get("data_source") or "mock")
         verdict["processed_data"] = processed
         verdict["status"] = str(state.get("status") or "")
-        # 原生交付物：闭环的下一条腿（因子引擎）按原形状吃它
+        # 原生交付物：闭环的下一条腿（因子引擎/定性研判）按原形状吃它。
+        # 研究意图、历史案例证据、当前环境探测都是下游 Risk 两条路径的输入，必须随交付物带回。
         verdict["native"] = {
             "processed_data": processed,
             "data_quality": quality,
@@ -114,7 +120,20 @@ class DataQualityAgent(AgentKit):
             "data_sufficiency": sufficiency,
             "status": str(state.get("status") or ""),
             "hazard_type": str(state.get("hazard_type") or ""),
+            "research_intent": state.get("research_intent") or {},
+            "historical_evidence": state.get("historical_evidence") or {},
+            "environment": state.get("environment") or {},
+            "terrain": state.get("terrain") or {},
+            "danger_zones": state.get("danger_zones") or {},
+            "quantitative_ready": bool(state.get("quantitative_ready")),
+            "region": str(state.get("region") or ""),
+            # 阶段 20：用户在研究内容里给出的数据——必须随 native 带回来，
+            # 否则走总线时 Risk 拿不到（白名单漏一个键，用户的输入就白写了）。
+            "user_provided": state.get("user_provided") or {},
         }
+        # 区域过滤事实随应答上行：闭环报告顶层要能读到"按区域筛过、命中几条"，
+        # 否则前端只能看见事件数，看不出这个数是不是按用户填的区域筛出来的。
+        verdict["region_filter"] = processed.get("region_filter", {}) or {}
         return verdict
 
 

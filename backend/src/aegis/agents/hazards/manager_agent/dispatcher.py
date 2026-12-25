@@ -26,6 +26,7 @@ from aegis.agents.hazards.contracts import (
 from aegis.agents.hazards.manager_agent.state import (
     AGENT_DATA,
     AGENT_FEEDBACK,
+    AGENT_RESEARCH,
     AGENT_RISK,
     AGENT_SIMULATION,
     AGENT_WARNING,
@@ -34,8 +35,12 @@ from aegis.domain.enums import Action
 
 
 def _task_desc(state: dict, purpose: str) -> str:
-    """组装传给专业 Agent 的任务描述文本（region/analysis_time 仅作为上下文
-    写入描述 —— Data Agent 并不按它们过滤数据，能力限制在最终报告中说明）。"""
+    """组装传给专业 Agent 的任务描述文本。
+
+    这段文本只是**任务描述**：真正的区域过滤条件由 `run_data` / 总线载荷单独传
+    （`region` / `research_intent`），Data Agent 据此对历史目录做真实过滤；
+    `analysis_time` 目前仅作为上下文，不参与取数过滤。
+    """
     parts = [f"[Manager调度|{state.get('event_id', '')}] {purpose}"]
     if state.get("region"):
         parts.append(f"关注区域：{state['region']}（上下文信息）")
@@ -55,14 +60,49 @@ def run_data(state: dict) -> dict:
     """Data Agent：返回最终平铺 State（全量保留 —— 下游就按平铺口径读取）。"""
     from aegis.agents.hazards.data_agent.main import run_data_agent
 
-    return run_data_agent(_task_desc(state, "获取并处理观测数据"), hazard_type=state["hazard_type"])
+    # region + research_intent 都是真实取数/证据聚合的输入（不再只是任务描述文本）。
+    return run_data_agent(
+        _task_desc(state, "获取并处理观测数据"),
+        hazard_type=state["hazard_type"],
+        region=str(state.get("region") or ""),
+        research_intent=state.get("research_intent") or {},
+    )
+
+
+def run_research(state: dict) -> dict:
+    """Research Agent：把依据按 本地/跨区/学术/未核实 四类分开交付。
+
+    输入只有取数腿的交付物（历史案例 + 区域口径）与研究意图；这条腿不重新取数、
+    不下结论，只做检索与分类。
+    """
+    from aegis.agents.hazards.research_agent.main import run_research_agent
+
+    return run_research_agent(
+        _task_desc(state, "检索并分类研究依据"),
+        hazard_type=state["hazard_type"],
+        region=str(state.get("region") or ""),
+        data_result=_deliverable(state, "data_result"),
+        research_intent=state.get("research_intent") or {},
+        # 用户原话：文献检索词要从这里取（调度描述带 [Manager调度|evt_…] 前缀，会把噪声词带进检索式）
+        user_request=str(state.get("user_request") or ""),
+    )
+
+
+def _revisions_for(state: dict, agent_name: str) -> list:
+    """取发给这条腿的返工意见（阶段 18；没有就空列表）。"""
+    return [
+        request for request in (state.get("revision_requests") or []) if isinstance(request, dict) and request.get("target") == agent_name
+    ]
 
 
 def run_risk(state: dict) -> dict:
     from aegis.agents.hazards.risk_agent.legacy import run_risk_agent_legacy
 
     return run_risk_agent_legacy(
-        _task_desc(state, "评估灾害风险"), data_result=state.get("data_result", {}) or {}, hazard_type=state["hazard_type"]
+        _task_desc(state, "评估灾害风险"),
+        data_result=state.get("data_result", {}) or {},
+        hazard_type=state["hazard_type"],
+        revision_requests=_revisions_for(state, AGENT_RISK) or None,
     )
 
 
@@ -102,12 +142,16 @@ def run_feedback(state: dict) -> dict:
         warning_result=state.get("warning_result", {}) or None,
         event_id=state.get("event_id", ""),
         external_feedback=state.get("test_hooks", {}).get("external_feedback") or None,
+        # 阶段 18：证据核查要核研究腿的引用与建议草稿（建议已在 Risk 之后生成）
+        research_result=_deliverable(state, "research_result"),
+        advice_result=state.get("advice_result") or None,
     )
 
 
 # 注册表：单元测试可整体/逐个替换为 Mock 子图（set_runner / restore_runners）
 AGENT_RUNNERS = {
     AGENT_DATA: run_data,
+    AGENT_RESEARCH: run_research,
     AGENT_RISK: run_risk,
     AGENT_SIMULATION: run_simulation,
     AGENT_WARNING: run_warning,
@@ -157,6 +201,15 @@ BUS_LEGS: dict[str, tuple[str, Action]] = {
     AGENT_FEEDBACK: ("chain_audit", Action.FEEDBACK_CHAIN_AUDIT),
 }
 
+#: **没有总线映射的腿**（阶段 18 的研究腿）：它是对进程内数据的确定性检索
+#: （知识库条目 + 已登记判据 + 上游取数腿的历史证据），没有跨进程契约，也不需要
+#: LLM 预算；为它新注册一个本体要动能力矩阵、mock 替身与单腿预算拆分，
+#: 换不来任何功能。因此它**只走本地接法**，并在报告里如实标注。
+#: 这不是"私开接线"：总线接法的价值在于消息信封、deadline 与类型化错误，
+#: 这条腿没有可失败的外部依赖。若将来它要接外部文献库，就必须在
+#: `agents/capabilities.py` 登记能力并补齐本体，届时光靠本地直调是不够的。
+LOCAL_ONLY_LEGS = {AGENT_RESEARCH}
+
 _PURPOSES = {
     AGENT_DATA: "获取并处理观测数据",
     AGENT_RISK: "评估灾害风险",
@@ -194,11 +247,16 @@ def bus_request_for(agent_name: str, state: dict) -> tuple[str, Action, dict[str
             fetch=True,
             task=task,
         )
+        # region 是真实取数过滤条件：契约里 field 名是 region_code，本体同时认 region/region_code。
+        payload["region"] = str(state.get("region") or "")
+        # 研究意图随取数请求下去：证据聚合要按用户问的触发因素标注历史印证强度。
+        payload["research_intent"] = state.get("research_intent") or {}
     elif agent_name == AGENT_RISK:
         payload = factor_risk_request(
             hazard_type=hazard_type,
             region_code=str(state.get("region") or ""),
             data_result=_deliverable(state, "data_result"),
+            revision_requests=_revisions_for(state, AGENT_RISK),
         )
     elif agent_name == AGENT_SIMULATION:
         payload = scenario_sim_request(
@@ -223,12 +281,20 @@ def bus_request_for(agent_name: str, state: dict) -> tuple[str, Action, dict[str
             simulation_result=_deliverable(state, "simulation_result"),
             warning_result=_deliverable(state, "warning_result"),
             event_id=str(state.get("event_id") or ""),
+            research_result=_deliverable(state, "research_result"),
+            advice_result=state.get("advice_result") or {},
         )
     return capability, action, payload
 
 
 def dispatch_over_bus(agent_name: str, state: dict, bus: BusContext, *, trace_id: str) -> dict[str, Any]:
-    """通过总线向承接这一步的兄弟本体派单，返回它的交付物。"""
+    """通过总线向承接这一步的兄弟本体派单，返回它的交付物。
+
+    没有总线映射的腿（见 `LOCAL_ONLY_LEGS`）退本地接法——**不猜能力名、不发一条
+    注定 `no_agent` 的请求**。
+    """
+    if agent_name in LOCAL_ONLY_LEGS:
+        return dispatch(agent_name, state)
     capability, action, payload = bus_request_for(agent_name, state)
     return bus.request_sync(capability, action, payload, trace_id=trace_id)
 
@@ -236,6 +302,7 @@ def dispatch_over_bus(agent_name: str, state: dict, bus: BusContext, *, trace_id
 __all__ = [
     "AGENT_RUNNERS",
     "BUS_LEGS",
+    "LOCAL_ONLY_LEGS",
     "bus_request_for",
     "dispatch",
     "dispatch_over_bus",

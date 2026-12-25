@@ -109,7 +109,11 @@ def _pairs_from(body: dict[str, Any]) -> list[tuple[str, Any]]:
 
 
 def readings_from_mqtt(
-    topic: str, payload: bytes | str, *, prefix: str = DEFAULT_TOPIC_PREFIX, source: str = "mqtt",
+    topic: str,
+    payload: bytes | str,
+    *,
+    prefix: str = DEFAULT_TOPIC_PREFIX,
+    source: str = "mqtt",
     probe: SourceProbe | None = None,
 ) -> list[TelemetryReading]:
     """把一条 MQTT 消息解析成读数列表。不合约定的地方一律抛 `MqttPayloadError(原因)`。"""
@@ -134,7 +138,12 @@ def readings_from_mqtt(
     for metric, raw_value in _pairs_from(body):
         if probe is not None:
             probe.capture(
-                0, station_id=station_id, region_code=region_code, metric=metric, value=raw_number(raw_value), observed_at=observed,
+                0,
+                station_id=station_id,
+                region_code=region_code,
+                metric=metric,
+                value=raw_number(raw_value),
+                observed_at=observed,
             )
         try:
             value = None if isinstance(raw_value, bool) else float(raw_value)

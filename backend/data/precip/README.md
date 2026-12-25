@@ -9,6 +9,7 @@
 | `openmeteo/openmeteo_hourly.csv` | 2026-11-19 至 2026-11-20 UTC | Open-Meteo Historical Weather API 的小时累计降水，保留三个代表点的原始取样时间 |
 | `map_rain/case/gyirong-era5.json` | 2026-08-24 至 28（UTC+8） | 吉隆案例的 ERA5 同期气象背景，120 个小时与 2 个参考位置，包含处理回执 |
 | `stations.csv`、`stations.provenance.jsonl` | — | 县域代表点坐标、标识和来源，供地图定位与取样复现 |
+| `county_points.json` | 2026-12-13 抓取 | 西藏 36 个县域的**行政中心点**坐标（DataV 行政区划边界），供在线降水按区域取数；`center` 不是县域面平均 |
 
 逐日日期表示该日北京时间 20:00 结束的 24 小时累计。吉隆格网沿用原始间距，数值四舍五入到 0.01 mm。县域代表点统一用最近格点取样。
 
@@ -17,6 +18,8 @@
 - **CHM_PRE V2.1.1** 由 Jinlong Hu、Chiyuan Miao、Qi Zhang 发布，原始数据及本项目的裁切和派生表按 CC BY 4.0 使用。 [Zenodo 原始数据与引用](https://doi.org/10.5281/zenodo.20378336) · [数据论文](https://doi.org/10.5194/essd-17-3987-2025) · [许可条款](https://creativecommons.org/licenses/by/4.0/)
 - **Open-Meteo** 小时降水取自 Historical Weather API 的 `precipitation`，使用 UTC 时间并汇总为 CSV，数据许可为 CC BY 4.0。 [Open-Meteo 历史天气](https://open-meteo.com/en/docs/historical-weather-api) · [数据许可](https://open-meteo.com/en/terms)
 - **县域代表点** 来自 Wikidata，按 CC0 1.0 发布。逐点来源见 `stations.provenance.jsonl`。 [Wikidata 数据许可](https://www.wikidata.org/wiki/Wikidata:Licensing)
+- **在线逐小时降水** 走 Open-Meteo `forecast` 接口的 `past_days`（近期回算，不是气象站实测、也不是预报），`rain` 单位 mm，许可 CC BY 4.0。 [Open-Meteo 预报接口](https://open-meteo.com/en/docs) · [许可条款](https://open-meteo.com/en/terms)
+- **县域行政中心点** 来自 DataV GeoAtlas 行政区划边界（阿里云），仅用于把区域名对到可查询坐标，不是降水观测；记录见 `county_points.json` 的 `source_urls` 与 `fetched_at`。
 
 ## 重新生成吉隆格网
 

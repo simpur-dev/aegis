@@ -26,6 +26,7 @@ import type { ComponentPublicInstance } from 'vue'
 import type { ActionSpecDto, ConfirmResultDto, ProposalFrame } from '@/api/assistant'
 import { assistantApi, CHAT_LIMITS } from '@/api/assistant'
 import { operatorSeat } from '@/api/operatorSeat'
+import ResearchReceipt from './ResearchReceipt.vue'
 import ReportForm from '@/components/reports/ReportForm.vue'
 import AlertStack from '@/components/assistant/AlertStack.vue'
 import HandlingBar from '@/components/assistant/HandlingBar.vue'
@@ -340,6 +341,9 @@ function decisionText(actionId: string): string {
   if (decision.kind === 'error') return decision.message
   if (decision.kind === 'review') return `复核 ${decision.result.reviews?.length ?? 1}/${decision.result.review_required ?? 2}：还需另一名席位确认（不能是同一人）`
   const result = decision.result
+  if (result.status === 'executed' && Array.isArray(result.result?.research_runs)) {
+    return '已提交后台研判，可在下方查看任务进度。'
+  }
   const label = CONFIRM_STATUS_LABELS[result.status] ?? result.status
   if (result.status === 'executed') return `${label} ${result.action ?? ''}（后端回执 ${result.status}）${executionHandles(result)}`.trim()
   return `${label}：${result.reason ?? result.error ?? '后端未给出原因'}`
@@ -650,6 +654,7 @@ onBeforeUnmount(() => {
   if (dragRaf !== 0) cancelAnimationFrame(dragRaf)
   if (deskDragRaf !== 0) cancelAnimationFrame(deskDragRaf)
 })
+const emitResearch = defineEmits<{ (event: 'research-navigate'): void }>()
 </script>
 
 <template>
@@ -836,7 +841,7 @@ onBeforeUnmount(() => {
                       双人复核 {{ proposalVotes(frame) }}/{{ frame.review_required }}
                     </span>
                   </div>
-                  <strong class="proposal__summary">{{ frame.summary || frame.action }}</strong>
+                  <strong class="proposal__summary">{{ frame.action === 'research.start' ? frame.args.user_request : frame.summary || frame.action }}</strong>
                   <ul v-if="frame.preview?.targets?.length" class="proposal__targets" aria-label="影响对象">
                     <li v-for="target in frame.preview.targets" :key="`${target.kind}:${target.id}`">{{ target.label || target.id }}</li>
                   </ul>
@@ -888,6 +893,7 @@ onBeforeUnmount(() => {
                 </div>
               </template>
 
+              <ResearchReceipt :frames="turn.frames" :decisions="decisions" @navigate="emitResearch('research-navigate')" />
               <!-- 过程帧：有回答就折一行（原生 details，要核对时点开）；没有回答就原样摆出 -->
               <details v-if="collapseQuiet(turn)" class="process">
                 <summary><RightOutlined aria-hidden="true" /> 查看处理过程 <span>{{ quietFrames(turn).length }} 步</span></summary>

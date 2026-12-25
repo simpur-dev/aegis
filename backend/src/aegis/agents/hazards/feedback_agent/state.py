@@ -13,6 +13,8 @@ Feedback Agent 的共享状态定义（面向西藏五类山地地质灾害）�
       risk_result         ← Risk Agent 最终 risk_result（risk_output_node 的 final_output）
       simulation_result   ← 可选；Simulation Agent 最终 simulation_result
       warning_result      ← 可选；Warning Agent 最终 warning_result
+      research_result     ← 可选；研究腿交付物（证据核查要核它的引用是否真实存在）
+      advice_result       ← 可选；建议草稿（证据核查要核建议是否挂到危险因素、阈值有无依据）
       external_feedback   ← 可选；外部实际反馈记录（接口见 tools/feedback_memory_tool）
 
   ▶ Feedback 产出、【提供给 Manager】的字段：
@@ -35,6 +37,9 @@ class FeedbackAgentState(TypedDict):
     risk_result: dict  # Risk Agent 最终 risk_result
     simulation_result: dict  # Simulation Agent 最终 simulation_result（可选）
     warning_result: dict  # Warning Agent 最终 warning_result（可选）
+    # 阶段 18：证据核查的两项输入（缺省即"本次没有这项交付物"，不假装核过）
+    research_result: dict  # 研究腿交付物（四类依据分开）
+    advice_result: dict  # 建议草稿（必须在反馈之前生成，否则建议永远审不到）
     external_feedback: dict  # 外部实际反馈（观测时间/来源/区域/内容/可靠度/审核状态/事件号）
 
     # === 收集阶段（feedback_collect 节点写入）===

@@ -117,13 +117,29 @@ def data_plan_node(state: DataAgentState) -> dict[str, Any]:
         )
 
     # ========== 步骤4：组装数据需求（下游 clean/validate/输出 全部依赖此结构）==========
+    # 用户显式给的 region 优先于 LLM/菜单解析出的区域：它是"用户到底想看哪里"的原话，
+    # 数据源据此做真实过滤（见 real_data_source.load_real_events）。
+    # 用户**没填**时不把菜单默认值（"西藏"）当成过滤条件灌下去——那会让"没指定区域"
+    # 静默变成"只看西藏"，与用户所见的空输入不符。空串 = 不按区域过滤（全国目录）。
+    state_region = (state.get("region") or "").strip()
+    params["region"] = state_region
+
+    # 阶段 18：把用户输入的地区解析成**明确的研究区**（中心点 + 半径），作为目录过滤的主口径。
+    # 用户没填地区时不传研究区——保持"不按区域过滤"的既有语义，但由下游如实标注为"全国目录"，
+    # 不得表述成"该区域的历史案例"。
+    if state_region:
+        from aegis.agents.hazards.data_agent.tools.request_area import resolve_study_area
+
+        study_area = resolve_study_area(state_region)
+        params["study_area"] = study_area.as_dict()
+
     data_requirement = {
         "hazard_type": hazard_key,
         "hazard_type_cn": req["hazard_type_cn"],
         "data_type": f"{hazard_key}_observations",
         "required_fields": req["required_fields"],  # 公共必需 + 灾种必需观测
         "observation_fields": list(req["observation_fields"].keys()),
-        "query_params": params,  # 仅菜单内参数
+        "query_params": params,  # 仅菜单内参数（region 以用户输入为准，空=不过滤）
         "quality_threshold": {"min_completeness": 0.8, "max_anomaly_ratio": 0.1},
         "is_mock": hazard_data_registry.DATA_SOURCE_MODE == "mock",
     }

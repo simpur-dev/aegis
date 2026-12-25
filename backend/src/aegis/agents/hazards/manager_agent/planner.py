@@ -15,6 +15,7 @@ from aegis.agents.hazards.manager_agent.state import (
     AGENT_DATA,
     AGENT_FEEDBACK,
     AGENT_ORDER,
+    AGENT_RESEARCH,
     AGENT_RESULT_KEY,
     AGENT_RISK,
     AGENT_SIMULATION,
@@ -29,7 +30,9 @@ from aegis.agents.hazards.manager_agent.state import (
 
 TASK_TYPE_PLANS = {
     "data_only": [AGENT_DATA],
-    "risk_only": [AGENT_DATA, AGENT_RISK],
+    # 阶段 18：只要做风险研判，就先有研究腿——"依据从哪来"必须先于"风险多高"。
+    # 只要产出风险结论，就必须过一遍证据核查（阶段 18：Feedback 不再只审结构）
+    "risk_only": [AGENT_DATA, AGENT_RESEARCH, AGENT_RISK, AGENT_FEEDBACK],
     "simulation_only": [AGENT_SIMULATION],
     "warning_only": [AGENT_WARNING],
     "feedback_only": [AGENT_FEEDBACK],
@@ -40,6 +43,9 @@ TASK_TYPE_PLANS = {
 # data partial 是否可用需再看 data_sufficiency，由 check_ready_inputs 特判。
 AGENT_DEPENDENCIES = {
     AGENT_DATA: [],
+    AGENT_RESEARCH: [AGENT_DATA],
+    # Risk 的硬依赖仍是 Data；研究腿的产物是"可用则用"，缺了不阻断研判
+    # （宁可少一类依据，也不因为研究腿没跑成而放弃风险研判）。
     AGENT_RISK: [AGENT_DATA],
     AGENT_SIMULATION: [AGENT_DATA, AGENT_RISK],
     AGENT_WARNING: [AGENT_RISK],  # Simulation 非硬依赖
@@ -85,11 +91,14 @@ def check_plan_dependencies(task_type: str, state: dict) -> list:
                 )
     # feedback 特判：仅当计划中没有任何生产环节（即 feedback_only 直执行）时，
     # 才要求至少提供一份本次已有结果可供复核
-    production_in_plan = any(a in plan for a in (AGENT_DATA, AGENT_RISK, AGENT_SIMULATION, AGENT_WARNING))
+    production_in_plan = any(a in plan for a in (AGENT_DATA, AGENT_RESEARCH, AGENT_RISK, AGENT_SIMULATION, AGENT_WARNING))
     if (
         AGENT_FEEDBACK in plan
         and not production_in_plan
-        and all(not (state.get(AGENT_RESULT_KEY[a], {}) or {}) for a in (AGENT_DATA, AGENT_RISK, AGENT_SIMULATION, AGENT_WARNING))
+        and all(
+            not (state.get(AGENT_RESULT_KEY[a], {}) or {})
+            for a in (AGENT_DATA, AGENT_RESEARCH, AGENT_RISK, AGENT_SIMULATION, AGENT_WARNING)
+        )
     ):
         missing.append(
             {
@@ -104,6 +113,67 @@ def check_plan_dependencies(task_type: str, state: dict) -> list:
 def build_plan(task_type: str) -> list:
     """task_type → 结构化执行计划（未知类型按 full_analysis 由调用方先行拦截）。"""
     return list(TASK_TYPE_PLANS.get(task_type, TASK_TYPE_PLANS["full_analysis"]))
+
+
+#: 研究意图驱动的计划调整关键词（Phase 7）。
+_SIM_KEYWORDS = ("模拟", "情景", "推演", "scenario", "simulation")
+_WARN_KEYWORDS = ("预警", "防范", "建议", "warning", "risk_level", "风险")
+_RISK_KEYWORDS = ("风险", "成因", "机制", "risk", "cause")
+
+
+def build_dynamic_plan(task_type: str, state: dict) -> tuple[list, str]:
+    """结合研究意图生成执行计划（Step 2）。
+
+    返回 (plan, rationale)。非 full_analysis 或无用户请求时，退化为固定计划，
+    保证既有行为与测试不变。
+    """
+    base = list(TASK_TYPE_PLANS.get(task_type, TASK_TYPE_PLANS["full_analysis"]))
+    intent = state.get("research_intent") or {}
+    user_request = str(state.get("user_request") or "").strip()
+    text = user_request.lower()
+
+    # 非 full_analysis：用户显式限定了范围，不擅自增删
+    if task_type != "full_analysis" or not user_request or not intent.get("analyzed"):
+        return base, "按 task_type 固定计划（无研究请求或非 full_analysis，不调整）"
+
+    focus = str(intent.get("focus") or "risk_level")
+
+    require_simulation = bool(state.get("require_simulation"))
+    history_only = (
+        focus == "case_comparison"
+        and not any(k in text for k in _RISK_KEYWORDS + _SIM_KEYWORDS + _WARN_KEYWORDS)
+        and not require_simulation
+    )
+    if history_only:
+        return [
+            AGENT_DATA,
+            AGENT_RESEARCH,
+        ], "研究意图 focus=历史案例对比且无风险/模拟/预警关键词且未强制推演：只做取数与研究检索（不追加 Risk/Simulation/Warning/Feedback）"
+
+    if focus in ("risk_level", "cause_analysis", "case_comparison"):
+        desired = {AGENT_DATA, AGENT_RESEARCH, AGENT_RISK}
+        if any(k in text for k in _SIM_KEYWORDS) or require_simulation:
+            desired.add(AGENT_SIMULATION)
+        if any(k in text for k in _WARN_KEYWORDS):
+            desired.add(AGENT_WARNING)
+        # 阶段 18：只要有风险结论就带 Feedback（简单问题也要过证据核查）
+        if AGENT_RISK in desired:
+            desired.add(AGENT_FEEDBACK)
+        plan = [a for a in AGENT_ORDER if a in desired]
+        parts = [f"focus={focus}"]
+        if AGENT_SIMULATION in desired:
+            parts.append("含模拟关键词→保留 Simulation")
+        if AGENT_WARNING in desired:
+            parts.append("含预警/风险关键词→保留 Warning")
+        if AGENT_FEEDBACK in desired:
+            parts.append("有风险结论→保留 Feedback 证据核查")
+        return plan, "研究意图驱动：" + "；".join(parts)
+
+    if focus == "prevention":
+        plan = list(base)
+        return plan, "研究意图 focus=防范建议：保留完整链路以生成预警与建议"
+
+    return base, f"研究意图 focus={focus}：按 full_analysis 默认计划"
 
 
 def rework_closure(target_agent: str, original_plan: list) -> list:

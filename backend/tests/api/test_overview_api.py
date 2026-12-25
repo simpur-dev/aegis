@@ -95,7 +95,11 @@ async def test_overview_uses_observed_and_ingested_order_and_keeps_station_catal
     ]
     assert body["monitoring"]["as_of"] == "2026-01-02T01:01:00Z"
     assert body["map"]["data"]["features"][0] == {
-        "kind": "station", "id": "registered", "region_code": "540121", "lon": 85.4, "lat": 28.3,
+        "kind": "station",
+        "id": "registered",
+        "region_code": "540121",
+        "lon": 85.4,
+        "lat": 28.3,
     }
     selected = await client.get("/api/v1/overview", params={"region_code": "540121", "station_id": "unlocated", "metric": "river_level"})
     data = selected.raise_for_status().json()["monitoring"]["data"]
@@ -140,7 +144,8 @@ async def test_overview_counts_uncapped_actionable_alerts(client: httpx.AsyncCli
     await container.alerts.raise_from_broadcast({"warning_id": "wrn_noturgent01234", "risk_level": 3, "regions": ["540121"]})
     body = (await client.get("/api/v1/overview", params={"region_code": "540221"})).raise_for_status().json()
     assert body["inbox"]["data"]["alerts"]["data"] == {
-        "urgent_count": 203, "urgent_drill_count": 103 - ack_row["drill"] - snooze_row["drill"],
+        "urgent_count": 203,
+        "urgent_drill_count": 103 - ack_row["drill"] - snooze_row["drill"],
     }
 
 
@@ -191,26 +196,33 @@ async def test_overview_latest_risk_and_sections_degrade_independently(
 async def test_drill_window_cannot_replace_or_evict_field_risk(client: httpx.AsyncClient, container: PlatformContainer) -> None:
     for index in range(26):
         is_drill = index > 0
-        await container.store.chains.add(ChainResult(
-            trace_id=f"trace-{index}",
-            event_id=f"event-{index}",
+        await container.store.chains.add(
+            ChainResult(
+                trace_id=f"trace-{index}",
+                event_id=f"event-{index}",
+                verdict=RiskVerdict(
+                    hazard_type=HazardType.DEBRIS_FLOW,
+                    region_code="540121",
+                    risk_level=RiskLevel.NONE if is_drill else RiskLevel.RED,
+                    confidence=0.8,
+                    rationale="test",
+                    data_provenance=DataProvenance(data_kind="mock" if is_drill else "observed", is_mock=is_drill),
+                ),
+            )
+        )
+    await container.store.chains.add(
+        ChainResult(
+            trace_id="legacy-unknown",
+            event_id="legacy-event",
             verdict=RiskVerdict(
                 hazard_type=HazardType.DEBRIS_FLOW,
                 region_code="540121",
-                risk_level=RiskLevel.NONE if is_drill else RiskLevel.RED,
+                risk_level=RiskLevel.NONE,
                 confidence=0.8,
-                rationale="test",
-                data_provenance=DataProvenance(data_kind="mock" if is_drill else "observed", is_mock=is_drill),
+                rationale="legacy",
             ),
-        ))
-    await container.store.chains.add(ChainResult(
-        trace_id="legacy-unknown",
-        event_id="legacy-event",
-        verdict=RiskVerdict(
-            hazard_type=HazardType.DEBRIS_FLOW, region_code="540121",
-            risk_level=RiskLevel.NONE, confidence=0.8, rationale="legacy",
-        ),
-    ))
+        )
+    )
     result = (await client.get("/api/v1/overview")).raise_for_status().json()["risk"]["data"]
     assert [row["trace_id"] for row in result["items"]] == ["trace-0"]
     assert result["drill_items"] == []
@@ -228,11 +240,13 @@ async def test_overview_caps_large_rows_and_preserves_exact_delivery_totals(
         await container.store.upsert_station(
             station_id, region_code, 85.40123456789, 28.30123456789, name_zh=long_text, hazard_focus=[long_text] * 20
         )
-        await container.store.telemetry.add([
-            _reading(station_id, "2026-01-02T01:01:00Z", 7, region_code=region_code, metric="m" * 64).model_copy(
-                update={"source": long_text, "unit": long_text}
-            )
-        ])
+        await container.store.telemetry.add(
+            [
+                _reading(station_id, "2026-01-02T01:01:00Z", 7, region_code=region_code, metric="m" * 64).model_copy(
+                    update={"source": long_text, "unit": long_text}
+                )
+            ]
+        )
         await container.store.chains.add(
             ChainResult(
                 trace_id=f"trace{index:02d}" + long_id,
@@ -261,9 +275,7 @@ async def test_overview_caps_large_rows_and_preserves_exact_delivery_totals(
                 body_bo=long_text,
                 audiences=[long_text] * 30,
                 channels=[long_text] * 30,
-                deliveries=[
-                    DeliveryAttempt(channel=long_text, audience_count=7, status="delivered") for _ in range(30)
-                ],
+                deliveries=[DeliveryAttempt(channel=long_text, audience_count=7, status="delivered") for _ in range(30)],
             )
         )
 

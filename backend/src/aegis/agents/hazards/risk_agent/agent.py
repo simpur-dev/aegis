@@ -37,7 +37,7 @@ from aegis.agents.hazards.risk_agent.errors import AssessRejected
 from aegis.agents.hazards.risk_agent.evidence_pull import pull_evidence
 from aegis.agents.hazards.risk_agent.main import LEVEL_FROM_PROVISIONAL, SOURCE_MARK, run_risk_agent
 from aegis.domain.assess import CONTRACT_VERSION, AssessErrorCode, AssessRequest
-from aegis.domain.enums import Action
+from aegis.domain.enums import Action, RiskLevel
 from aegis.domain.messages import AgentMessage
 from aegis.errors import ErrorCode
 
@@ -144,6 +144,9 @@ class FactorAssessAgent(AgentKit):
                 "assessment": result.assessment,
                 "data_provenance": result.data_provenance.model_dump(mode="json"),
                 "status": "success",
+                # 隔离标记：方法面是否为 mock/未标定（平台边界会校验）
+                "is_mock": bool(result.data_provenance.is_mock),
+                "quantitative_gate": (result.assessment or {}).get("quantitative_gate") if isinstance(result.assessment, dict) else None,
             }
         )
 
@@ -157,7 +160,13 @@ class FactorAssessAgent(AgentKit):
         data_result = payload.get("data_result") or {}
         task = str(payload.get("task") or "评估灾害风险")
         try:
-            result = await run_blocking(run_risk_agent_legacy, task, data_result, hazard_type)
+            result = await run_blocking(
+                run_risk_agent_legacy,
+                task,
+                data_result,
+                hazard_type,
+                revision_requests=payload.get("revision_requests") or None,
+            )
         except Exception as exc:
             log.warning("因子研判（闭环路径）异常", extra={"err": f"{type(exc).__name__}: {exc}"[:200]})
             raise HazardRejected(
@@ -175,7 +184,12 @@ class FactorAssessAgent(AgentKit):
             )
         provisional = str(result.get("risk_level") or "")
         level = LEVEL_FROM_PROVISIONAL.get(provisional)
-        if level is None:
+        # 证据不足（undetermined）不是"算出来是低风险"：平台 RiskLevel 没有"未知"档，
+        # 因此给向平台的那一格里**不冒充任何实际等级**——用 NONE 占位但 `human_review_suggested`
+        # 与 assessment.scope/evidence_sufficiency 明说"未定级、证据不足"；
+        # 闭环内部读 `native`，看到的仍是 risk_level="undetermined"。
+        undetermined = provisional == "undetermined"
+        if level is None and not undetermined:
             # "算不出来"不能落成平台 5（无风险）：宁可拒绝，也不做假定级。
             raise HazardRejected(
                 ErrorCode.INTERNAL,
@@ -184,12 +198,13 @@ class FactorAssessAgent(AgentKit):
             )
         events = (data_result.get("processed_data") or {}).get("events") or []
         region = str(events[0].get("region", "unknown")) if events and isinstance(events[0], dict) else "unknown"
+        contract_level = int(level) if level is not None else int(RiskLevel.NONE)
         return with_native(
             factor_risk_response(
                 {
                     "hazard_type": hazard_type,
                     "region_code": region,
-                    "risk_level": int(level),
+                    "risk_level": contract_level,
                     "confidence": float(result.get("confidence") or 0.0),
                     "confidence_basis": str(result.get("confidence_basis") or ""),
                     "rationale": str(result.get("reasoning") or ""),
@@ -201,6 +216,12 @@ class FactorAssessAgent(AgentKit):
                     "data_provenance": result.get("data_provenance") or {},
                     "status": "success",
                     "risk_factors": result.get("risk_factors") or [],
+                    # 闭环路径同样如实标方法面（定性路径用真实证据时不是 mock）
+                    "is_mock": bool((result.get("model_info") or {}).get("is_mock", True)),
+                    "quantitative_gate": result.get("quantitative_gate"),
+                    # 阶段 19 / P4：未定级时平台等级只是**占位**（不是"无风险"）
+                    "assessment_outcome": result.get("assessment_outcome") or {},
+                    "level_is_placeholder": bool(undetermined),
                 }
             ),
             result,

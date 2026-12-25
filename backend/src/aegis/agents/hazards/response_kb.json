@@ -1,0 +1,1357 @@
+{
+  "version": "kb-response-v0.3",
+  "note": "专业防灾知识库（项目自建，2026-12 扩展）。每条措施标注来源类型与核验状态；standard_framework_mapped 仅表示与规范框架对齐，条文级核对仍待完成；general_practice 只能作为一般性研究建议，不得表述为规范要求或行政指令。2026-12-20 新增 8 条**已联网核验**的国际框架/文献条目（每条只属一个灾种）（source_type=international_framework / literature），带 clause、evidence_type、applicable_limits 与 last_verified；文献阈值只作关注提示，不得作为本地阈值或预警定级依据。",
+  "entries": [
+    {
+      "id": "kb_landslide_monitor",
+      "hazard_types": [
+        "landslide"
+      ],
+      "disaster_stage": "pre/during",
+      "scenario": "边坡裂缝、位移或地下水异常",
+      "applicable_scenario": "边坡裂缝、位移或地下水异常",
+      "conditions": [
+        "存在陡坡或历史变形迹象",
+        "可设置地表位移/裂缝观测"
+      ],
+      "applicable_conditions": [
+        "存在陡坡或历史变形迹象",
+        "可设置地表位移/裂缝观测"
+      ],
+      "measure": "对已发现裂缝、位移的坡体开展地表位移与裂缝观测，记录速率变化，强降雨期间提高观测频次。",
+      "monitoring_focus": [
+        "裂缝宽度",
+        "地表位移速率",
+        "降雨量"
+      ],
+      "monitoring_indicators": [
+        "裂缝宽度",
+        "地表位移速率",
+        "降雨量"
+      ],
+      "targets": [
+        "坡体",
+        "坡脚居民点",
+        "坡下道路"
+      ],
+      "escalation": "发现位移速率明显增大或裂缝快速贯通时，转专业单位核查（不自行发布行政指令）。",
+      "applicable_region": "西藏高山峡谷区（需地方复核）",
+      "source_type": "standard",
+      "source_name": "DZ/T 0438—2023《地质灾害风险调查评价规范（1:50000）》（框架性转引；条文级核对待完成）",
+      "source_document": "DZ/T 0438—2023《地质灾害风险调查评价规范（1:50000）》（框架性转引；条文级核对待完成）",
+      "source_url": "https://std.samr.gov.cn/hb/search/stdHBDetailed?id=1BB16FDCA939851BE06397BE0A0ACCA4",
+      "publication_date": "2023-08-01",
+      "version": "2023",
+      "limitations": "未包含具体位移阈值；阈值需专业单位确定。",
+      "verification_status": "standard_framework_mapped_pending_clause_check",
+      "note": "",
+      "knowledge_id": "kb_landslide_monitor",
+      "hazard_type": "landslide",
+      "prevention_measures": [
+        "对已发现裂缝、位移的坡体开展地表位移与裂缝观测，记录速率变化，强降雨期间提高观测频次。"
+      ]
+    },
+    {
+      "id": "kb_landslide_rain",
+      "hazard_types": [
+        "landslide"
+      ],
+      "disaster_stage": "during",
+      "scenario": "强降雨及降雨间歇期",
+      "applicable_scenario": "强降雨及降雨间歇期",
+      "conditions": [
+        "历史案例以降雨触发为主"
+      ],
+      "applicable_conditions": [
+        "历史案例以降雨触发为主"
+      ],
+      "measure": "强降雨期间加强对坡面冲沟、坡脚渗水、坡顶裂缝的巡查，重点观察雨水下渗和局部垮塌迹象。",
+      "monitoring_focus": [
+        "降雨量",
+        "坡面冲沟",
+        "坡脚渗水"
+      ],
+      "monitoring_indicators": [
+        "降雨量",
+        "坡面冲沟",
+        "坡脚渗水"
+      ],
+      "targets": [
+        "坡顶",
+        "坡脚建筑",
+        "切坡道路"
+      ],
+      "escalation": "发现新增大裂缝或坡脚渗水加剧时，扩大观察范围并转专业核查。",
+      "applicable_region": "西藏高山峡谷区（需地方复核）",
+      "source_type": "general_practice",
+      "source_name": "项目知识库：行业通行做法（待专业审核）",
+      "source_document": "项目知识库：行业通行做法（待专业审核）",
+      "source_url": "",
+      "publication_date": "",
+      "version": "",
+      "limitations": "未给出降雨阈值与撤离条件；区域适用性需复核。",
+      "verification_status": "general_practice_pending_review",
+      "note": "",
+      "knowledge_id": "kb_landslide_rain",
+      "hazard_type": "landslide",
+      "prevention_measures": [
+        "强降雨期间加强对坡面冲沟、坡脚渗水、坡顶裂缝的巡查，重点观察雨水下渗和局部垮塌迹象。"
+      ]
+    },
+    {
+      "id": "kb_landslide_slope_foot",
+      "hazard_types": [
+        "landslide"
+      ],
+      "disaster_stage": "pre",
+      "scenario": "坡脚开挖或道路切坡区域",
+      "applicable_scenario": "坡脚开挖或道路切坡区域",
+      "conditions": [
+        "存在切坡、开挖或加载"
+      ],
+      "applicable_conditions": [
+        "存在切坡、开挖或加载"
+      ],
+      "measure": "核查坡脚开挖、堆载和排水情况，关注坡脚支撑减弱与排水不畅，建议补充专业地质调查。",
+      "monitoring_focus": [
+        "坡脚形态",
+        "排水条件",
+        "裂缝"
+      ],
+      "monitoring_indicators": [
+        "坡脚形态",
+        "排水条件",
+        "裂缝"
+      ],
+      "targets": [
+        "切坡路段",
+        "坡脚设施"
+      ],
+      "escalation": "发现坡脚明显掏空或地下水渗出时，转专业单位评估。",
+      "applicable_region": "西藏高山峡谷区（需地方复核）",
+      "source_type": "general_practice",
+      "source_name": "项目知识库：行业通行做法（待专业审核）",
+      "source_document": "项目知识库：行业通行做法（待专业审核）",
+      "source_url": "",
+      "publication_date": "",
+      "version": "",
+      "limitations": "无工程勘察数据时不能判断稳定性。",
+      "verification_status": "general_practice_pending_review",
+      "note": "",
+      "knowledge_id": "kb_landslide_slope_foot",
+      "hazard_type": "landslide",
+      "prevention_measures": [
+        "核查坡脚开挖、堆载和排水情况，关注坡脚支撑减弱与排水不畅，建议补充专业地质调查。"
+      ]
+    },
+    {
+      "id": "kb_landslide_deformation",
+      "hazard_types": [
+        "landslide"
+      ],
+      "disaster_stage": "post",
+      "scenario": "已发生变形或历史滑坡区",
+      "applicable_scenario": "已发生变形或历史滑坡区",
+      "conditions": [
+        "已有变形迹象或历史事件"
+      ],
+      "applicable_conditions": [
+        "已有变形迹象或历史事件"
+      ],
+      "measure": "对已变形区域建立巡查记录，关注裂缝扩展、树木倾斜、墙体开裂等迹象，并核对历史事件位置。",
+      "monitoring_focus": [
+        "裂缝",
+        "墙体开裂",
+        "树木倾斜"
+      ],
+      "monitoring_indicators": [
+        "裂缝",
+        "墙体开裂",
+        "树木倾斜"
+      ],
+      "targets": [
+        "变形区",
+        "下方设施"
+      ],
+      "escalation": "迹象加剧时转专业单位核查并评估人员设施安全管理。",
+      "applicable_region": "西藏高山峡谷区（需地方复核）",
+      "source_type": "general_practice",
+      "source_name": "项目知识库：行业通行做法（待专业审核）",
+      "source_document": "项目知识库：行业通行做法（待专业审核）",
+      "source_url": "",
+      "publication_date": "",
+      "version": "",
+      "limitations": "历史事件位置不等同当前危险范围。",
+      "verification_status": "general_practice_pending_review",
+      "note": "",
+      "knowledge_id": "kb_landslide_deformation",
+      "hazard_type": "landslide",
+      "prevention_measures": [
+        "对已变形区域建立巡查记录，关注裂缝扩展、树木倾斜、墙体开裂等迹象，并核对历史事件位置。"
+      ]
+    },
+    {
+      "id": "kb_rockfall_monitor",
+      "hazard_types": [
+        "rockfall"
+      ],
+      "disaster_stage": "pre/during",
+      "scenario": "危岩体裂缝或变形迹象",
+      "applicable_scenario": "危岩体裂缝或变形迹象",
+      "conditions": [
+        "位于高陡边坡",
+        "可观察裂缝张开"
+      ],
+      "applicable_conditions": [
+        "位于高陡边坡",
+        "可观察裂缝张开"
+      ],
+      "measure": "对危岩体裂缝张开、岩块松动进行定期观测，强降雨和冻融期加密巡查；下方设置警示与观察记录。",
+      "monitoring_focus": [
+        "裂缝张开",
+        "岩块松动",
+        "掉块记录"
+      ],
+      "monitoring_indicators": [
+        "裂缝张开",
+        "岩块松动",
+        "掉块记录"
+      ],
+      "targets": [
+        "危岩体",
+        "坡脚道路",
+        "坡脚作业区"
+      ],
+      "escalation": "裂缝快速发展或频繁掉块时，转专业单位核查与加固设计。",
+      "applicable_region": "西藏高山峡谷区（需地方复核）",
+      "source_type": "standard",
+      "source_name": "DZ/T 0438—2023《地质灾害风险调查评价规范（1:50000）》（框架性转引；条文级核对待完成）",
+      "source_document": "DZ/T 0438—2023《地质灾害风险调查评价规范（1:50000）》（框架性转引；条文级核对待完成）",
+      "source_url": "https://std.samr.gov.cn/hb/search/stdHBDetailed?id=1BB16FDCA939851BE06397BE0A0ACCA4",
+      "publication_date": "2023-08-01",
+      "version": "2023",
+      "limitations": "未包含危岩稳定性阈值；需岩体结构调查。",
+      "verification_status": "standard_framework_mapped_pending_clause_check",
+      "note": "",
+      "knowledge_id": "kb_rockfall_monitor",
+      "hazard_type": "rockfall",
+      "prevention_measures": [
+        "对危岩体裂缝张开、岩块松动进行定期观测，强降雨和冻融期加密巡查；下方设置警示与观察记录。"
+      ]
+    },
+    {
+      "id": "kb_rockfall_road",
+      "hazard_types": [
+        "rockfall"
+      ],
+      "disaster_stage": "during",
+      "scenario": "公路穿越危岩带",
+      "applicable_scenario": "公路穿越危岩带",
+      "conditions": [
+        "公路从危岩下方通过"
+      ],
+      "applicable_conditions": [
+        "公路从危岩下方通过"
+      ],
+      "measure": "对落石影响路段设置观察与警示，记录掉块位置和频率；强降雨、冻融期加强巡查。",
+      "monitoring_focus": [
+        "掉块记录",
+        "路面堆积",
+        "裂缝变化"
+      ],
+      "monitoring_indicators": [
+        "掉块记录",
+        "路面堆积",
+        "裂缝变化"
+      ],
+      "targets": [
+        "公路路段",
+        "过往车辆"
+      ],
+      "escalation": "发现连续掉块或大块失稳迹象时，转公路管理部门处置（不自行封路）。",
+      "applicable_region": "西藏高山峡谷区（需地方复核）",
+      "source_type": "general_practice",
+      "source_name": "项目知识库：行业通行做法（待专业审核）",
+      "source_document": "项目知识库：行业通行做法（待专业审核）",
+      "source_url": "",
+      "publication_date": "",
+      "version": "",
+      "limitations": "具体封路与绕行由主管部门决定。",
+      "verification_status": "general_practice_pending_review",
+      "note": "",
+      "knowledge_id": "kb_rockfall_road",
+      "hazard_type": "rockfall",
+      "prevention_measures": [
+        "对落石影响路段设置观察与警示，记录掉块位置和频率；强降雨、冻融期加强巡查。"
+      ]
+    },
+    {
+      "id": "kb_rockfall_freeze",
+      "hazard_types": [
+        "rockfall"
+      ],
+      "disaster_stage": "during",
+      "scenario": "冻融循环或强降雨后",
+      "applicable_scenario": "冻融循环或强降雨后",
+      "conditions": [
+        "高海拔、昼夜温差大"
+      ],
+      "applicable_conditions": [
+        "高海拔、昼夜温差大"
+      ],
+      "measure": "冻融期与强降雨后检查岩体裂隙充水、结冰和岩块松动迹象，关注坡脚新堆积。",
+      "monitoring_focus": [
+        "温度",
+        "裂隙充水",
+        "坡脚堆积"
+      ],
+      "monitoring_indicators": [
+        "温度",
+        "裂隙充水",
+        "坡脚堆积"
+      ],
+      "targets": [
+        "高陡岩壁",
+        "坡脚"
+      ],
+      "escalation": "冻融后出现新掉块时，扩大巡查范围并转专业核查。",
+      "applicable_region": "西藏高山峡谷区（需地方复核）",
+      "source_type": "general_practice",
+      "source_name": "项目知识库：行业通行做法（待专业审核）",
+      "source_document": "项目知识库：行业通行做法（待专业审核）",
+      "source_url": "",
+      "publication_date": "",
+      "version": "",
+      "limitations": "缺少岩体温度与裂隙水压监测。",
+      "verification_status": "general_practice_pending_review",
+      "note": "",
+      "knowledge_id": "kb_rockfall_freeze",
+      "hazard_type": "rockfall",
+      "prevention_measures": [
+        "冻融期与强降雨后检查岩体裂隙充水、结冰和岩块松动迹象，关注坡脚新堆积。"
+      ]
+    },
+    {
+      "id": "kb_rockfall_talus",
+      "hazard_types": [
+        "rockfall"
+      ],
+      "disaster_stage": "post",
+      "scenario": "坡脚堆积区与潜在运动路径",
+      "applicable_scenario": "坡脚堆积区与潜在运动路径",
+      "conditions": [
+        "DEM 显示陡崖与坡脚",
+        "无块体几何数据"
+      ],
+      "applicable_conditions": [
+        "DEM 显示陡崖与坡脚",
+        "无块体几何数据"
+      ],
+      "measure": "结合地形路径核查坡脚堆积区、落石可能经过的沟槽和平台，记录新堆积与撞击痕迹。",
+      "monitoring_focus": [
+        "坡脚堆积",
+        "撞击痕迹",
+        "运动路径"
+      ],
+      "monitoring_indicators": [
+        "坡脚堆积",
+        "撞击痕迹",
+        "运动路径"
+      ],
+      "targets": [
+        "坡脚堆积区",
+        "下方道路/设施"
+      ],
+      "escalation": "发现新堆积或撞击痕迹时，提示下方对象核查（不推断影响范围）。",
+      "applicable_region": "西藏高山峡谷区（需地方复核）",
+      "source_type": "general_practice",
+      "source_name": "项目知识库：行业通行做法（待专业审核）",
+      "source_document": "项目知识库：行业通行做法（待专业审核）",
+      "source_url": "",
+      "publication_date": "",
+      "version": "",
+      "limitations": "地形路径不是落石动力学模拟，不能给出落距。",
+      "verification_status": "general_practice_pending_review",
+      "note": "",
+      "knowledge_id": "kb_rockfall_talus",
+      "hazard_type": "rockfall",
+      "prevention_measures": [
+        "结合地形路径核查坡脚堆积区、落石可能经过的沟槽和平台，记录新堆积与撞击痕迹。"
+      ]
+    },
+    {
+      "id": "kb_debris_monitor",
+      "hazard_types": [
+        "debris_flow"
+      ],
+      "disaster_stage": "during",
+      "scenario": "沟道具备物源与汇流条件",
+      "applicable_scenario": "沟道具备物源与汇流条件",
+      "conditions": [
+        "流域内存在松散物源",
+        "历史泥石流事件"
+      ],
+      "applicable_conditions": [
+        "流域内存在松散物源",
+        "历史泥石流事件"
+      ],
+      "measure": "对沟口、沟道弯道和堆积区加强巡查，关注沟道水位、水色、石块撞击声和沟岸坍塌。",
+      "monitoring_focus": [
+        "沟道水位",
+        "水色/含沙",
+        "沟道堆积"
+      ],
+      "monitoring_indicators": [
+        "沟道水位",
+        "水色/含沙",
+        "沟道堆积"
+      ],
+      "targets": [
+        "沟口居民点",
+        "沟道道路",
+        "堆积扇"
+      ],
+      "escalation": "发现沟道流量突增或水色明显变浑时，转专业预警流程（不自行发布）。",
+      "applicable_region": "西藏高山峡谷区（需地方复核）",
+      "source_type": "standard",
+      "source_name": "DZ/T 0438—2023《地质灾害风险调查评价规范（1:50000）》（框架性转引；条文级核对待完成）",
+      "source_document": "DZ/T 0438—2023《地质灾害风险调查评价规范（1:50000）》（框架性转引；条文级核对待完成）",
+      "source_url": "https://std.samr.gov.cn/hb/search/stdHBDetailed?id=1BB16FDCA939851BE06397BE0A0ACCA4",
+      "publication_date": "2023-08-01",
+      "version": "2023",
+      "limitations": "无物源储量与沟道断面数据；不能计算流量。",
+      "verification_status": "standard_framework_mapped_pending_clause_check",
+      "note": "",
+      "knowledge_id": "kb_debris_monitor",
+      "hazard_type": "debris_flow",
+      "prevention_measures": [
+        "对沟口、沟道弯道和堆积区加强巡查，关注沟道水位、水色、石块撞击声和沟岸坍塌。"
+      ]
+    },
+    {
+      "id": "kb_debris_rain",
+      "hazard_types": [
+        "debris_flow"
+      ],
+      "disaster_stage": "during",
+      "scenario": "强降雨诱发沟道洪水",
+      "applicable_scenario": "强降雨诱发沟道洪水",
+      "conditions": [
+        "历史事件以降雨触发为主"
+      ],
+      "applicable_conditions": [
+        "历史事件以降雨触发为主"
+      ],
+      "measure": "强降雨期间关注上游降雨、沟道汇流和沟口水位变化，重点巡查沟道堵塞段与桥涵。",
+      "monitoring_focus": [
+        "降雨量",
+        "沟口水位",
+        "堵塞段"
+      ],
+      "monitoring_indicators": [
+        "降雨量",
+        "沟口水位",
+        "堵塞段"
+      ],
+      "targets": [
+        "沟口",
+        "桥涵",
+        "下游道路"
+      ],
+      "escalation": "降雨持续且沟道水位上涨时，提示专业部门核查（不设降雨阈值）。",
+      "applicable_region": "西藏高山峡谷区（需地方复核）",
+      "source_type": "general_practice",
+      "source_name": "项目知识库：行业通行做法（待专业审核）",
+      "source_document": "项目知识库：行业通行做法（待专业审核）",
+      "source_url": "",
+      "publication_date": "",
+      "version": "",
+      "limitations": "本地降雨阈值未获取，不能给出起动判据。",
+      "verification_status": "general_practice_pending_review",
+      "note": "",
+      "knowledge_id": "kb_debris_rain",
+      "hazard_type": "debris_flow",
+      "prevention_measures": [
+        "强降雨期间关注上游降雨、沟道汇流和沟口水位变化，重点巡查沟道堵塞段与桥涵。"
+      ]
+    },
+    {
+      "id": "kb_debris_blockage",
+      "hazard_types": [
+        "debris_flow"
+      ],
+      "disaster_stage": "pre/during",
+      "scenario": "沟道堵塞或物源补给",
+      "applicable_scenario": "沟道堵塞或物源补给",
+      "conditions": [
+        "可能存在崩塌/滑坡堆积堵沟"
+      ],
+      "applicable_conditions": [
+        "可能存在崩塌/滑坡堆积堵沟"
+      ],
+      "measure": "排查沟道狭窄段、桥涵和弯道的堵塞与新增物源，记录堆积体规模与沟道过流空间。",
+      "monitoring_focus": [
+        "堵塞位置",
+        "物源规模",
+        "过流断面"
+      ],
+      "monitoring_indicators": [
+        "堵塞位置",
+        "物源规模",
+        "过流断面"
+      ],
+      "targets": [
+        "堵塞段",
+        "沟口"
+      ],
+      "escalation": "发现明显堵沟时，转专业单位评估溃决风险（不推断流量）。",
+      "applicable_region": "西藏高山峡谷区（需地方复核）",
+      "source_type": "general_practice",
+      "source_name": "项目知识库：行业通行做法（待专业审核）",
+      "source_document": "项目知识库：行业通行做法（待专业审核）",
+      "source_url": "",
+      "publication_date": "",
+      "version": "",
+      "limitations": "物源与堵塞需现场调查，当前未接入。",
+      "verification_status": "general_practice_pending_review",
+      "note": "",
+      "knowledge_id": "kb_debris_blockage",
+      "hazard_type": "debris_flow",
+      "prevention_measures": [
+        "排查沟道狭窄段、桥涵和弯道的堵塞与新增物源，记录堆积体规模与沟道过流空间。"
+      ]
+    },
+    {
+      "id": "kb_debris_downstream",
+      "hazard_types": [
+        "debris_flow"
+      ],
+      "disaster_stage": "post",
+      "scenario": "沟口及下游承灾体",
+      "applicable_scenario": "沟口及下游承灾体",
+      "conditions": [
+        "沟口下游存在道路/居民点（数据未接入）"
+      ],
+      "applicable_conditions": [
+        "沟口下游存在道路/居民点（数据未接入）"
+      ],
+      "measure": "核查沟口堆积扇、下游道路与桥涵位置，建立承灾体清单；在缺少承灾体数据时只列待核查对象。",
+      "monitoring_focus": [
+        "沟口堆积",
+        "道路/桥涵",
+        "居民点（待补）"
+      ],
+      "monitoring_indicators": [
+        "沟口堆积",
+        "道路/桥涵",
+        "居民点（待补）"
+      ],
+      "targets": [
+        "沟口",
+        "下游道路",
+        "桥涵"
+      ],
+      "escalation": "发现堆积或道路受阻时，转交通/应急部门处置（不自行封路）。",
+      "applicable_region": "西藏高山峡谷区（需地方复核）",
+      "source_type": "general_practice",
+      "source_name": "项目知识库：行业通行做法（待专业审核）",
+      "source_document": "项目知识库：行业通行做法（待专业审核）",
+      "source_url": "",
+      "publication_date": "",
+      "version": "",
+      "limitations": "没有居民点/道路矢量，不能声称具体对象处于危险范围。",
+      "verification_status": "general_practice_pending_review",
+      "note": "",
+      "knowledge_id": "kb_debris_downstream",
+      "hazard_type": "debris_flow",
+      "prevention_measures": [
+        "核查沟口堆积扇、下游道路与桥涵位置，建立承灾体清单；在缺少承灾体数据时只列待核查对象。"
+      ]
+    },
+    {
+      "id": "kb_avalanche_monitor",
+      "hazard_types": [
+        "avalanche"
+      ],
+      "disaster_stage": "pre/during",
+      "scenario": "积雪或冰体失稳迹象",
+      "applicable_scenario": "积雪或冰体失稳迹象",
+      "conditions": [
+        "高海拔陡坡",
+        "历史雪崩/冰崩事件"
+      ],
+      "applicable_conditions": [
+        "高海拔陡坡",
+        "历史雪崩/冰崩事件"
+      ],
+      "measure": "对冰川裂缝、积雪变化和坡体变形进行观察记录，降雪和升温期加密巡查。",
+      "monitoring_focus": [
+        "积雪深度",
+        "冰川裂缝",
+        "坡体变形"
+      ],
+      "monitoring_indicators": [
+        "积雪深度",
+        "冰川裂缝",
+        "坡体变形"
+      ],
+      "targets": [
+        "高海拔坡面",
+        "冰川前缘"
+      ],
+      "escalation": "发现新增裂缝或雪层失稳迹象时，转专业单位核查。",
+      "applicable_region": "西藏高山峡谷区（需地方复核）",
+      "source_type": "standard",
+      "source_name": "DZ/T 0438—2023《地质灾害风险调查评价规范（1:50000）》（框架性转引；条文级核对待完成）",
+      "source_document": "DZ/T 0438—2023《地质灾害风险调查评价规范（1:50000）》（框架性转引；条文级核对待完成）",
+      "source_url": "https://std.samr.gov.cn/hb/search/stdHBDetailed?id=1BB16FDCA939851BE06397BE0A0ACCA4",
+      "publication_date": "2023-08-01",
+      "version": "2023",
+      "limitations": "缺雪深与冰体稳定性监测。",
+      "verification_status": "standard_framework_mapped_pending_clause_check",
+      "note": "",
+      "knowledge_id": "kb_avalanche_monitor",
+      "hazard_type": "avalanche",
+      "prevention_measures": [
+        "对冰川裂缝、积雪变化和坡体变形进行观察记录，降雪和升温期加密巡查。"
+      ]
+    },
+    {
+      "id": "kb_avalanche_road",
+      "hazard_types": [
+        "avalanche"
+      ],
+      "disaster_stage": "during",
+      "scenario": "公路穿越雪崩易发段",
+      "applicable_scenario": "公路穿越雪崩易发段",
+      "conditions": [
+        "道路位于高陡坡下方"
+      ],
+      "applicable_conditions": [
+        "道路位于高陡坡下方"
+      ],
+      "measure": "对道路上方坡面积雪、雪崩堆积和能见度进行巡查，记录历史雪崩到达位置。",
+      "monitoring_focus": [
+        "积雪",
+        "雪崩堆积",
+        "能见度"
+      ],
+      "monitoring_indicators": [
+        "积雪",
+        "雪崩堆积",
+        "能见度"
+      ],
+      "targets": [
+        "公路路段",
+        "过往车辆"
+      ],
+      "escalation": "发现雪崩堆积阻断或坡面异常时，转公路管理部门（不自行封路）。",
+      "applicable_region": "西藏高山峡谷区（需地方复核）",
+      "source_type": "general_practice",
+      "source_name": "项目知识库：行业通行做法（待专业审核）",
+      "source_document": "项目知识库：行业通行做法（待专业审核）",
+      "source_url": "",
+      "publication_date": "",
+      "version": "",
+      "limitations": "具体交通管制由主管部门决定。",
+      "verification_status": "general_practice_pending_review",
+      "note": "",
+      "knowledge_id": "kb_avalanche_road",
+      "hazard_type": "avalanche",
+      "prevention_measures": [
+        "对道路上方坡面积雪、雪崩堆积和能见度进行巡查，记录历史雪崩到达位置。"
+      ]
+    },
+    {
+      "id": "kb_avalanche_highland",
+      "hazard_types": [
+        "avalanche"
+      ],
+      "disaster_stage": "pre",
+      "scenario": "高海拔陡坡与潜在运动路径",
+      "applicable_scenario": "高海拔陡坡与潜在运动路径",
+      "conditions": [
+        "DEM 显示高海拔陡坡"
+      ],
+      "applicable_conditions": [
+        "DEM 显示高海拔陡坡"
+      ],
+      "measure": "结合地形核查高海拔陡坡、沟槽和堆积区，记录可能起动区与下游地形关系；缺少雪/冰数据时仅作候选。",
+      "monitoring_focus": [
+        "高程",
+        "坡度",
+        "坡向"
+      ],
+      "monitoring_indicators": [
+        "高程",
+        "坡度",
+        "坡向"
+      ],
+      "targets": [
+        "高海拔坡面",
+        "下游沟谷"
+      ],
+      "escalation": "发现异常裂缝或雪层坍塌时，转专业核查。",
+      "applicable_region": "西藏高山峡谷区（需地方复核）",
+      "source_type": "general_practice",
+      "source_name": "项目知识库：行业通行做法（待专业审核）",
+      "source_document": "项目知识库：行业通行做法（待专业审核）",
+      "source_url": "",
+      "publication_date": "",
+      "version": "",
+      "limitations": "高海拔+陡坡不等于雪崩发生。",
+      "verification_status": "general_practice_pending_review",
+      "note": "",
+      "knowledge_id": "kb_avalanche_highland",
+      "hazard_type": "avalanche",
+      "prevention_measures": [
+        "结合地形核查高海拔陡坡、沟槽和堆积区，记录可能起动区与下游地形关系；缺少雪/冰数据时仅作候选。"
+      ]
+    },
+    {
+      "id": "kb_avalanche_chain",
+      "hazard_types": [
+        "avalanche"
+      ],
+      "disaster_stage": "during",
+      "scenario": "冰崩/雪崩进入冰湖的灾害链",
+      "applicable_scenario": "冰崩/雪崩进入冰湖的灾害链",
+      "conditions": [
+        "冰湖位于冰川下方（数据未接入）"
+      ],
+      "applicable_conditions": [
+        "冰湖位于冰川下方（数据未接入）"
+      ],
+      "measure": "关注冰崩/雪崩入湖可能性、湖面波动和坝体渗漏，建立冰-湖-下游链式巡查清单。",
+      "monitoring_focus": [
+        "入湖冰体",
+        "湖面波动",
+        "坝体渗漏"
+      ],
+      "monitoring_indicators": [
+        "入湖冰体",
+        "湖面波动",
+        "坝体渗漏"
+      ],
+      "targets": [
+        "冰湖",
+        "坝体",
+        "下游河谷"
+      ],
+      "escalation": "发现湖面异常或坝体渗漏时，转专业单位评估（不推断溃决时间）。",
+      "applicable_region": "西藏高山峡谷区（需地方复核）",
+      "source_type": "general_practice",
+      "source_name": "项目知识库：行业通行做法（待专业审核）",
+      "source_document": "项目知识库：行业通行做法（待专业审核）",
+      "source_url": "",
+      "publication_date": "",
+      "version": "",
+      "limitations": "缺冰湖/冰川/坝体数据，不能确认链式关系。",
+      "verification_status": "general_practice_pending_review",
+      "note": "",
+      "knowledge_id": "kb_avalanche_chain",
+      "hazard_type": "avalanche",
+      "prevention_measures": [
+        "关注冰崩/雪崩入湖可能性、湖面波动和坝体渗漏，建立冰-湖-下游链式巡查清单。"
+      ]
+    },
+    {
+      "id": "kb_glof_monitor",
+      "hazard_types": [
+        "lake_outburst"
+      ],
+      "disaster_stage": "pre/during",
+      "scenario": "冰湖水位上涨或坝体异常",
+      "applicable_scenario": "冰湖水位上涨或坝体异常",
+      "conditions": [
+        "已有冰湖观测",
+        "历史溃决事件"
+      ],
+      "applicable_conditions": [
+        "已有冰湖观测",
+        "历史溃决事件"
+      ],
+      "measure": "对冰湖水位、湖面变化和坝体渗漏进行观测，记录异常波动与坝体变形。",
+      "monitoring_focus": [
+        "湖水位",
+        "湖面面积",
+        "坝体渗漏"
+      ],
+      "monitoring_indicators": [
+        "湖水位",
+        "湖面面积",
+        "坝体渗漏"
+      ],
+      "targets": [
+        "冰湖",
+        "坝体"
+      ],
+      "escalation": "发现水位快速上涨或渗漏加剧时，转专业单位核查。",
+      "applicable_region": "西藏高山峡谷区（需地方复核）",
+      "source_type": "standard",
+      "source_name": "DZ/T 0438—2023《地质灾害风险调查评价规范（1:50000）》（框架性转引；条文级核对待完成）",
+      "source_document": "DZ/T 0438—2023《地质灾害风险调查评价规范（1:50000）》（框架性转引；条文级核对待完成）",
+      "source_url": "https://std.samr.gov.cn/hb/search/stdHBDetailed?id=1BB16FDCA939851BE06397BE0A0ACCA4",
+      "publication_date": "2023-08-01",
+      "version": "2023",
+      "limitations": "项目无冰湖面/坝体数据，不能计算溃决。",
+      "verification_status": "standard_framework_mapped_pending_clause_check",
+      "note": "",
+      "knowledge_id": "kb_glof_monitor",
+      "hazard_type": "lake_outburst",
+      "prevention_measures": [
+        "对冰湖水位、湖面变化和坝体渗漏进行观测，记录异常波动与坝体变形。"
+      ]
+    },
+    {
+      "id": "kb_glof_downstream",
+      "hazard_types": [
+        "lake_outburst"
+      ],
+      "disaster_stage": "post",
+      "scenario": "下游河谷与基础设施",
+      "applicable_scenario": "下游河谷与基础设施",
+      "conditions": [
+        "下游存在道路/桥梁/居民点（数据未接入）"
+      ],
+      "applicable_conditions": [
+        "下游存在道路/桥梁/居民点（数据未接入）"
+      ],
+      "measure": "核查下游河谷、道路、桥梁和居民点位置，建立承灾体清单；缺少数据时只列待核查对象。",
+      "monitoring_focus": [
+        "下游河谷",
+        "道路/桥梁",
+        "居民点（待补）"
+      ],
+      "monitoring_indicators": [
+        "下游河谷",
+        "道路/桥梁",
+        "居民点（待补）"
+      ],
+      "targets": [
+        "下游河谷",
+        "道路",
+        "桥梁"
+      ],
+      "escalation": "发现异常水情时，转应急/水利部门处置（不自行发布）。",
+      "applicable_region": "西藏高山峡谷区（需地方复核）",
+      "source_type": "general_practice",
+      "source_name": "项目知识库：行业通行做法（待专业审核）",
+      "source_document": "项目知识库：行业通行做法（待专业审核）",
+      "source_url": "",
+      "publication_date": "",
+      "version": "",
+      "limitations": "无下游承灾体数据，不能声称具体对象受影响。",
+      "verification_status": "general_practice_pending_review",
+      "note": "",
+      "knowledge_id": "kb_glof_downstream",
+      "hazard_type": "lake_outburst",
+      "prevention_measures": [
+        "核查下游河谷、道路、桥梁和居民点位置，建立承灾体清单；缺少数据时只列待核查对象。"
+      ]
+    },
+    {
+      "id": "kb_glof_dam",
+      "hazard_types": [
+        "lake_outburst"
+      ],
+      "disaster_stage": "during",
+      "scenario": "冰碛坝变形/渗漏",
+      "applicable_scenario": "冰碛坝变形/渗漏",
+      "conditions": [
+        "冰碛坝存在（几何数据未接入）"
+      ],
+      "applicable_conditions": [
+        "冰碛坝存在（几何数据未接入）"
+      ],
+      "measure": "关注坝体裂缝、沉降、渗漏和管涌迹象，记录坝体下游浑浊水出流。",
+      "monitoring_focus": [
+        "坝体裂缝",
+        "渗漏",
+        "下游水色"
+      ],
+      "monitoring_indicators": [
+        "坝体裂缝",
+        "渗漏",
+        "下游水色"
+      ],
+      "targets": [
+        "坝体",
+        "坝下"
+      ],
+      "escalation": "发现渗漏加剧或坝体裂缝发展时，转专业单位评估。",
+      "applicable_region": "西藏高山峡谷区（需地方复核）",
+      "source_type": "general_practice",
+      "source_name": "项目知识库：行业通行做法（待专业审核）",
+      "source_document": "项目知识库：行业通行做法（待专业审核）",
+      "source_url": "",
+      "publication_date": "",
+      "version": "",
+      "limitations": "缺坝体几何与材料数据。",
+      "verification_status": "general_practice_pending_review",
+      "note": "",
+      "knowledge_id": "kb_glof_dam",
+      "hazard_type": "lake_outburst",
+      "prevention_measures": [
+        "关注坝体裂缝、沉降、渗漏和管涌迹象，记录坝体下游浑浊水出流。"
+      ]
+    },
+    {
+      "id": "kb_glof_ice_avalanche",
+      "hazard_types": [
+        "lake_outburst"
+      ],
+      "disaster_stage": "during",
+      "scenario": "冰崩/雪崩入湖扰动",
+      "applicable_scenario": "冰崩/雪崩入湖扰动",
+      "conditions": [
+        "冰川前缘临近冰湖（关系未接入）"
+      ],
+      "applicable_conditions": [
+        "冰川前缘临近冰湖（关系未接入）"
+      ],
+      "measure": "关注冰川前缘冰崩、雪崩入湖和涌浪迹象，建立冰-湖联合巡查记录。",
+      "monitoring_focus": [
+        "冰崩",
+        "涌浪",
+        "湖面波动"
+      ],
+      "monitoring_indicators": [
+        "冰崩",
+        "涌浪",
+        "湖面波动"
+      ],
+      "targets": [
+        "冰川前缘",
+        "冰湖"
+      ],
+      "escalation": "发现入湖扰动或涌浪时，转专业单位核查。",
+      "applicable_region": "西藏高山峡谷区（需地方复核）",
+      "source_type": "general_practice",
+      "source_name": "项目知识库：行业通行做法（待专业审核）",
+      "source_document": "项目知识库：行业通行做法（待专业审核）",
+      "source_url": "",
+      "publication_date": "",
+      "version": "",
+      "limitations": "缺冰川边界与湖面数据，不能确认空间关系。",
+      "verification_status": "general_practice_pending_review",
+      "note": "",
+      "knowledge_id": "kb_glof_ice_avalanche",
+      "hazard_type": "lake_outburst",
+      "prevention_measures": [
+        "关注冰川前缘冰崩、雪崩入湖和涌浪迹象，建立冰-湖联合巡查记录。"
+      ]
+    },
+    {
+      "id": "kb_avalanche_eaws_matrix",
+      "hazard_types": [
+        "avalanche"
+      ],
+      "disaster_stage": "pre/during",
+      "scenario": "需要判断雪崩危险等级或评估新雪影响时",
+      "applicable_scenario": "需要判断雪崩危险等级或评估新雪影响时",
+      "conditions": [
+        "有雪层稳定性与雪崩规模信息",
+        "按区域尺度（≥100 km²）与时间段口径评估"
+      ],
+      "applicable_conditions": [
+        "有雪层稳定性与雪崩规模信息",
+        "按区域尺度（≥100 km²）与时间段口径评估"
+      ],
+      "measure": "雪崩危险等级须按雪层稳定性、稳定性的频率分布与雪崩规模综合判定；不得仅凭 24 小时新雪深度映射危险等级，新雪只作为“new snow”问题之一描述。",
+      "monitoring_focus": [
+        "雪层稳定性",
+        "稳定性频率分布",
+        "雪崩规模",
+        "24h 新雪"
+      ],
+      "monitoring_indicators": [
+        "雪层稳定性",
+        "稳定性频率分布",
+        "雪崩规模",
+        "24h 新雪"
+      ],
+      "targets": [
+        "雪崩危险区",
+        "道路与居民点"
+      ],
+      "escalation": "缺雪层剖面与稳定性数据时不给出危险等级，转专业单位核查。",
+      "applicable_region": "国际通用框架（需本地复核）",
+      "source_type": "international_framework",
+      "source_name": "European Avalanche Warning Services (EAWS) 危险等级与矩阵定义",
+      "source_document": "EAWS Danger Scale / EAWS Matrix definitions (2025)",
+      "source_url": "https://www.avalanches.org/?p=144/",
+      "publication_date": "2025",
+      "version": "2025",
+      "limitations": "等级适用于区域与时间段，不是单坡判定；本项目缺雪层剖面与稳定性数据，无法据此定级。",
+      "verification_status": "international_framework_verified_online_2026-12-20",
+      "note": "",
+      "knowledge_id": "kb_avalanche_eaws_matrix",
+      "hazard_type": "avalanche",
+      "prevention_measures": [
+        "雪崩危险等级须按雪层稳定性、稳定性的频率分布与雪崩规模综合判定；不得仅凭 24 小时新雪深度映射危险等级。"
+      ],
+      "clause": "EAWS Danger Scale（等级定义）与 EAWS Matrix（2025 版定义）",
+      "evidence_type": "international_practice_framework",
+      "applicable_limits": "不提供可直接套用的数值阈值；等级为分类值，不可相加或平均",
+      "last_verified": "2026-12-20"
+    },
+    {
+      "id": "kb_avalanche_new_snow_literature",
+      "hazard_types": [
+        "avalanche"
+      ],
+      "disaster_stage": "pre/during",
+      "scenario": "近期有降雪、需评估新雪加载影响时",
+      "applicable_scenario": "近期有降雪、需评估新雪加载影响时",
+      "conditions": [
+        "有 24 小时新雪量观测或估算",
+        "已知是否存在持续弱层"
+      ],
+      "applicable_conditions": [
+        "有 24 小时新雪量观测或估算",
+        "已知是否存在持续弱层"
+      ],
+      "measure": "24 小时新雪达到约 12 cm（文献阈值区间 9–17 cm）时应提高巡查与关注；该阈值是统计最优值而非官方定级规则，须结合雪层稳定性与持续弱层情况判断，存在弱层时所需新雪更少。",
+      "monitoring_focus": [
+        "24h 新雪",
+        "风搬运",
+        "持续弱层"
+      ],
+      "monitoring_indicators": [
+        "24h 新雪",
+        "风搬运",
+        "持续弱层"
+      ],
+      "targets": [
+        "雪崩危险区",
+        "道路与居民点"
+      ],
+      "escalation": "缺雪层稳定性信息时只作关注提示，不给出危险等级，转专业单位核查。",
+      "applicable_region": "文献背景（欧洲阿尔卑斯；需本地复核）",
+      "source_type": "literature",
+      "source_name": "NHESS (2023) 自然干雪雪崩日 24h 新雪阈值研究",
+      "source_document": "Prediction of natural dry-snow avalanche activity using physics-based snowpack simulations. NHESS 23, 3445 (2023)",
+      "source_url": "https://nhess.copernicus.org/articles/23/3445/2023",
+      "publication_date": "2023",
+      "version": "2023",
+      "limitations": "统计最优阈值、存在假阴性；区域差异明显；本项目新雪来自模型回算而非实测。",
+      "verification_status": "literature_verified_online_2026-12-20",
+      "note": "",
+      "knowledge_id": "kb_avalanche_new_snow_literature",
+      "hazard_type": "avalanche",
+      "prevention_measures": [
+        "24 小时新雪达到约 12 cm（文献阈值区间 9–17 cm）时应提高巡查与关注，并结合雪层稳定性与持续弱层情况判断。"
+      ],
+      "clause": "文中 24h 新雪（HN1d）阈值 9–17 cm，中位 12 cm",
+      "evidence_type": "peer_reviewed_literature",
+      "applicable_limits": "不是官方危险等级规则；不得据此发布预警等级",
+      "last_verified": "2026-12-20"
+    },
+    {
+      "id": "kb_landslide_caine_limits",
+      "hazard_types": [
+        "landslide"
+      ],
+      "disaster_stage": "pre/during",
+      "scenario": "持续降雨期间评估浅层滑坡/泥石流触发条件时",
+      "applicable_scenario": "持续降雨期间评估浅层滑坡/泥石流触发条件时",
+      "conditions": [
+        "有降雨强度与历时数据",
+        "适用浅层滑坡/泥石流场景"
+      ],
+      "applicable_conditions": [
+        "有降雨强度与历时数据",
+        "适用浅层滑坡/泥石流场景"
+      ],
+      "measure": "降雨强度—历时达到 Caine(1980) 下限包络（I = 14.82·D^-0.39，D 取 10 分钟–10 天）时应加密巡查与监测；该阈值是全球下限包络，不能作为本地阈值或撤离依据，且不含前期土壤含水。",
+      "monitoring_focus": [
+        "降雨强度",
+        "降雨历时",
+        "前期土壤含水"
+      ],
+      "monitoring_indicators": [
+        "降雨强度",
+        "降雨历时",
+        "前期土壤含水"
+      ],
+      "targets": [
+        "斜坡与沟道",
+        "坡脚居民点与道路"
+      ],
+      "escalation": "超过阈值不等于必然发生；是否采取工程或疏散措施须由专业单位按本地阈值判定。",
+      "applicable_region": "全球下限包络（需本地阈值复核）",
+      "source_type": "literature",
+      "source_name": "Caine (1980) 降雨强度—历时下限包络",
+      "source_document": "Caine, N. (1980). The Rainfall Intensity–Duration Control of Shallow Landslides and Debris Flows. Geografiska Annaler A, 62(1-2), 23-27",
+      "source_url": "https://doi.org/10.1080/04353676.1980.11879996",
+      "publication_date": "1980",
+      "version": "1980",
+      "limitations": "全球下限包络（73 个事件），区域与场地依赖性强；不含前期土壤含水；超过阈值≠必然发生。",
+      "verification_status": "literature_verified_online_2026-12-20",
+      "note": "",
+      "knowledge_id": "kb_landslide_caine_limits",
+      "hazard_type": "landslide",
+      "prevention_measures": [
+        "降雨强度—历时达到 Caine(1980) 下限包络时应加密巡查与监测；该阈值不能作为本地阈值或撤离依据。"
+      ],
+      "clause": "I = 14.82·D^-0.39（I: mm/h，D: h），最佳定义区间 10 分钟–10 天",
+      "evidence_type": "peer_reviewed_literature",
+      "applicable_limits": "不得作为本地阈值或行政指令依据；本项目降雨为模型回算而非雨量计实测",
+      "last_verified": "2026-12-20"
+    },
+    {
+      "id": "kb_debris_caine_limits",
+      "hazard_types": [
+        "debris_flow"
+      ],
+      "disaster_stage": "pre/during",
+      "scenario": "持续降雨期间评估浅层滑坡/泥石流触发条件时",
+      "applicable_scenario": "持续降雨期间评估浅层滑坡/泥石流触发条件时",
+      "conditions": [
+        "有降雨强度与历时数据",
+        "适用浅层滑坡/泥石流场景"
+      ],
+      "applicable_conditions": [
+        "有降雨强度与历时数据",
+        "适用浅层滑坡/泥石流场景"
+      ],
+      "measure": "降雨强度—历时达到 Caine(1980) 下限包络（I = 14.82·D^-0.39，D 取 10 分钟–10 天）时应加密巡查与监测；该阈值是全球下限包络，不能作为本地阈值或撤离依据，且不含前期土壤含水。",
+      "monitoring_focus": [
+        "降雨强度",
+        "降雨历时",
+        "前期土壤含水"
+      ],
+      "monitoring_indicators": [
+        "降雨强度",
+        "降雨历时",
+        "前期土壤含水"
+      ],
+      "targets": [
+        "斜坡与沟道",
+        "坡脚居民点与道路"
+      ],
+      "escalation": "超过阈值不等于必然发生；是否采取工程或疏散措施须由专业单位按本地阈值判定。",
+      "applicable_region": "全球下限包络（需本地阈值复核）",
+      "source_type": "literature",
+      "source_name": "Caine (1980) 降雨强度—历时下限包络",
+      "source_document": "Caine, N. (1980). The Rainfall Intensity–Duration Control of Shallow Landslides and Debris Flows. Geografiska Annaler A, 62(1-2), 23-27",
+      "source_url": "https://doi.org/10.1080/04353676.1980.11879996",
+      "publication_date": "1980",
+      "version": "1980",
+      "limitations": "全球下限包络（73 个事件），区域与场地依赖性强；不含前期土壤含水；超过阈值≠必然发生。",
+      "verification_status": "literature_verified_online_2026-12-20",
+      "note": "",
+      "knowledge_id": "kb_debris_caine_limits",
+      "hazard_type": "debris_flow",
+      "prevention_measures": [
+        "降雨强度—历时达到 Caine(1980) 下限包络时应加密巡查与监测；该阈值不能作为本地阈值或撤离依据。"
+      ],
+      "clause": "I = 14.82·D^-0.39（I: mm/h，D: h），最佳定义区间 10 分钟–10 天",
+      "evidence_type": "peer_reviewed_literature",
+      "applicable_limits": "不得作为本地阈值或行政指令依据；本项目降雨为模型回算而非雨量计实测",
+      "last_verified": "2026-12-20"
+    },
+    {
+      "id": "kb_glof_huggel_indicators",
+      "hazard_types": [
+        "lake_outburst"
+      ],
+      "disaster_stage": "pre/during",
+      "scenario": "评估冰碛坝溃决危险性时",
+      "applicable_scenario": "评估冰碛坝溃决危险性时",
+      "conditions": [
+        "有坝体类型与几何数据",
+        "有湖面与冰川空间数据"
+      ],
+      "applicable_conditions": [
+        "有坝体类型与几何数据",
+        "有湖面与冰川空间数据"
+      ],
+      "measure": "冰湖溃决危险性应按坝体类型、freeboard/坝高比、坝宽/坝高比、入湖涌浪与极端气象事件等定性指标综合评估；缺湖面与坝体几何时不得给出溃决概率。",
+      "monitoring_focus": [
+        "坝体类型",
+        "freeboard/坝高比",
+        "坝宽/坝高比",
+        "入湖涌浪"
+      ],
+      "monitoring_indicators": [
+        "坝体类型",
+        "freeboard/坝高比",
+        "坝宽/坝高比",
+        "入湖涌浪"
+      ],
+      "targets": [
+        "冰湖与冰碛坝",
+        "下游河谷居民点与道路"
+      ],
+      "escalation": "缺湖面/坝体/冰川矢量时不给出溃决概率或影响范围，转专业单位核查。",
+      "applicable_region": "文献背景（瑞士阿尔卑斯；需本地复核）",
+      "source_type": "literature",
+      "source_name": "Huggel et al. (2004) 冰川灾害评估程序",
+      "source_document": "Huggel, C., Haeberli, W., Kääb, A., Bieri, D., & Richardson, S. (2004). An assessment procedure for glacial hazards in the Swiss Alps. Canadian Geotechnical Journal, 41(6), 1068-1083",
+      "source_url": "https://doi.org/10.1139/t04-053",
+      "publication_date": "2004",
+      "version": "2004",
+      "limitations": "指标为定性分级（low/medium/high），未给出可直接套用的数值阈值。",
+      "verification_status": "literature_verified_online_2026-12-20",
+      "note": "",
+      "knowledge_id": "kb_glof_huggel_indicators",
+      "hazard_type": "lake_outburst",
+      "prevention_measures": [
+        "冰湖溃决危险性应按坝体类型、freeboard/坝高比、坝宽/坝高比、入湖涌浪与极端气象事件等定性指标综合评估。"
+      ],
+      "clause": "Table 3 溃决概率定性指标",
+      "evidence_type": "peer_reviewed_literature",
+      "applicable_limits": "定性指标，无数值阈值；不得据此计算溃决概率",
+      "last_verified": "2026-12-20"
+    },
+    {
+      "id": "kb_landslide_slope_zoning",
+      "hazard_types": [
+        "landslide"
+      ],
+      "disaster_stage": "pre/during",
+      "scenario": "需要判断坡度是否达到浅层滑坡的候选地形条件时",
+      "applicable_scenario": "需要判断坡度是否达到浅层滑坡的候选地形条件时",
+      "conditions": [
+        "有 DEM 或实测坡度",
+        "需结合岩性与土层厚度"
+      ],
+      "applicable_conditions": [
+        "有 DEM 或实测坡度",
+        "需结合岩性与土层厚度"
+      ],
+      "measure": "坡度达到约 15° 及以上时，应把该斜坡列入地形核查范围；该分带是方法论文中的候选假设，区域与岩性依赖，不得当作普适阈值或风险等级依据。",
+      "monitoring_focus": [
+        "坡度",
+        "沟道纵比降"
+      ],
+      "monitoring_indicators": [
+        "坡度",
+        "沟道纵比降"
+      ],
+      "targets": [
+        "斜坡与沟道"
+      ],
+      "escalation": "阈值只用于提示需核查，不得据此发布预警等级或下达行政指令。",
+      "applicable_region": "文献背景（需本地复核）",
+      "source_type": "literature",
+      "source_name": "Pollock et al. (2019) 滑坡风险多模态分析方法",
+      "source_document": "Pollock, W., Grant, A., Wartman, J., & Abou-Jaoude, G. (2019). Multimodal method for landslide risk analysis. MethodsX, 6, 584-592",
+      "source_url": "https://doi.org/10.1016/j.mex.2019.04.005",
+      "publication_date": "",
+      "version": "",
+      "limitations": "方法论文的分带假设；存在反例（如土流在 9–14° 即有峰值）；不得作为普适充分必要条件",
+      "verification_status": "literature_verified_online_2026-12-21",
+      "note": "",
+      "knowledge_id": "kb_landslide_slope_zoning",
+      "hazard_type": "landslide",
+      "prevention_measures": [
+        "坡度达到约 15° 及以上时，应把该斜坡列入地形核查范围；该分带是方法论文中的候选假设，区域与岩性依赖，不得当作普适阈值或风险等级依据。"
+      ],
+      "clause": "坡度分带：<15° 认为任何滑坡模式都不太可能；15–50° 浅层平面滑动",
+      "evidence_type": "peer_reviewed_literature",
+      "applicable_limits": "方法论文的分带假设；存在反例（如土流在 9–14° 即有峰值）；不得作为普适充分必要条件",
+      "last_verified": "2026-12-21"
+    },
+    {
+      "id": "kb_rockfall_slope_zoning",
+      "hazard_types": [
+        "rockfall"
+      ],
+      "disaster_stage": "pre/during",
+      "scenario": "需要判断坡度是否达到落石的候选地形条件时",
+      "applicable_scenario": "需要判断坡度是否达到落石的候选地形条件时",
+      "conditions": [
+        "有 DEM 或实测坡度",
+        "需结合结构面与岩体强度"
+      ],
+      "applicable_conditions": [
+        "有 DEM 或实测坡度",
+        "需结合结构面与岩体强度"
+      ],
+      "measure": "坡度达到约 35° 以上时，应把该坡体列入落石地形核查范围；该分带是候选假设，不得当作普适阈值或风险等级依据。",
+      "monitoring_focus": [
+        "坡度",
+        "沟道纵比降"
+      ],
+      "monitoring_indicators": [
+        "坡度",
+        "沟道纵比降"
+      ],
+      "targets": [
+        "斜坡与沟道"
+      ],
+      "escalation": "阈值只用于提示需核查，不得据此发布预警等级或下达行政指令。",
+      "applicable_region": "文献背景（需本地复核）",
+      "source_type": "literature",
+      "source_name": "Pollock et al. (2019) 滑坡风险多模态分析方法",
+      "source_document": "Pollock, W., Grant, A., Wartman, J., & Abou-Jaoude, G. (2019). Multimodal method for landslide risk analysis. MethodsX, 6, 584-592",
+      "source_url": "https://doi.org/10.1016/j.mex.2019.04.005",
+      "publication_date": "",
+      "version": "",
+      "limitations": "方法论文的分带假设；区域与岩性依赖；不得作为普适充分必要条件",
+      "verification_status": "literature_verified_online_2026-12-21",
+      "note": "",
+      "knowledge_id": "kb_rockfall_slope_zoning",
+      "hazard_type": "rockfall",
+      "prevention_measures": [
+        "坡度达到约 35° 以上时，应把该坡体列入落石地形核查范围；该分带是候选假设，不得当作普适阈值或风险等级依据。"
+      ],
+      "clause": "坡度分带：>35° 落石",
+      "evidence_type": "peer_reviewed_literature",
+      "applicable_limits": "方法论文的分带假设；区域与岩性依赖；不得作为普适充分必要条件",
+      "last_verified": "2026-12-21"
+    },
+    {
+      "id": "kb_debris_channel_gradient",
+      "hazard_types": [
+        "debris_flow"
+      ],
+      "disaster_stage": "pre/during",
+      "scenario": "需要判断沟道纵比降是否达到泥石流起动的候选地形条件时",
+      "applicable_scenario": "需要判断沟道纵比降是否达到泥石流起动的候选地形条件时",
+      "conditions": [
+        "有 DEM 水文提取的沟道比降或实测值",
+        "需结合物源与降雨条件"
+      ],
+      "applicable_conditions": [
+        "有 DEM 水文提取的沟道比降或实测值",
+        "需结合物源与降雨条件"
+      ],
+      "measure": "主沟纵比降达到理论临界坡度（约 14.5°，对应比降约 0.26）时，应把该沟道列入地形核查范围；该临界值随物源粒径与含水量变化，不得当作普适阈值或风险等级依据。",
+      "monitoring_focus": [
+        "坡度",
+        "沟道纵比降"
+      ],
+      "monitoring_indicators": [
+        "坡度",
+        "沟道纵比降"
+      ],
+      "targets": [
+        "斜坡与沟道"
+      ],
+      "escalation": "阈值只用于提示需核查，不得据此发布预警等级或下达行政指令。",
+      "applicable_region": "文献背景（需本地复核）",
+      "source_type": "literature",
+      "source_name": "Du et al. (2021) 泥石流起动机制综述（转引 Takahashi 理论临界坡度）",
+      "source_document": "Du, C., et al. (2021). Research Progress of Initial Mechanism on Debris Flow and Related Discrimination Methods: A Review. Frontiers in Earth Science, 9, 629567",
+      "source_url": "https://doi.org/10.3389/feart.2021.629567",
+      "publication_date": "",
+      "version": "",
+      "limitations": "理论临界坡度，随物源粒径与含水量变化；转引来源；不得作为普适充分必要条件",
+      "verification_status": "literature_verified_online_2026-12-21",
+      "note": "",
+      "knowledge_id": "kb_debris_channel_gradient",
+      "hazard_type": "debris_flow",
+      "prevention_measures": [
+        "主沟纵比降达到理论临界坡度（约 14.5°，对应比降约 0.26）时，应把该沟道列入地形核查范围；该临界值随物源粒径与含水量变化，不得当作普适阈值或风险等级依据。"
+      ],
+      "clause": "理论临界坡度 ≈14.5°（Takahashi 1978/2007，综述转引）",
+      "evidence_type": "peer_reviewed_literature",
+      "applicable_limits": "理论临界坡度，随物源粒径与含水量变化；转引来源；不得作为普适充分必要条件",
+      "last_verified": "2026-12-21"
+    }
+  ]
+}

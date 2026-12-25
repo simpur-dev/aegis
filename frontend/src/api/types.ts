@@ -169,6 +169,25 @@ export interface StageResult {
   note: string
 }
 
+/** 因子引擎的**异构第二意见**（阶段 19 / P3）：只作交叉参考，永远不是主结论。 */
+export interface FactorSecondOpinionDto {
+  hazard_type: string
+  region_code: string
+  risk_level: number
+  confidence: number
+  rationale: string
+  source: string
+  assessed_by: string
+  human_review_suggested: boolean
+  /** 隔离标记：第二意见 / 只作参考 / 是否模拟 / 定量闸门状态。 */
+  result_class?: string
+  advisory_only?: boolean
+  is_mock?: boolean
+  quantitative_gate?: { applied?: boolean; blocked?: boolean; reasons?: string[] }
+  data_provenance?: Record<string, unknown>
+  assessment?: Record<string, unknown>
+}
+
 export interface ChainSummary {
   trace_id: string
   event_id: string
@@ -192,6 +211,8 @@ export interface ChainSummary {
   warning_id?: string | null
   errors: string[]
   degradations: string[]
+  /** 各段留在台账里的备注；`assess.factor_risk` 是第二意见（不是结论）。 */
+  stage_notes?: Record<string, unknown> & { 'assess.factor_risk'?: FactorSecondOpinionDto }
 }
 
 export interface AgentInfo {

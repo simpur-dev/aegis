@@ -232,6 +232,11 @@ function reset(): void {
         <a-tag data-testid="outcome-intake">接入 {{ (outcome.intake_seconds * 1000).toFixed(0) }} ms</a-tag>
       </a-space>
 
+      <RouterLink
+        v-if="outcome.chain.risk?.region_code && /^[0-9]{6}$/.test(outcome.chain.risk.region_code)"
+        :to="{ name: 'workflow', query: { mode: 'research', from: 'report', region_code: outcome.chain.risk.region_code, hazard: outcome.chain.risk.hazard_type } }"
+        data-testid="research-from-report"
+      >带入多智能体研究 →</RouterLink>
       <div class="chain" data-testid="outcome-chain">
         链路 {{ outcome.chain.trace_id }} ｜ 预警 {{ outcome.chain.warning_id ?? '未生成' }} ｜
         任务单元 {{ outcome.chain.task_units.length }} 个 ｜
@@ -265,6 +270,9 @@ function reset(): void {
       </ul>
       <ul v-if="outcome.chain.errors.length" class="verbatim" data-testid="chain-errors">
         <li v-for="line in outcome.chain.errors" :key="line">{{ line }}</li>
+      </ul>
+      <ul v-if="outcome.chain.degradations?.length" class="verbatim" data-testid="chain-degradations">
+        <li v-for="line in outcome.chain.degradations" :key="line">{{ line }}</li>
       </ul>
     </div>
   </div>

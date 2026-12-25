@@ -79,6 +79,18 @@ const drillCounts = computed(() => {
   ]
 })
 const drillFailures = computed(() => drillResult.value?.response.chains.filter((chain) => chain.ok === false).length ?? 0)
+/** 因子引擎的异构第二意见（阶段 19 / P3）：只作交叉参考，显示时必须标明"不是结论"。 */
+function secondOpinionOf(chain: { stage_notes?: Record<string, unknown> }) {
+  const note = chain.stage_notes?.['assess.factor_risk'] as
+    | {
+        risk_level?: number
+        confidence?: number
+        is_mock?: boolean
+        quantitative_gate?: { reasons?: string[] }
+      }
+    | undefined
+  return note ?? null
+}
 const drillDegradations = computed(() => drillResult.value?.response.chains.filter((chain) => chain.degradations?.length).length ?? 0)
 const drillResultTitle = computed(() => {
   if (!drillResult.value) return ''
@@ -712,7 +724,19 @@ onBeforeUnmount(() => {
             <li v-for="(chain, index) in drillResult.response.chains" :key="chain.trace_id ?? index">
               <div><strong>{{ chain.risk?.region_code ? `区域 ${chain.risk.region_code}` : `链路 ${index + 1}` }}</strong><span>{{ chain.ok === false ? '链路异常' : chain.warning_id ? '已生成预警' : chain.acted ? '已研判' : '未触发预警' }}</span></div>
               <p v-for="(text, noteIndex) in [...(chain.errors ?? []), ...(chain.degradations ?? [])]" :key="noteIndex">{{ text }}</p>
+              <p v-if="secondOpinionOf(chain)" class="drill-details__second" data-testid="second-opinion">
+                第二意见（{{ secondOpinionOf(chain)?.is_mock === false ? '非模拟' : '模拟/未标定' }}，<strong>不是结论</strong>）：
+                等级 {{ secondOpinionOf(chain)?.risk_level }}，置信 {{ ((secondOpinionOf(chain)?.confidence ?? 0) * 100).toFixed(0) }}%
+                <template v-if="secondOpinionOf(chain)?.quantitative_gate?.reasons?.length">
+                  ｜定量闸门：{{ secondOpinionOf(chain)?.quantitative_gate?.reasons?.join('；') }}
+                </template>
+              </p>
               <p v-if="chain.trace_id" class="drill-details__id">{{ chain.trace_id }}</p>
+              <RouterLink
+                v-if="chain.risk?.region_code && /^[0-9]{6}$/.test(chain.risk.region_code)"
+                :to="{ name: 'workflow', query: { mode: 'research', from: 'drill', region_code: chain.risk.region_code, hazard: chain.risk.hazard_type } }"
+                data-testid="research-from-drill"
+              >带入多智能体研究 →</RouterLink>
             </li>
           </ul>
         </details>
@@ -1061,6 +1085,7 @@ html[data-theme='dark'] .drill-workspace {
 .drill-details li { padding: 8px; border-radius: var(--aeg-radius-sm); background: var(--drill-inset); }
 .drill-details li p { margin: 3px 0 0; color: var(--drill-copy); overflow-wrap: anywhere; }
 .drill-details__id { font-family: var(--aeg-font-mono); font-size: var(--aeg-font-xs); }
+.drill-details__second { font-size: var(--aeg-font-xs); opacity: 0.9; }
 .drill-receipt__links { display: flex; flex-wrap: wrap; gap: 8px 16px; }
 .drill-receipt__links a { color: var(--aeg-color-overview-accent); font-weight: var(--aeg-weight-semibold); }
 .drill-access { grid-column: 1 / -1; width: fit-content; max-width: 100%; padding: 4px 2px; }

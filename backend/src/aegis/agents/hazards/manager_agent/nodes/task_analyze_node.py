@@ -69,6 +69,26 @@ def task_analyze_node(state: dict) -> dict:
     if "task_status" not in updates:
         updates["event_id"] = event_id or _gen_event_id(hazard_key)
 
+    # ---- 4. 研究意图解析（Research Intent Analyzer）----
+    # 让用户问题真正影响取数与分析：解析出 focus / triggers / time_window / data_needs，
+    # 并在用户**没填区域**时用请求原文里的地名补齐区域（填了就以填的为准）。
+    # 解析失败不阻断任务：降级为空意图，后续按"无意图"走通用路径。
+    try:
+        from aegis.agents.hazards.research_intent import analyze_research_intent
+
+        intent = analyze_research_intent(
+            str(state.get("user_request") or ""),
+            region=str(state.get("region") or ""),
+            hazard_type=updates.get("hazard_type", hazard_key or ""),
+            analysis_time=str(state.get("analysis_time") or ""),
+        )
+        updates["research_intent"] = intent
+        if intent.get("region") and not str(state.get("region") or "").strip():
+            updates["region"] = intent["region"]
+    except Exception as exc:  # 意图解析是增强项，失败留痕即可
+        log.warning("[Manager/Analyze] 研究意图解析失败: %s", exc)
+        updates["research_intent"] = {"analyzed": False, "notes": [f"意图解析失败：{type(exc).__name__}"]}
+
     log.info(
         f"[Manager/Analyze] 灾种={updates.get('hazard_type', hazard_key or '(无效)')} "
         f"| 任务类型={updates.get('task_type', task_type)} "

@@ -350,7 +350,7 @@ onBeforeUnmount(() => {
       <button type="button" class="assistant-drawer__close" aria-label="收起助手" @click="close">×</button>
     </header>
     <div class="assistant-drawer__body">
-      <AssistantPanel v-if="panelMounted" ref="panel" mode="dock" />
+      <AssistantPanel v-if="panelMounted" ref="panel" mode="dock" @research-navigate="close" />
     </div>
   </aside>
 </template>

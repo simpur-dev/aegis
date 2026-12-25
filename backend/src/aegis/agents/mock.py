@@ -332,6 +332,9 @@ class MockAgent:
                 "human_review_suggested": True,
                 "assessment": {"engine_version": "MOCK-FACTOR-v0.1"},
                 "data_provenance": {"data_kind": "mock", "sources": ["mock_agent"], "method": "mock", "is_mock": True},
+                # 替身也是"第二意见 + 模拟"：显式声明，免得被平台边界当成不合契约
+                "is_mock": True,
+                "quantitative_gate": {"applied": False, "blocked": False, "reasons": ["mock 替身，未应用定量准入"]},
             }
         )
 

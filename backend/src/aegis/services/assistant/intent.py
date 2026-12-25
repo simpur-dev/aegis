@@ -18,6 +18,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from aegis.services.assistant.actions.research import match_research, research_args
 from aegis.services.assistant.registry import ActionRegistry
 from aegis.services.interpret.semantic_parser import detect_hazard, extract_region
 
@@ -313,7 +314,7 @@ class IntentClassifier:
             if verb is not None and verb[0].startswith("task.") and self._registry.get(verb[0]) is not None:
                 return verb[0]
             return "task.get"
-        return self._match_rule(lowered)
+        return match_research(text) or self._match_rule(lowered)
 
     @staticmethod
     def _match_rule(lowered: str) -> str | None:
@@ -415,6 +416,10 @@ class IntentClassifier:
             args["level"] = int(level.group(1))
         if action == "warning.silence" and (minutes := _MINUTES_RE.search(text)):
             args["minutes"] = max(1, min(int(minutes.group(1)), 240))
+        if action in {"research.start", "research.query"}:
+            args, problem = research_args(action, text)
+            if problem:
+                return Intent(action=None, note=problem)
         if action == "warning.list":
             args["limit"] = 10
             if region := extract_region(text, default=region_code):

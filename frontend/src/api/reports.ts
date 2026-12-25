@@ -307,6 +307,18 @@ export interface ReportChainDto {
   warning_id: string | null
   errors: string[]
   degradations: string[]
+  /** 各段留在台账里的备注；`assess.factor_risk` 是第二意见（不是结论）。 */
+  stage_notes?: Record<string, unknown> & {
+    'assess.factor_risk'?: {
+      risk_level: number
+      confidence: number
+      rationale: string
+      is_mock?: boolean
+      advisory_only?: boolean
+      result_class?: string
+      quantitative_gate?: { applied?: boolean; blocked?: boolean; reasons?: string[] }
+    }
+  }
   reference_cases: string[]
   context_docs: string[]
 }

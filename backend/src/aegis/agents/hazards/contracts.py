@@ -81,6 +81,7 @@ def factor_risk_request(
     window: str = "",
     evidence: dict[str, Any] | None = None,
     data_result: dict[str, Any] | None = None,
+    revision_requests: list[Any] | None = None,
 ) -> dict[str, Any]:
     """因子引擎请求。`evidence` 与 `data_result` 二选一：
 
@@ -97,12 +98,30 @@ def factor_risk_request(
         "window": window,
         "evidence": evidence or {},
         "data_result": data_result or {},
+        # 阶段 18：返工意见随请求下去（没有就为空，Risk 不做任何收紧）
+        "revision_requests": list(revision_requests or []),
     }
 
 
 def factor_risk_response(assessment: dict[str, Any]) -> dict[str, Any]:
-    """因子引擎应答。平台侧只读定级相关的几个字段，闭环侧还读 `status` 与因子明细。"""
+    """因子引擎应答。平台侧只读定级相关的几个字段，闭环侧还读 `status` 与因子明细。
+
+    阶段 19 / P3 起带四个**隔离标记**（平台边界会强制校验）：
+      · `result_class`   固定为异构第二意见——这条腿的产出永远不是主结论；
+      · `advisory_only`  只作参考，不得当作风险结论；
+      · `is_mock`        方法面是否为未标定/模拟（缺省按 True：漏填的人不能冒充真实）；
+      · `quantitative_gate` 定量准入闸门的真实状态（未应用就如实写未应用）。
+    """
+    gate = assessment.get("quantitative_gate")
     return {
+        "result_class": "heterogeneous_second_opinion",
+        "advisory_only": True,
+        # 阶段 19 / P4：结论状态 + 等级是否只是占位（未定级时平台 RiskLevel 没有"未知"档，
+        # 只能占位，但必须明说它是占位，平台边界据此拒绝把它当交叉参考）
+        "assessment_outcome": dict(assessment.get("assessment_outcome") or {}),
+        "level_is_placeholder": bool(assessment.get("level_is_placeholder", False)),
+        "is_mock": bool(assessment.get("is_mock", True)),
+        "quantitative_gate": dict(gate) if isinstance(gate, dict) else {"applied": False, "blocked": False, "reasons": []},
         "hazard_type": str(assessment.get("hazard_type") or ""),
         "region_code": str(assessment.get("region_code") or ""),
         "risk_level": int(assessment.get("risk_level") or 0),
@@ -203,8 +222,15 @@ def chain_audit_request(
     warning_result: dict[str, Any] | None = None,
     event_id: str = "",
     warning_id: str = "",
+    research_result: dict[str, Any] | None = None,
+    advice_result: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """链内一致性审计请求。审计的是**链路自己有没有自相矛盾**，不是触达效果。"""
+    """链内一致性审计请求。审计的是**链路自己有没有自相矛盾**，不是触达效果。
+
+    阶段 18 起带 `research_result` / `advice_result`：证据核查要核研究腿列出的引用
+    是否真实存在、建议是否挂到已识别的危险因素上。缺省即"本次没有这项交付物"，
+    核查会如实按"未核"处理，不会假装核过。
+    """
     return {
         "hazard_type": hazard_type,
         "data_result": data_result or {},
@@ -213,6 +239,8 @@ def chain_audit_request(
         "warning_result": warning_result or {},
         "event_id": event_id,
         "warning_id": warning_id,
+        "research_result": research_result or {},
+        "advice_result": advice_result or {},
     }
 
 
@@ -229,6 +257,7 @@ def hazard_workflow_request(
     analysis_time: str = "",
     require_simulation: bool = False,
     preset_scenario_configs: list[Any] | None = None,
+    image_ids: list[str] | None = None,
 ) -> dict[str, Any]:
     """灾种闭环入口请求。"""
     return {
@@ -240,6 +269,7 @@ def hazard_workflow_request(
         "analysis_time": analysis_time,
         "require_simulation": bool(require_simulation),
         "preset_scenario_configs": list(preset_scenario_configs or []),
+        "image_ids": list(image_ids or []),
     }
 
 

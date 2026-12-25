@@ -38,6 +38,7 @@ def warning_decision_node(state: WarningAgentState) -> dict[str, Any]:
     checks = {}
     reasons = []
     can_warn = True
+    research_mode = False
 
     # ---------- 1) 灾种 ----------
     hazard_key = normalize_hazard_type(hazard_raw)
@@ -60,11 +61,49 @@ def warning_decision_node(state: WarningAgentState) -> dict[str, Any]:
         can_warn = False
         reasons.append(f"Risk 结果状态为 {risk_status or '(空)'}，不足以支撑预警")
 
+    # ---------- 3b) 未定级（证据不足）不得出预警 ----------
+    # `undetermined` 表示"证据不足，无法判定危险性"，它**不是低风险**。
+    # 把未知当成"没事"会漏报；这里明确拒绝，并把"缺哪些关键数据"写进 reasons。
+    risk_level_raw = str(risk_result.get("risk_level") or "")
+    if not risk_level_raw or risk_level_raw == "undetermined":
+        can_warn = False
+        missing = "；".join(str(m) for m in (risk_result.get("missing_info") or [])[:6])
+        # 正式等级未定 ≠ 丢弃研究结果：若已有真实历史/环境/空间/情景证据，
+        # 转入"研究性风险提示"路径（绝不生成正式预警等级）。
+        has_research_evidence = bool(
+            (data_result.get("historical_evidence") or {}).get("case_count")
+            or (data_result.get("environment") or {}).get("precipitation")
+            or (data_result.get("danger_zones") or {}).get("available")
+            or (simulation_result.get("scenario_definitions") or [])
+        )
+        research_mode = bool(hazard_key) and has_research_evidence
+        reasons.append(
+            "Risk 研判为未定级（undetermined，证据不足），不生成正式预警"
+            + ("；转入研究性风险提示" if research_mode else "")
+            + (f"；缺失关键数据：{missing}" if missing else "")
+        )
+    checks["risk_level"] = {"value": risk_level_raw, "ok": risk_level_raw != "undetermined"}
+
     # ---------- 4) 因子引擎评分状态 ----------
+    # 两种可放行的上游形态：
+    #   a) `scored`：引擎按 P/T 覆盖率门控正常评分（正经数值结论）；
+    #   b) 有限评估（`limited_assessment=True`）：Risk 因真实历史目录缺监测矩阵字段，
+    #      无法数值评分，改走**定性研判**（历史案例 + 触发印证 + 可用当前环境），
+    #      等级与置信度来自真实证据。此时 assessment_status 仍是 insufficient_data——
+    #      若此处只认 `scored`，Risk 已标 success 的定性结论会在预警门口被二次拒绝。
+    #      放行同时把"有限/定性"写进 checks 与依据链，预警仍是 mock_only 草稿。
     assessment = risk_result.get("assessment", {}) or {}
     assess_status = assessment.get("assessment_status", "")
-    checks["risk_assessment_status"] = {"value": assess_status, "ok": assess_status == "scored"}
-    if assess_status != "scored":
+    limited = bool(risk_result.get("limited_assessment"))
+    assess_ok = assess_status in ("scored", "insufficient_data", "not_run") and (assess_status == "scored" or limited)
+    checks["risk_assessment_status"] = {
+        "value": assess_status,
+        "ok": assess_ok,
+        "limited_assessment": limited,
+        "assessment_path": risk_result.get("assessment_path", ""),
+        "note": ("Risk 为定性研判（依据形成条件清单，非数值评分；结论仅作提示）" if limited and assess_status != "scored" else ""),
+    }
+    if not assess_ok:
         can_warn = False
         reasons.append(f"Risk 因子引擎状态为 {assess_status or '(空)'}（数据门控未通过或未运行）")
 
@@ -99,6 +138,7 @@ def warning_decision_node(state: WarningAgentState) -> dict[str, Any]:
 
     decision_result = {
         "can_warn": can_warn,
+        "research_mode": research_mode,
         "reasons": reasons,
         "checks": checks,
         "decided_by": "deterministic_rules (no LLM)",

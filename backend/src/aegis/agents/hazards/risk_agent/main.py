@@ -46,6 +46,7 @@ SOURCE_MARK = "hazard.factor_engine"
 
 #: 临时等级（MOCK 阈值）→ 平台 RiskLevel。`none` 是"算出来没风险"；`unknown` 不进表
 #: （那是"算不出来"，不能写成 5=无风险）。
+#: `undetermined`（证据不足、无法判定）同样**不映射为任何实际等级**，由调用方按"未知"处置。
 LEVEL_FROM_PROVISIONAL = {"high": RiskLevel.RED, "medium": RiskLevel.ORANGE, "low": RiskLevel.YELLOW, "none": RiskLevel.NONE}
 
 _MAX_EVIDENCE_REFS = 32
@@ -142,13 +143,27 @@ def run_risk_agent(
     provisional = str(result.get("risk_level") or "")
     level = LEVEL_FROM_PROVISIONAL.get(provisional)
     if level is None:
-        # "算不出来"不能落成平台 5（无风险）：宁可拒绝，也不做假定级。
+        # 阶段 19 / P4：未定级是"证据不足，无法判断"，不是"研判失败"，更不能落成平台 5（无风险）。
+        from aegis.agents.hazards.assessment_outcome import derive_outcome, is_undetermined
+
+        if is_undetermined(provisional):
+            outcome = derive_outcome(result, None)
+            raise AssessRejected(
+                AssessErrorCode.INSUFFICIENT,
+                f"证据不足，无法判断（未定级）：{outcome['reason']}",
+                retryable=False,
+                detail={"hazard_type": hazard, "provisional_level": provisional, "assessment_outcome": outcome["outcome"]},
+            )
+        # 其余无法映射的档位仍是"档位异常"——那才是 BAD_LEVEL。
         raise AssessRejected(
             AssessErrorCode.BAD_LEVEL,
             f"研判档位无法映射到平台等级：{provisional!r}",
             detail={"hazard_type": hazard, "provisional_level": provisional},
         )
 
+    # 阶段 19 / P3：定量闸门状态随信封带出，平台边界据此判断"是不是冒充真实定量结果"
+    assessment_payload = dict(result.get("assessment", {}) or {})
+    assessment_payload.setdefault("quantitative_gate", result.get("quantitative_gate"))
     return AssessResponse(
         hazard_type=HazardType(hazard),
         region_code=request.region_code,
@@ -165,7 +180,7 @@ def run_risk_agent(
         double_blind_mode="",
         source=SOURCE_MARK,
         data_provenance=result.get("data_provenance", {}),
-        assessment=result.get("assessment", {}),
+        assessment=assessment_payload,
     )
 
 

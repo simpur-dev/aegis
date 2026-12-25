@@ -12,8 +12,12 @@
 
 from __future__ import annotations
 
+import json
 import re
+import shutil
+import subprocess
 from datetime import datetime
+from pathlib import Path
 
 import pytest
 import schemathesis
@@ -59,6 +63,52 @@ def test_the_openapi_document_covers_the_sla_bearing_endpoints() -> None:
     }
     missing = required - paths
     assert not missing, f"考核相关端点未进 OpenAPI: {sorted(missing)}"
+
+
+def test_web_client_operations_match_server_contract() -> None:
+    """核对实际 TS 适配器的 HTTP 方法、路径、静态查询参数和显式请求体，避免只检查手抄的接口表。"""
+    frontend = Path(__file__).resolve().parents[3] / "frontend"
+    node = shutil.which("node")
+    if not node or not (frontend / "node_modules/typescript").is_dir():
+        pytest.skip("需安装前端 TypeScript 依赖，CI 的后端门禁已安装")
+    calls = json.loads(subprocess.check_output([node, "scripts/api-operations.mjs"], cwd=frontend, timeout=30))
+    spec = APP.openapi()
+    paths = {re.sub(r"\{[^}]+\}", "{}", path): route for path, route in spec["paths"].items()}
+    files = {Path(call["file"]).name for call in calls}
+    assert {
+        "overview.ts",
+        "alerts.ts",
+        "spaces.ts",
+        "assistant.ts",
+        "datasets.ts",
+        "reports.ts",
+        "hazards.ts",
+        "hazardsRuns.ts",
+        "hazardsReview.ts",
+        "map.ts",
+        "useEventStream.ts",
+    } <= files
+    assert any(call["path"].startswith("/api/v1/workflow/") for call in calls)
+    problems = []
+    for call in calls:
+        where = f"{call['file']}:{call['line']} {call['method']} {call['path']}"
+        op = paths.get(call["path"], {}).get(call["method"])
+        if not op:
+            problems.append(f"{where} 无匹配路由")
+            continue
+        queries = {entry["name"] for entry in op.get("parameters", []) if entry["in"] == "query"}
+        if extra := set(call["query"]) - queries:
+            problems.append(f"{where} 未声明的查询参数 {sorted(extra)}")
+        if call["body"] is None:
+            continue
+        schema = op.get("requestBody", {}).get("content", {}).get("application/json", {}).get("schema", {})
+        if "$ref" in schema:
+            schema = spec["components"]["schemas"][schema["$ref"].split("/")[-1]]
+        if missing := set(schema.get("required", [])) - set(call["body"]):
+            problems.append(f"{where} 缺少请求字段 {sorted(missing)}")
+        if "properties" in schema and (extra := set(call["body"]) - set(schema["properties"])):
+            problems.append(f"{where} 未声明的请求字段 {sorted(extra)}")
+    assert not problems, "\n".join(problems)
 
 
 def test_filter_patterns_are_regex_and_select_real_operations() -> None:

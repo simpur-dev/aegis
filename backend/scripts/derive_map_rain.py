@@ -7,8 +7,9 @@ import json
 import math
 from itertools import pairwise
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-if __package__:
+if TYPE_CHECKING or __package__:
     from . import derive_precip_station_daily as precip
 else:
     import derive_precip_station_daily as precip

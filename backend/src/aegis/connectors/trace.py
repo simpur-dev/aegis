@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import re
 from collections import Counter
+from collections.abc import Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from itertools import islice, zip_longest
@@ -184,11 +185,18 @@ class SourceProbe:
     issues: dict[str, Issue] = field(default_factory=dict)
 
     def capture(self, count: int = 1, **values: object) -> None:
+        self.capture_sample(values, count=count)
+
+    def capture_sample(self, values: Mapping[str, object], *, count: int = 1) -> None:
         self.received = (self.received or 0) + count
         if values and len(self.input_samples) < SAMPLE_LIMIT:
             self.input_samples.append(safe_record(**values))
 
     def note(self, code: str, message: str, *, count: int = 1, **values: object) -> None:
+        self.note_sample(code, message, values, count=count)
+
+    def note_sample(self, code: str, message: str, values: Mapping[str, object], *, count: int = 1) -> None:
+        """将原始样本与计数分开，避免同名数据列改变处理统计。"""
         issue = self.issues.get(code)
         if issue is None:
             issue = self.issues[code] = Issue(code=code, message=message, count=0)

@@ -59,8 +59,37 @@ const { catalog, document: documentStore, editor, run } = context
 const route = useRoute()
 const router = useRouter()
 const RESEARCH_MODE_STORAGE_KEY = 'aegis.workflow.research'
-const initialLink = readWorkflowDeepLink(route.query)
-const researchMode = ref(!initialLink.instance && !initialLink.workflow && !initialLink.lineage && readResearchMode())
+// 工单/画布链接优先于上次的模式偏好。只有研究入口才读取研究参数。
+const editorLink = computed(() => {
+  const link = readWorkflowDeepLink(route.query)
+  return !!(link.instance || link.workflow || link.lineage)
+})
+const researchMode = ref(!editorLink.value && (route.query.mode === 'research' || readResearchMode()))
+const researchEntry = computed(() => {
+  if (route.query.mode !== 'research' || editorLink.value) return {}
+  const { run, region_code, hazard, from } = route.query
+  if (typeof run === 'string' && /^run_[a-f0-9]{16}$/.test(run)) return { run }
+  if (typeof region_code === 'string' && /^[0-9]{6}$/.test(region_code)) {
+    return {
+      regionCode: region_code,
+      hazard: typeof hazard === 'string' ? hazard : '',
+      origin: from === 'drill' ? '演练' : '上报',
+    }
+  }
+  return {}
+})
+watch([editorLink, () => route.query.mode], ([hasEditorLink, mode]) => {
+  if (hasEditorLink) researchMode.value = false
+  else if (mode === 'research') researchMode.value = true
+})
+
+function resetResearchEntry(): void {
+  if (route.query.mode !== 'research') return
+  const query = { ...route.query }
+  for (const key of ['run', 'region_code', 'hazard', 'from']) delete query[key]
+  if (!researchMode.value) delete query.mode
+  void router.replace({ query })
+}
 
 function readResearchMode(): boolean {
   try {
@@ -72,6 +101,13 @@ function readResearchMode(): boolean {
 
 function setResearchMode(value: boolean): void {
   researchMode.value = value
+  if (value && editorLink.value) {
+    const query = { ...route.query, mode: 'research' } as typeof route.query
+    for (const key of ['instance', 'workflow', 'lineage']) delete query[key]
+    void router.replace({ query })
+  } else if (!value) {
+    resetResearchEntry()
+  }
   try {
     localStorage.setItem(RESEARCH_MODE_STORAGE_KEY, String(value))
   } catch {
@@ -82,7 +118,11 @@ function setResearchMode(value: boolean): void {
 onBeforeRouteLeave(() => {
   if (!documentStore.hasUnsavedChanges) return true
   return new Promise<boolean>((resolve) => {
-    confirmDiscardUnsaved('离开流程编排', () => resolve(true), () => resolve(false))
+    confirmDiscardUnsaved(
+      '离开流程编排',
+      () => resolve(true),
+      () => resolve(false),
+    )
   })
 })
 
@@ -198,7 +238,9 @@ function openNodeMenu({ event, node }: NodeMouseEvent): void {
       x,
       y,
       kind: 'node',
-      items: [{ id: 'delete-note', label: '删除备注', shortcut: 'Delete', danger: true, disabled: !documentStore.canEdit }],
+      items: [
+        { id: 'delete-note', label: '删除备注', shortcut: 'Delete', danger: true, disabled: !documentStore.canEdit },
+      ],
     }
     return
   }
@@ -223,7 +265,9 @@ function openEdgeMenu({ event, edge }: EdgeMouseEvent): void {
     x,
     y,
     kind: 'edge',
-    items: [{ id: 'delete-edge', label: '删除连线', shortcut: 'Delete', danger: true, disabled: !documentStore.canEdit }],
+    items: [
+      { id: 'delete-edge', label: '删除连线', shortcut: 'Delete', danger: true, disabled: !documentStore.canEdit },
+    ],
   }
 }
 
@@ -314,40 +358,47 @@ function pickLocatedNode(id: string): void {
   void focusNodeById(id)
 }
 
-useWorkflowShortcuts({
-  save: saveDraft,
-  deleteSelection,
-  copy: copySelection,
-  cut: cutSelection,
-  paste: () => pasteClipboard(),
-  duplicate: duplicateSelection,
-  undo,
-  redo,
-  setMode: (mode) => editor.setCanvasMode(mode),
-  organize: autoLayoutAndFit,
-  zoomToFit: () => void fitToGraph(),
-  resetZoom,
-  zoomTo100,
-  zoomTo50,
-  zoomIn: zoomInStep,
-  zoomOut: zoomOutStep,
-  help: () => {
-    helpOpen.value = true
+useWorkflowShortcuts(
+  {
+    save: saveDraft,
+    deleteSelection,
+    copy: copySelection,
+    cut: cutSelection,
+    paste: () => pasteClipboard(),
+    duplicate: duplicateSelection,
+    undo,
+    redo,
+    setMode: (mode) => editor.setCanvasMode(mode),
+    organize: autoLayoutAndFit,
+    zoomToFit: () => void fitToGraph(),
+    resetZoom,
+    zoomTo100,
+    zoomTo50,
+    zoomIn: zoomInStep,
+    zoomOut: zoomOutStep,
+    help: () => {
+      helpOpen.value = true
+    },
+    locate: () => {
+      locateOpen.value = true
+    },
+    moveSelection,
   },
-  locate: () => {
-    locateOpen.value = true
-  },
-  moveSelection,
-}, () => !researchMode.value)
+  () => !researchMode.value,
+)
 
 type PanelTab = 'run' | 'def' | 'node'
 const PANEL_STORAGE_KEY = 'aegis.workflow.panel'
 const panelOpen = ref(false)
 const panelTab = ref<PanelTab>(readPanelTab())
 
-watch(panelOpen, () => {
-  if (run.systemChain && window.matchMedia('(min-width: 721px)').matches) void fitToGraph()
-}, { flush: 'post' })
+watch(
+  panelOpen,
+  () => {
+    if (run.systemChain && window.matchMedia('(min-width: 721px)').matches) void fitToGraph()
+  },
+  { flush: 'post' },
+)
 
 function readPanelTab(): PanelTab {
   try {
@@ -436,7 +487,7 @@ function currentUrlState(): WorkflowUrlState {
 let urlReady = false
 
 function syncUrl(): void {
-  if (route.name !== 'workflow') return
+  if (route.name !== 'workflow' || researchMode.value) return
   const next = nextWorkflowQuery(route.query, desiredWorkflowQuery(currentUrlState()))
   if (!next.changed) return
   void router.replace({ query: next.query })
@@ -719,7 +770,7 @@ onUnmounted(() => {
     />
 
     <div class="ed-body" :class="{ 'has-panel': !researchMode && panelOpen }">
-      <HazardResearch v-if="researchMode" />
+      <HazardResearch v-if="researchMode" :entry="researchEntry" @entry-consumed="resetResearchEntry" />
       <div
         v-if="!researchMode"
         ref="canvasRef"
@@ -732,9 +783,22 @@ onUnmounted(() => {
         @mousedown="onCanvasMouseDown"
         @mousemove="onCanvasMouseMove"
       >
-        <svg v-for="corner in ['top', 'bottom']" :key="corner" class="ed-circuit" :class="`ed-circuit--${corner}`" viewBox="0 0 320 160" aria-hidden="true">
-          <path d="M0 30H62L107 75H180 M0 49H48L92 93H205L226 114H273 M0 74H29L69 114H153 M0 98H23L65 140H174L190 156H304 M84 0L120 36H160L183 59H224" />
-          <circle cx="180" cy="75" r="2" /><circle cx="273" cy="114" r="2" /><circle cx="153" cy="114" r="2" /><circle cx="304" cy="156" r="2" /><circle cx="224" cy="59" r="2" />
+        <svg
+          v-for="corner in ['top', 'bottom']"
+          :key="corner"
+          class="ed-circuit"
+          :class="`ed-circuit--${corner}`"
+          viewBox="0 0 320 160"
+          aria-hidden="true"
+        >
+          <path
+            d="M0 30H62L107 75H180 M0 49H48L92 93H205L226 114H273 M0 74H29L69 114H153 M0 98H23L65 140H174L190 156H304 M84 0L120 36H160L183 59H224"
+          />
+          <circle cx="180" cy="75" r="2" />
+          <circle cx="273" cy="114" r="2" />
+          <circle cx="153" cy="114" r="2" />
+          <circle cx="304" cy="156" r="2" />
+          <circle cx="224" cy="59" r="2" />
         </svg>
         <!-- 这里刻意不开 fit-view-on-init：它跑在"第一颗被测出尺寸的节点"上、且只跑一次，
              既会被手动拖入的第一颗节点吃掉（之后打开已存定义就不再 fit），又会按 maxZoom 把
@@ -806,9 +870,18 @@ onUnmounted(() => {
         <div v-if="view.nodes.length === 0" class="ed-empty" data-testid="canvas-empty">
           <span class="ed-empty__icon" aria-hidden="true">◇</span>
           <h2 class="ed-empty__title">从第一步开始</h2>
-          <p class="ed-empty__desc">{{ compactEditor ? '添加节点，或打开一份已存定义。' : '添加节点或打开已存定义，也可双击空白处添加。' }}</p>
+          <p class="ed-empty__desc">
+            {{ compactEditor ? '添加节点，或打开一份已存定义。' : '添加节点或打开已存定义，也可双击空白处添加。' }}
+          </p>
           <div class="ed-empty__actions">
-            <button type="button" class="ed-empty__btn is-primary" :disabled="!documentStore.canEdit" @click="openFirstBlock">添加第一个节点</button>
+            <button
+              type="button"
+              class="ed-empty__btn is-primary"
+              :disabled="!documentStore.canEdit"
+              @click="openFirstBlock"
+            >
+              添加第一个节点
+            </button>
             <button type="button" class="ed-empty__btn" @click="openPanel('def')">打开定义</button>
           </div>
         </div>
@@ -828,7 +901,9 @@ onUnmounted(() => {
               }}），自动保存已暂停。
             </span>
             <a-button size="small" :disabled="documentStore.loading" @click="reloadServerDraft">以服务器为准</a-button>
-            <a-button size="small" danger :disabled="documentStore.loading" @click="overwriteDraft">覆盖服务器</a-button>
+            <a-button size="small" danger :disabled="documentStore.loading" @click="overwriteDraft"
+              >覆盖服务器</a-button
+            >
           </p>
 
           <!-- 试运行结果画在草稿画布上：横幅必须说明它不是一次真实处置，否则按色块会被读成"跑过了" -->
@@ -870,7 +945,12 @@ onUnmounted(() => {
         <RuntimePanel v-else @focus-node="focusRuntimeNode" @locate-node="locateCanvasNode" />
       </NodePanel>
 
-      <BlockSelector v-if="!researchMode && request !== null" :request="request" @select="selectBlock" @close="request = null" />
+      <BlockSelector
+        v-if="!researchMode && request !== null"
+        :request="request"
+        @select="selectBlock"
+        @close="request = null"
+      />
     </div>
 
     <CanvasContextMenu
@@ -882,7 +962,12 @@ onUnmounted(() => {
       @close="menu = null"
     />
     <ShortcutHelp v-if="!researchMode && helpOpen" @close="helpOpen = false" />
-    <NodeLocator v-if="!researchMode && locateOpen" :nodes="locatorNodes" @close="locateOpen = false" @pick="pickLocatedNode" />
+    <NodeLocator
+      v-if="!researchMode && locateOpen"
+      :nodes="locatorNodes"
+      @close="locateOpen = false"
+      @pick="pickLocatedNode"
+    />
   </div>
 </template>
 
@@ -907,9 +992,21 @@ onUnmounted(() => {
 }
 html[data-theme='dark'] .ed-canvas {
   background-image:
-    radial-gradient(ellipse at 62% 58%, color-mix(in srgb, var(--aeg-color-editor-bloom-violet) 26%, transparent), transparent 39%),
-    radial-gradient(ellipse at 45% 67%, color-mix(in srgb, var(--aeg-color-editor-bloom-blue) 46%, transparent), transparent 64%),
-    radial-gradient(ellipse at 24% 34%, color-mix(in srgb, var(--aeg-color-command-selected) 20%, transparent), transparent 49%);
+    radial-gradient(
+      ellipse at 62% 58%,
+      color-mix(in srgb, var(--aeg-color-editor-bloom-violet) 26%, transparent),
+      transparent 39%
+    ),
+    radial-gradient(
+      ellipse at 45% 67%,
+      color-mix(in srgb, var(--aeg-color-editor-bloom-blue) 46%, transparent),
+      transparent 64%
+    ),
+    radial-gradient(
+      ellipse at 24% 34%,
+      color-mix(in srgb, var(--aeg-color-command-selected) 20%, transparent),
+      transparent 49%
+    );
 }
 .ed-circuit {
   display: none;
@@ -918,13 +1015,20 @@ html[data-theme='dark'] .ed-canvas {
   fill: none;
   stroke: var(--aeg-color-editor-accent-blue);
   stroke-width: 1;
-  opacity: .18;
+  opacity: 0.18;
   mask-image: linear-gradient(135deg, var(--aeg-color-editor-canvas) 5%, transparent 90%);
   pointer-events: none;
 }
-html[data-theme='dark'] .ed-circuit { display: block; }
-.ed-circuit--top { inset: 0 0 auto auto; transform: rotate(180deg); }
-.ed-circuit--bottom { inset: auto auto 20px 0; }
+html[data-theme='dark'] .ed-circuit {
+  display: block;
+}
+.ed-circuit--top {
+  inset: 0 0 auto auto;
+  transform: rotate(180deg);
+}
+.ed-circuit--bottom {
+  inset: auto auto 20px 0;
+}
 .ed-toolbar {
   position: absolute;
   top: 12px;

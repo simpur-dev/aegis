@@ -294,8 +294,9 @@ def build_mesh(rectangle: GeographicRectangle, *, skirt_height_m: float = 8.0) -
             b = grid_index(row, col + 1)
             c = grid_index(row + 1, col)
             d = grid_index(row + 1, col + 1)
-            raw_triangles.append((a, b, c))
-            raw_triangles.append((b, d, c))
+            # 行号向南递增。按 Cesium 的逆时针正面约定，使表面法向朝向地表外侧。
+            raw_triangles.append((a, c, b))
+            raw_triangles.append((b, c, d))
     for side, ids in sides.items():
         base = skirt_start[side]
         for k in range(len(ids) - 1):

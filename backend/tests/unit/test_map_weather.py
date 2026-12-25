@@ -47,13 +47,9 @@ async def test_model_failure_keeps_original_time_as_stale(monkeypatch):
 
 
 def test_hourly_archive_keeps_dry_zero_distinct_from_missing_hour(tmp_path):
-    (tmp_path / "stations.csv").write_text(
-        "station_id,latitude,longitude,name_zh\nP1,28.3,87.7,定结县县域降水代理点\n", encoding="utf-8"
-    )
+    (tmp_path / "stations.csv").write_text("station_id,latitude,longitude,name_zh\nP1,28.3,87.7,定结县县域降水代理点\n", encoding="utf-8")
     readings = tmp_path / "hourly.csv"
-    readings.write_text(
-        "datetime_utc,station_id,precip_mm_h\n2026-11-20T01:00Z,P1,0\n2026-11-20T03:00Z,P1,2.5\n", encoding="utf-8"
-    )
+    readings.write_text("datetime_utc,station_id,precip_mm_h\n2026-11-20T01:00Z,P1,0\n2026-11-20T03:00Z,P1,2.5\n", encoding="utf-8")
     settings = Settings(_env_file=None, weather_map_data_dir=str(tmp_path), precip_hourly_file=str(readings))
     replay = map_weather.rain_hourly(settings)
     assert replay.points[0].name == "定结县"

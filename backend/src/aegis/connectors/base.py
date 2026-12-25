@@ -194,6 +194,8 @@ class IngestService:
         all_readings: list[TelemetryReading] = []
         candidates = 0
         validated_ms = 0.0
+        outcome: list[TelemetryReading]
+        failure: BaseException | None
         for source, source_result in zip(sources, results, strict=True):
             if isinstance(source_result, BaseException):
                 outcome, probe, duration, failure = [], SourceProbe(inputs={"connector": source.name}), collect.duration_ms, source_result
@@ -283,16 +285,17 @@ class IngestService:
     @staticmethod
     def _validate(readings: list[TelemetryReading], probe: SourceProbe) -> list[TelemetryReading]:
         accepted = []
+        timestamps: tuple[datetime, ...]
         for reading in readings:
             if not math.isfinite(reading.value):
-                probe.note("non_finite", "读数不是有限数值", **reading_sample(reading))
+                probe.note_sample("non_finite", "读数不是有限数值", reading_sample(reading))
                 continue
             try:
                 timestamps = (parse_iso(reading.observed_at), parse_iso(reading.ingested_at))
             except ValueError:
                 timestamps = ()
             if not timestamps or any(moment.utcoffset() is None for moment in timestamps):
-                probe.note("invalid_time", "时间戳无效或缺少时区", **reading_sample(reading))
+                probe.note_sample("invalid_time", "时间戳无效或缺少时区", reading_sample(reading))
                 continue
             accepted.append(reading)
         return accepted
@@ -373,7 +376,7 @@ class IngestService:
         successes = 0
         for reading, (msg_id, issue) in zip(readings, outcomes, strict=True):
             if issue:
-                probe.note(issue.code, issue.message, **reading_sample(reading))
+                probe.note_sample(issue.code, issue.message, reading_sample(reading))
             else:
                 successes += 1
                 if len(stage.result_samples) < SAMPLE_LIMIT:

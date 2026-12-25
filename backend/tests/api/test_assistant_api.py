@@ -319,3 +319,57 @@ async def test_动作资源可查状态且撤销按可逆性与席位如实拒�
 
         missing = await client.get("/api/v1/assistant/actions/act_deadbeef0000")
         assert missing.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_assistant_research_requires_confirmation_and_links_run(container, tmp_path, monkeypatch):
+    from aegis.services.runs import RunService, RunStore
+    from aegis.services.runs import service as runs
+
+    service = RunService(RunStore(tmp_path / "assistant-runs.sqlite"))
+    monkeypatch.setattr(runs, "_service", service)
+
+    async def complete(context, payload):
+        service.store.set_result(
+            context.run_id,
+            {
+                "final_report": {"assessment_outcome": {"label": "待补证据"}},
+                "task_status": "completed",
+            },
+        )
+        service.store.set_status(context.run_id, "completed")
+
+    monkeypatch.setattr(service, "_execute", complete)
+    async with _client(container) as client:
+
+        async def chat(message, headers=None):
+            response = await client.post("/api/v1/assistant/chat", json={"message": message}, headers=headers)
+            assert response.status_code == 200
+            return _frames(response.text)
+
+        message = "发起多智能体研究任务 西藏波密 泥石流，评估降雨诱发风险"
+        assert not any(f["type"] == "proposal" for f in await chat(message))
+        for invalid in ("发起多智能体研究 泥石流", "发起多智能体研究 波密 滑坡和泥石流", "不要发起多智能体研究 波密 泥石流"):
+            assert not any(f["type"] == "proposal" for f in await chat(invalid, DUTY_HEADERS))
+        frames = await chat(message, DUTY_HEADERS)
+        proposal = next(f for f in frames if f["type"] == "proposal")
+        assert proposal["action"] == "research.start"
+        assert proposal["args"]["region"] == "西藏波密"
+        assert service.list() == []
+        path = f"/api/v1/assistant/actions/{proposal['action_id']}/confirm"
+        assert (await client.post(path, json={})).json()["status"] == "rejected"
+        assert service.list() == []
+        response = (await client.post(path, headers=DUTY_HEADERS, json={})).json()
+        assert response["status"] == "executed"
+        row = response["result"]["research_runs"][0]
+        assert row["hazard_type"] == "debris_flow"
+        await client.post(path, headers=DUTY_HEADERS, json={})
+        assert len(service.list()) == 1
+        for message in ("最近的多智能体研究任务", "查询研究进度 " + row["run_id"]):
+            frames = await chat(message)
+            result = next(f for f in frames if f["type"] == "result")
+            assert result["action"] == "research.query"
+            assert result["research_runs"][0]["run_id"] == row["run_id"]
+        assert result["research_runs"][0]["outcome"] == "待补证据"
+        assert "user_request" not in result["research_runs"][0]
+        assert (await client.get("/api/v1/hazards/runs/" + row["run_id"])).status_code == 200
