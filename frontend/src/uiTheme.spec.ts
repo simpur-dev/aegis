@@ -295,13 +295,13 @@ describe('UI 基座', () => {
    * 为什么在源码层钉：形状回归（漂回 4px 方角）在截图里不显眼，而颜色一旦在组件里写死字面值，
    * 图例就会和图上说的不是一回事——这种"两张皮"最难被看见，第十五批的标签三件套就是这么漂的。
    */
-  it('芯片：形状统一 999 圆角，语义色一律取自数据那一份（不许就地写死）', () => {
+  it('助手指令列表有组边界和足够的触控高度，地图风险芯片沿用图例语义色', () => {
     const assistantPanel = readRepoFile('frontend', 'src', 'components', 'assistant', 'AssistantPanel.vue').replace(/\/\*[\s\S]*?\*\//g, '')
-    expect(assistantPanel, '助手动作芯片不是芯片一族（圆角该是 999px）').toMatch(
-      /\.caps__chip\s*\{[\s\S]{0,400}border-radius: var\(--aeg-radius-pill\)/,
+    expect(assistantPanel, '助手指令分组使用统一卡片圆角').toMatch(
+      /\.caps__row\s*\{[^}]*border-radius: var\(--aeg-radius-lg\)/,
     )
     expect(assistantPanel, '能力按钮触控区域过小').toMatch(
-      /\.caps__chip\s*\{[\s\S]{0,400}min-height: 30px/,
+      /\.caps__action\s*\{[^}]*min-height: (?:4[4-9]|[5-9]\d|\d{3,})px/,
     )
 
     const panel = readRepoFile('frontend', 'src', 'components', 'map', 'MapLayersPanel.vue').replace(/\/\*[\s\S]*?\*\//g, '')

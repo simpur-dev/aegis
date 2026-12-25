@@ -11,6 +11,7 @@ import axios, { AxiosError } from 'axios'
 
 import { installServiceToken, tokenHeaders } from '@/api/serviceToken'
 import { operatorHeaders } from '@/api/operatorSeat'
+import type { RiskLevel } from '@/api/types'
 
 const http = axios.create({ baseURL: '/', timeout: 20_000 })
 installServiceToken(http)
@@ -44,6 +45,8 @@ export interface HandlingTaskDto {
   task_id: string
   space_id: string
   stu_id: string
+  objective?: string
+  sla_seconds?: number
   assignee: string | null
   status: string
   version: number
@@ -58,6 +61,14 @@ export interface SpaceListDto {
 
 export interface SpaceDetailDto {
   space: HandlingSpaceDto
+  warning?: {
+    title: string
+    region_codes: string[]
+    risk_level: RiskLevel
+    generated_at: string
+    released_at: string | null
+    revoked_at: string | null
+  } | null
   tasks: HandlingTaskDto[]
   participants: string[]
   status_counts: Record<string, number>

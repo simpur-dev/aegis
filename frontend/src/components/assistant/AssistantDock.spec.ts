@@ -5,15 +5,17 @@
  * 会话内容用 stub 替掉：这里测的是"壳"，不是 Panel（Panel 的渲染由 `AssistantView.spec.ts` 覆盖）。
  */
 
-import { mount } from '@vue/test-utils'
+import { mount, RouterLinkStub } from '@vue/test-utils'
 import { beforeEach, describe, expect, it } from 'vitest'
 
 import AssistantDock from './AssistantDock.vue'
 
 const STUBS = {
+  RouterLink: RouterLinkStub,
   AssistantPanel: {
     name: 'AssistantPanel',
     props: ['mode'],
+    methods: { focusInput() {} },
     template: '<div class="panel-stub" :data-mode="mode" />',
   },
 }
@@ -84,6 +86,39 @@ describe('AssistantDock 的开合与容器契约', () => {
     await wrapper.vm.$nextTick()
 
     expect(wrapper.find('[data-testid="assistant-drawer"]').classes()).not.toContain('is-open')
+    wrapper.unmount()
+  })
+
+  it('取消触摸手势不误开侧栏，收起后恢复焦点并停止侧栏响应', async () => {
+    const wrapper = render()
+    const dock = wrapper.get('[data-testid="assistant-dock"]')
+    const drawer = wrapper.get('[data-testid="assistant-drawer"]')
+    await dock.trigger('pointerdown', { pointerId: 1, clientY: 400 })
+    await dock.trigger('pointercancel', { pointerId: 1 })
+    expect(drawer.attributes('inert')).toBeDefined()
+
+    await dock.trigger('keydown', { key: 'Enter' })
+    expect(drawer.attributes('inert')).toBeUndefined()
+    expect(wrapper.getComponent(RouterLinkStub).props('to')).toBe('/assistant')
+    const close = drawer.get('[aria-label="收起助手"]')
+    ;(close.element as HTMLButtonElement).focus()
+    await close.trigger('click')
+    await wrapper.vm.$nextTick()
+    expect(document.activeElement).toBe(dock.element)
+    expect(drawer.attributes('inert')).toBeDefined()
+    wrapper.unmount()
+  })
+
+  it('表单弹窗内按 Escape 会留在助手侧栏', async () => {
+    const wrapper = render()
+    await clickDock(wrapper)
+    const modal = document.createElement('div')
+    modal.setAttribute('role', 'dialog')
+    document.body.appendChild(modal)
+    modal.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    await wrapper.vm.$nextTick()
+    expect(wrapper.get('[data-testid="assistant-drawer"]').classes()).toContain('is-open')
+    modal.remove()
     wrapper.unmount()
   })
 

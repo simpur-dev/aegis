@@ -1,4 +1,4 @@
-import { flushPromises, mount } from '@vue/test-utils'
+import { enableAutoUnmount, flushPromises, mount, RouterLinkStub } from '@vue/test-utils'
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest'
 
 import type { ActionSpecDto, AssistantFrame, CapabilitiesDto } from '@/api/assistant'
@@ -14,7 +14,7 @@ vi.mock('@/api/assistant', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/api/assistant')>()
   return {
     ...actual,
-    assistantApi: { capabilities: vi.fn(), chat: vi.fn(), confirm: vi.fn(), cancelProposal: vi.fn() },
+    assistantApi: { capabilities: vi.fn(), chat: vi.fn(), confirm: vi.fn(), cancelProposal: vi.fn(), actionStatus: vi.fn() },
   }
 })
 
@@ -22,6 +22,10 @@ const mockedCapabilities = vi.mocked(assistantApi.capabilities)
 const mockedChat = vi.mocked(assistantApi.chat)
 const mockedConfirm = vi.mocked(assistantApi.confirm)
 const mockedCancel = vi.mocked(assistantApi.cancelProposal)
+const mockedStatus = vi.mocked(assistantApi.actionStatus)
+
+// 会话状态在多个容器之间共享，单测完成后亦须卸载面板和全局键盘监听器。
+enableAutoUnmount(afterEach)
 
 vi.mock('@/api/alerts', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/api/alerts')>()
@@ -57,6 +61,7 @@ async function* framesOf(frames: AssistantFrame[]): AsyncGenerator<AssistantFram
  * 与 `components/system/LegStatusPanel.spec.ts` 同一手法（不装整套组件库，也不测组件库自己）。
  */
 const STUBS = {
+  RouterLink: RouterLinkStub,
   'a-card': {
     name: 'ACard',
     props: ['title', 'loading', 'size'],
@@ -92,7 +97,11 @@ const STUBS = {
     emits: ['update:open'],
     template: '<div class="modal"><slot v-if="open" /></div>',
   },
-  ReportForm: { name: 'ReportForm', props: ['initialRegionCode', 'initialReporter'], template: '<div class="report-form" />' },
+  ReportForm: {
+    name: 'ReportForm',
+    props: ['initialRegionCode', 'initialReporter'],
+    template: `<div class="report-form"><slot name="receipt-actions" :chain="{ warning_id: 'wrn_abcdef12', trace_id: 'trc_0123456789abcdef' }" /></div>`,
+  },
 }
 
 function spec(overrides: Partial<ActionSpecDto> & { action: string; title: string }): ActionSpecDto {
@@ -153,6 +162,8 @@ beforeEach(() => {
   mockedCapabilities.mockReset()
   mockedChat.mockReset()
   mockedConfirm.mockReset()
+  mockedCancel.mockReset()
+  mockedStatus.mockReset()
   mockedListAlerts.mockReset()
   mockedListAlerts.mockResolvedValue({
     count: 2,
@@ -206,6 +217,19 @@ describe('建议条：点一下填进输入框，不代发', () => {
     await wrapper.find('[data-testid="action-drill.start"]').trigger('click')
     expect((wrapper.find('[data-testid="field-message"]').element as HTMLTextAreaElement).value).toBe('发起一次演练')
     expect(wrapper.text()).toContain('需确认')
+    expect(byTestid(wrapper, 'seat-note').text()).toContain('需值班长')
+    expect(byTestid(wrapper, 'send').attributes('disabled')).toBeDefined()
+    expect(mockedChat).not.toHaveBeenCalled()
+  })
+
+  it('历史灾情的示例优先采用已设置的有效区划', async () => {
+    const wrapper = await renderView(capabilities({
+      actions: [spec({ action: 'history.query', title: '历史灾情', example: '540121 近十年哪种灾害最多' })],
+    }))
+    await byTestid(wrapper, 'field-region').setValue('540321')
+    await byTestid(wrapper, 'action-history.query').trigger('click')
+    expect((byTestid(wrapper, 'field-message').element as HTMLTextAreaElement).value).toBe('540321 近十年哪种灾害最多')
+    expect(mockedChat).not.toHaveBeenCalled()
   })
 
   it('能力面没给示例句时这条禁用，点了不改输入框', async () => {
@@ -217,6 +241,185 @@ describe('建议条：点一下填进输入框，不代发', () => {
     expect(chip.attributes('disabled')).toBeDefined()
     await chip.trigger('click')
     expect((wrapper.find('[data-testid="field-message"]').element as HTMLTextAreaElement).value).toBe('')
+  })
+
+  it('全部指令支持按示例搜索和权限过滤，示例编号换成实际编号才可发送', async () => {
+    const wrapper = await renderView(capabilities({
+      actions: [
+        ...capabilities().actions,
+        spec({ action: 'chain.explain', title: '解释链路', example: '追踪 trc_0123456789abcdef 每段耗时' }),
+        spec({ action: 'task.list', title: '任务列表', example: '任务单元清单', domain: 'task' }),
+      ],
+    }))
+    expect(byTestid(wrapper, 'action-chain.explain').exists()).toBe(false)
+    await byTestid(wrapper, 'caps-disclosure').trigger('click')
+    expect(byTestid(wrapper, 'action-drill.start').exists()).toBe(true)
+    await byTestid(wrapper, 'caps-available').setValue(true)
+    expect(byTestid(wrapper, 'action-drill.start').exists()).toBe(false)
+    await byTestid(wrapper, 'caps-search').setValue('每段耗时')
+    expect(byTestid(wrapper, 'action-task.list').exists()).toBe(false)
+    await byTestid(wrapper, 'action-chain.explain').trigger('click')
+    await flushPromises()
+    const input = byTestid(wrapper, 'field-message')
+    const field = input.element as HTMLTextAreaElement
+    expect(field.value.slice(field.selectionStart, field.selectionEnd)).toBe('trc_0123456789abcdef')
+    expect(byTestid(wrapper, 'sample-id-note').text()).toContain('示例编号')
+    expect(byTestid(wrapper, 'send').attributes('disabled')).toBeDefined()
+    await input.trigger('keydown', { key: 'Enter' })
+    expect(mockedChat).not.toHaveBeenCalled()
+    await input.setValue('追踪 trc_bf4209fab32bda73 每段耗时')
+    expect(byTestid(wrapper, 'sample-id-note').exists()).toBe(false)
+    expect(byTestid(wrapper, 'send').attributes('disabled')).toBeUndefined()
+  })
+
+  it('搜索时选词回车不填入，唯一匹配的回车只填草稿，保留当前区划', async () => {
+    const wrapper = await renderView(capabilities({
+      actions: [
+        spec({ action: 'history.query', title: '历史灾情', example: '540121 近十年哪种灾害最多' }),
+        spec({ action: 'task.list', title: '任务列表', example: '任务单元清单', domain: 'task' }),
+      ],
+    }))
+    await byTestid(wrapper, 'field-region').setValue('540321')
+    await byTestid(wrapper, 'caps-disclosure').trigger('click')
+    const search = byTestid(wrapper, 'caps-search')
+    await search.setValue('540321')
+    await search.trigger('keydown', { key: 'Enter', isComposing: true })
+    const draft = byTestid(wrapper, 'field-message').element as HTMLTextAreaElement
+    expect(draft.value).toBe('')
+    await search.trigger('keydown', { key: 'Enter' })
+    expect(draft.value).toBe('540321 近十年哪种灾害最多')
+    expect(mockedChat).not.toHaveBeenCalled()
+  })
+
+  it('查询得到的真实记录可以直接接着解读，已填写的草稿由使用者决定是否替换', async () => {
+    const wrapper = await renderView()
+    mockedChat.mockReturnValue(framesOf([
+      { type: 'meta', session_id: 'sess_0001', llm_configured: false, actions: [] },
+      { type: 'result', action: 'warning.list', items: [{
+        warning_id: 'wrn_abcd1234', title_zh: '沟道预警', risk_level: 2,
+        generated_at: '2026-11-21T09:23:42Z', released_at: '2026-11-21T09:23:56Z',
+      }] },
+      { type: 'answer', text: '共 1 条预警' },
+    ]))
+    await sendMessage(wrapper, '最近发布了哪些预警')
+    expect(byTestid(wrapper, 'assistant-result').text()).toContain('发布于 2026-11-21 17:23:56')
+    const input = byTestid(wrapper, 'field-message')
+    await input.setValue('保留我的草稿')
+    await byTestid(wrapper, 'assistant-result').get('button[aria-label="解读 沟道预警"]').trigger('click')
+    expect((input.element as HTMLTextAreaElement).value).toBe('保留我的草稿')
+    await byTestid(wrapper, 'replace-draft').trigger('click')
+    expect((input.element as HTMLTextAreaElement).value).toBe('解释预警 wrn_abcd1234')
+    expect(mockedChat).toHaveBeenCalledTimes(1)
+  })
+
+  it('告警卡上的解读仅预填该预警，不发请求也不接手', async () => {
+    const wrapper = await renderView()
+    await byTestid(wrapper, 'alert-explain').trigger('click')
+    expect((byTestid(wrapper, 'field-message').element as HTMLTextAreaElement).value).toBe('解释预警 w_a1')
+    expect(mockedChat).not.toHaveBeenCalled()
+    expect(mockedConfirm).not.toHaveBeenCalled()
+  })
+
+  it('翻页后解读使用当前行的链路号和数据溯源地址', async () => {
+    const wrapper = await renderView()
+    mockedChat.mockReturnValue(framesOf([
+      { type: 'meta', session_id: 'sess_0001', llm_configured: false, actions: [] },
+      { type: 'result', action: 'chain.list', items: [1, 2, 3, 4].map(n => ({
+        trace_id: 'trc_' + String(n).padStart(16, '0'), ok: true, scope: n === 4 ? 'replay' : 'drill',
+      })) },
+      { type: 'answer', text: '共 4 条链路' },
+    ]))
+    await sendMessage(wrapper, '最近4条链路')
+    const result = byTestid(wrapper, 'assistant-result')
+    expect(result.findAll('li')).toHaveLength(3)
+    expect(result.text()).toContain('1–3 / 4')
+    await result.get('nav button:last-child').trigger('click')
+    expect(result.text()).toContain('历史回放')
+    expect(result.findComponent(RouterLinkStub).props('to')).toMatchObject({
+      path: '/data-processing', query: { trace: 'trc_0000000000000004' },
+    })
+    await result.get('li button').trigger('click')
+    expect((byTestid(wrapper, 'field-message').element as HTMLTextAreaElement).value).toBe('解释链路 trc_0000000000000004')
+    expect(mockedChat).toHaveBeenCalledTimes(1)
+  })
+
+  it('解读区分零耗时、未记录、失败和演练的送达通道，保留原文', async () => {
+    const wrapper = await renderView()
+    mockedChat.mockReturnValue(framesOf([
+      { type: 'meta', session_id: 'sess_0001', llm_configured: false, actions: [] },
+      {
+        type: 'result', action: 'warning.explain', warning_id: 'wrn_abcdef12', brief: '演练记录', facts: '定级依据原文', scope: 'drill',
+        hazard_type: 'debris_flow',
+        evidence: {
+          reviews: ['主研判与因子引擎结果不同'],
+          comparisons: [
+            { label: '10 分钟降雨', metric: 'rain_10min', station: 'RG-01', value: '60.460', op: '>=', threshold: '30.0' },
+          ],
+          stages: [
+            { name: '感知', mode: '智能体', agent: 'perceive.real01', note: '命中 2 条规则', ok: true, latency_ms: 0 },
+            { name: '执行', ok: false, latency_ms: null },
+          ],
+          receipts: [{ channel: 'sms', status: 'failed' }, { channel: 'beidou', status: 'delivered' }],
+        },
+      },
+      { type: 'answer', text: '定级依据原文' },
+    ]))
+    await sendMessage(wrapper, '解释预警 wrn_abcdef12')
+    const result = byTestid(wrapper, 'assistant-result')
+    expect(byTestid(wrapper, 'frame-answer').text()).toBe('演练记录')
+    for (const text of ['0 ms', '执行失败', '无读数', '演练回执', '短信失败', '北斗已送达']) expect(result.text()).toContain(text)
+    expect(result.get('details').text()).toContain('定级依据原文')
+    expect(result.get('.result__review').text()).toContain('主研判与因子引擎结果不同')
+    const rule = result.get('.comparisons li')
+    expect(rule.get('b').text()).toBe('60.460')
+    expect(rule.get('b + span').text()).toBe('≥ 30.0')
+    expect(rule.get('small').text()).toBe('RG-01')
+    const stage = result.get('.stage')
+    await stage.trigger('click')
+    expect(stage.attributes('aria-expanded')).toBe('true')
+    expect(result.get('.stage__detail').text()).toContain('命中 2 条规则')
+    await stage.trigger('click')
+    expect(stage.attributes('aria-expanded')).toBe('false')
+    await result.get('.result__foot button').trigger('click')
+    expect((byTestid(wrapper, 'field-message').element as HTMLTextAreaElement).value).toBe('泥石流处置预案是什么？')
+    expect(mockedChat).toHaveBeenCalledTimes(1)
+    const links = result.findAllComponents(RouterLinkStub)
+    expect(links[0].props('to')).toMatchObject({ path: '/warnings', query: { warning: 'wrn_abcdef12' } })
+    expect(links[1].props('to')).toMatchObject({ path: '/data-processing', query: { warning: 'wrn_abcdef12' } })
+  })
+
+  it('预案按步骤显示责任人、准确时限与案例来源，并标明没有触发处置', async () => {
+    const wrapper = await renderView()
+    const text = '泥石流处置要点\n1. 现场核查（现场巡查员，时限 600 秒）'
+    mockedChat.mockReturnValue(framesOf([
+      { type: 'meta', session_id: 'sess_0001', llm_configured: false, actions: [] },
+      { type: 'result', action: 'plan.ask', text,
+        steps: [{ objective: '现场核查', owner_role: 'field_inspector', sla_seconds: 600 }],
+        cases: [{ title: '沟道案例', case_id: 'case_1', source: 'in_memory', required_prerequisites: ['已有台账'] }],
+      },
+      { type: 'answer', text },
+    ]))
+    await sendMessage(wrapper, '那该怎么办')
+    expect(byTestid(wrapper, 'frame-answer').text()).toContain('预案参考，未执行')
+    const result = byTestid(wrapper, 'assistant-result')
+    for (const word of ['现场核查', '现场巡查员', '10 分钟', '沟道案例', '内存案例库', '已有台账']) expect(result.text()).toContain(word)
+    expect(mockedConfirm).not.toHaveBeenCalled()
+  })
+
+  it('无实测站点时仅给出历史代理点及其来源', async () => {
+    const wrapper = await renderView()
+    mockedChat.mockReturnValue(framesOf([
+      { type: 'meta', session_id: 'sess_0001', llm_configured: false, actions: [] },
+      { type: 'result', action: 'station.list', items: [], references: [{ record_id: 'PR-540121', region_code: '540121' }] },
+      { type: 'answer', text: '未查到已登记的监测站。' },
+    ]))
+    await sendMessage(wrapper, '查询站点台账')
+    const result = byTestid(wrapper, 'assistant-result')
+    expect(result.text()).toContain('历史代理点')
+    expect(result.text()).not.toContain('已定位')
+    expect(result.findComponent(RouterLinkStub).props('to')).toMatchObject({
+      path: '/data-processing', query: { dataset: 'stations', panel: 'source' },
+    })
   })
 
   it('填进去的句子随后能发出去（点芯片与发送是两步，不是一步）', async () => {
@@ -236,12 +439,17 @@ describe('能力面：读不到与没配置都不许显示成正常', () => {
     expect(wrapper.find('[data-testid="banner-no-llm"]').exists()).toBe(false)
   })
 
-  it('能力面失败时显示"读不到"，不显示"一切正常"', async () => {
+  it('指令读取失败时展示真实错误并支持重试', async () => {
     const wrapper = await renderView(null)
-    expect(byTestid(wrapper, 'caps-state').text()).toBe('读不到能力面')
-    expect(byTestid(wrapper, 'banner-caps-error').text()).toContain('读不到能力面')
+    expect(byTestid(wrapper, 'caps-state').text()).toBe('连接异常')
+    expect(byTestid(wrapper, 'banner-caps-error').text()).toContain('无法获取助手指令')
     expect(byTestid(wrapper, 'banner-caps-error').text()).toContain('connect ECONNREFUSED')
     expect(wrapper.find('[data-testid="banner-no-llm"]').exists()).toBe(false)
+    mockedCapabilities.mockResolvedValue(capabilities())
+    await byTestid(wrapper, 'caps-retry').trigger('click')
+    await flushPromises()
+    expect(byTestid(wrapper, 'banner-caps-error').exists()).toBe(false)
+    expect(byTestid(wrapper, 'caps-state').text()).toBe('模型已配置')
   })
 
   it('503（腿没装配）与 404（出口未启用）是两句话', async () => {
@@ -253,7 +461,7 @@ describe('能力面：读不到与没配置都不许显示成正常', () => {
     mockedCapabilities.mockRejectedValue(new AssistantApiError(404, 'Not Found', { detail: 'Not Found' }))
     const disabled = mount(AssistantView, { global: { stubs: STUBS } })
     await flushPromises()
-    expect(byTestid(disabled, 'banner-caps-error').text()).toContain('路由整段没挂载')
+    expect(byTestid(disabled, 'banner-caps-error').text()).toContain('未启用智能助手（404）')
     expect(byTestid(disabled, 'banner-caps-error').text()).not.toContain('E_ASSISTANT_UNAVAILABLE')
   })
 
@@ -434,6 +642,44 @@ describe('对话：每一帧都留在时间线上', () => {
     await sendMessage(wrapper, '查预警')
     expect(byTestid(wrapper, 'frame-error').text()).toContain('SSE 帧不是合法 JSON')
   })
+
+  it('回显的同文回复与错误只展示一次，问题可以重新编辑', async () => {
+    const wrapper = await renderView()
+    mockedChat.mockReturnValue(framesOf([
+      { type: 'meta', session_id: 'session1', llm_configured: true, actions: [] },
+      { type: 'error', message: '暂时无法完成查询' },
+      { type: 'answer', text: '暂时无法完成查询' },
+    ]))
+    await sendMessage(wrapper, '最近有新预警吗')
+    expect(byTestid(wrapper, 'frame-error').text()).toContain('暂时无法完成查询')
+    expect(byTestid(wrapper, 'frame-answer').exists()).toBe(false)
+    const input = byTestid(wrapper, 'field-message')
+    await input.setValue('')
+    await byTestid(wrapper, 'reuse-question').trigger('click')
+    expect((input.element as HTMLTextAreaElement).value).toBe('最近有新预警吗')
+    expect(mockedChat).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['摘要', '', '  ', undefined, 0])('有有效摘要时优先展示，复制保留完整回复（%s）', async (brief) => {
+    const wrapper = await renderView()
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    const previous = Object.getOwnPropertyDescriptor(navigator, 'clipboard')
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } })
+    try {
+      mockedChat.mockReturnValue(framesOf([
+        { type: 'meta', session_id: 'session1', llm_configured: true, actions: [] },
+        { type: 'result', action: 'warning.explain', brief },
+        { type: 'answer', text: '本次查询没有结果。' },
+      ]))
+      await sendMessage(wrapper, '查询区域预警')
+      expect(byTestid(wrapper, 'frame-answer').text()).toBe(brief === '摘要' ? '摘要' : '本次查询没有结果。')
+      await byTestid(wrapper, 'copy-answer').trigger('click')
+      expect(writeText).toHaveBeenCalledWith('本次查询没有结果。')
+    } finally {
+      if (previous) Object.defineProperty(navigator, 'clipboard', previous)
+      else Reflect.deleteProperty(navigator, 'clipboard')
+    }
+  })
 })
 
 describe('待确认动作：确认与取消均以后台回执为准', () => {
@@ -490,6 +736,7 @@ describe('待确认动作：确认与取消均以后台回执为准', () => {
       action: 'report.submit',
       result: {
         report: {
+          note: '用户提及另一条预警 wrn_aaaaaa 和链路 trc_1234567890abcdef',
           trace_id: 'trc_0123456789abcdef',
           warning: { warning_id: 'wrn_fedcba9876543210' },
           review: { instance_id: 'wfi_abcdef012345' },
@@ -502,6 +749,11 @@ describe('待确认动作：确认与取消均以后台回执为准', () => {
     expect(decision).toContain('trc_0123456789abcdef')
     expect(decision).toContain('wrn_fedcba9876543210')
     expect(decision).toContain('wfi_abcdef012345')
+    expect(decision).not.toContain('wrn_aaaaaa')
+    await byTestid(wrapper, 'decision').get('button').trigger('click')
+    expect((byTestid(wrapper, 'field-message').element as HTMLTextAreaElement).value).toBe('解释链路 trc_0123456789abcdef')
+    expect(mockedConfirm).toHaveBeenCalledTimes(1)
+    expect(mockedChat).toHaveBeenCalledTimes(1)
   })
 
   it('后端没回号时明说没回，而不是只写"已执行"', async () => {
@@ -509,7 +761,7 @@ describe('待确认动作：确认与取消均以后台回执为准', () => {
     mockedConfirm.mockResolvedValue({ status: 'executed', action_id: 'act_abc123', action: 'drill.start', result: {} })
     await wrapper.find('[data-testid="confirm-act_abc123"]').trigger('click')
     await flushPromises()
-    expect(byTestid(wrapper, 'decision').text()).toContain('没回可跟进的号')
+    expect(byTestid(wrapper, 'decision').text()).toContain('回执没有关联编号')
   })
 
   it.each([
@@ -576,9 +828,60 @@ describe('待确认动作：确认与取消均以后台回执为准', () => {
     expect(byTestid(wrapper, 'decision').text()).toContain('确认请求失败')
     expect(byTestid(wrapper, 'confirm-act_abc123').attributes('disabled')).toBeUndefined()
   })
+
+  it('确认回执丢失时只读核对状态，核对也失败时禁止重新提交', async () => {
+    const wrapper = await renderWithProposal()
+    mockedConfirm.mockRejectedValue(new AssistantApiError(0, '网络连接中断'))
+    mockedStatus.mockRejectedValueOnce(new Error('暂时不可达'))
+    await byTestid(wrapper, 'confirm-act_abc123').trigger('click')
+    await flushPromises()
+    expect(mockedStatus).toHaveBeenCalledWith('act_abc123')
+    expect(byTestid(wrapper, 'decision').text()).toContain('无法核对')
+    expect(byTestid(wrapper, 'confirm-act_abc123').attributes('disabled')).toBeDefined()
+    mockedStatus.mockResolvedValueOnce({
+      action_id: 'act_abc123', action: 'report.submit', operator_id: 'duty01', status: 'executed',
+      result: { trace_id: 'trc_abcd1234' }, resolved_args: {}, impact_scope: {}, error: null,
+      expires_at: null, created_at: null, updated_at: null,
+    })
+    await byTestid(wrapper, 'recheck-act_abc123').trigger('click')
+    await flushPromises()
+    expect(byTestid(wrapper, 'decision').text()).toContain('trc_abcd1234')
+    expect(mockedConfirm).toHaveBeenCalledTimes(1)
+    expect(mockedStatus).toHaveBeenCalledTimes(2)
+  })
+
+  it('仍有待确认提案时先提示，再按确认开始新对话，不取消提案也不丢草稿', async () => {
+    const wrapper = await renderWithProposal()
+    const input = byTestid(wrapper, 'field-message')
+    await input.setValue('下一条还未发')
+    await byTestid(wrapper, 'new-conversation').trigger('click')
+    expect(wrapper.text()).toContain('不会自动取消')
+    expect(byTestid(wrapper, 'proposal-act_abc123').exists()).toBe(true)
+    await byTestid(wrapper, 'confirm-reset').trigger('click')
+    expect(byTestid(wrapper, 'proposal-act_abc123').exists()).toBe(false)
+    expect(byTestid(wrapper, 'session-id').exists()).toBe(false)
+    expect((input.element as HTMLTextAreaElement).value).toBe('下一条还未发')
+    expect(mockedCancel).not.toHaveBeenCalled()
+    mockedChat.mockReturnValue(framesOf([{ type: 'meta', session_id: 'sess_0002', llm_configured: false, actions: [] }]))
+    await byTestid(wrapper, 'send').trigger('click')
+    expect(mockedChat.mock.calls[1]?.[0]?.session_id).toBeUndefined()
+  })
 })
 
 describe('人工上报入口（B5）在助手页也够得着', () => {
+  it('回执里的预警可带回提问框，保留已有草稿且不代发', async () => {
+    const wrapper = await renderView()
+    const draft = byTestid(wrapper, 'field-message')
+    await draft.setValue('未写完的记录')
+    await byTestid(wrapper, 'open-report').trigger('click')
+    await byTestid(wrapper, 'report-ask-warning').trigger('click')
+    expect(wrapper.find('.report-form').exists()).toBe(false)
+    expect((draft.element as HTMLTextAreaElement).value).toBe('未写完的记录')
+    await byTestid(wrapper, 'replace-draft').trigger('click')
+    expect((draft.element as HTMLTextAreaElement).value).toBe('解释预警 wrn_abcdef12')
+    expect(mockedChat).not.toHaveBeenCalled()
+  })
+
   it('点「人工上报」打开表单，并把区划与名义带过去', async () => {
     const wrapper = await renderView()
     await wrapper.find('[data-testid="field-region"]').setValue('540121')
@@ -727,6 +1030,7 @@ describe('流式进行中的停止与草稿保护', () => {
     await flushPromises()
 
     const signal = mockedChat.mock.calls[0]?.[1]?.signal
+    expect(byTestid(wrapper, 'pending-question').text()).toBe('把这一轮停掉')
     expect(signal).toBeInstanceOf(AbortSignal)
     expect(signal?.aborted).toBe(false)
 
@@ -904,10 +1208,17 @@ describe('值班台：左会话全高、右栏竖排互补拉杆', () => {
     expect(isHidden('alert-stack')).toBe(false)
     expect(isHidden('handling-bar')).toBe(true)
 
-    // 换开另一块：前一块收起，仍只有一块占空间
+    await byTestid(wrapper, 'return-to-chat').trigger('click')
+    await byTestid(wrapper, 'field-message').setValue('留在输入框里的草稿')
+    // 窄屏任务将空间留给正文，回到对话可接着编辑。
     await wrapper.find('[data-testid="dock-toggle-handling"]').trigger('click')
     expect(isHidden('alert-stack')).toBe(true)
     expect(isHidden('handling-bar')).toBe(false)
+    expect(isHidden('assistant-composer')).toBe(true)
+    await byTestid(wrapper, 'return-to-chat').trigger('click')
+    expect(isHidden('assistant-composer')).toBe(false)
+    expect((byTestid(wrapper, 'field-message').element as HTMLTextAreaElement).value).toBe('留在输入框里的草稿')
+    await wrapper.find('[data-testid="dock-toggle-handling"]').trigger('click')
 
     // Esc 只收展开层（capture 拦截），问答框仍在
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))

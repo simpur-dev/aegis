@@ -33,6 +33,37 @@ const settle = async (page: Page): Promise<void> => {
 const READY = '.page-head, [data-testid="editor-header"]'
 const immersivePath = (path: string): boolean => path === '/workflow'
 
+for (const [width, height] of [[1440, 900], [390, 844], [320, 640]] as const) {
+  test(`助手会话 @${width} 恢复到最新问题，展开阶段说明不挤出对话区`, async ({ page }) => {
+    await page.setViewportSize({ width, height })
+    // 固定已有会话，不依赖本地预警台账，也不提交处置请求。
+    await page.addInitScript(() => {
+      const session_id = 'as_layout'
+      const meta = { type: 'meta', session_id, actions: [], llm_configured: false }
+      const done = { type: 'done', session_id, rejected_count: 0, latency_ms: 20 }
+      const stages = ['感知', '研判', '计划', '执行', '反馈'].map(name => ({
+        name, ok: true, mode: '智能体', latency_ms: 10, note: '已核对两项规则，保留原始记录。',
+      }))
+      sessionStorage.setItem('aegis.assistant.session.v1', JSON.stringify({
+        seat: '', session_id, sent_texts: ['第一轮', '解释第二条'],
+        frames: [
+          meta, { type: 'answer', text: '往期记录\n'.repeat(36) }, done,
+          meta, { type: 'result', action: 'warning.explain', scope: 'drill', evidence: { stages }, facts: '完整记录' },
+          { type: 'answer', text: '演练预警' }, done,
+        ],
+      }))
+    })
+    await page.goto('/assistant')
+    await expect(page.getByTestId('frame-answer').last()).toBeInViewport()
+    const timeline = page.getByTestId('timeline')
+    await expect.poll(() => timeline.evaluate(el => el.scrollTop)).toBeGreaterThan(0)
+    const heightBefore = await timeline.evaluate(el => el.clientHeight)
+    await timeline.getByRole('button', { name: /研判/ }).click()
+    await expect(timeline.locator('.stage__detail')).toBeInViewport({ ratio: 1 })
+    expect(await timeline.evaluate(el => el.clientHeight)).toBe(heightBefore)
+  })
+}
+
 /**
  * 全部可达页面（2026-10-17 信息架构收并后）：侧栏只挂 5 个一级入口
  * （值班主线 4 + 系统 1），但旧入口 /warnings /simulation /assistant 仍可访问
@@ -49,6 +80,52 @@ const PAGES: Array<[string, string]> = [
   ['assistant', '/assistant'],
 ]
 const WIDTHS = [1440, 1280, 1200, 1100, 1000, 900]
+
+for (const [width, height] of [[320, 640], [390, 844]]) {
+  test(`手机值班首屏与待办焦点 @${width}`, async ({ page }) => {
+    await page.setViewportSize({ width, height })
+    const requests: string[] = []
+    page.on('request', request => requests.push(new URL(request.url()).pathname))
+    const asOf = '2026-11-30T10:00:00Z'
+    const empty = { field: 0, drill: 0, replay: 0, unverified: 0 }
+    const section = (data: object) => ({ status: 'ready', as_of: asOf, data })
+    await page.route('**/api/v1/overview', route => route.fulfill({ json: {
+      scope: { region_code: null, metric: null, risk_window: 20 }, generated_at: asOf,
+      alerts: section({ urgent_count: 10, urgent_drill_count: 10, source_counts: { ...empty, drill: 10 } }),
+      workflows: section({ waiting_count: 0, source_counts: empty }),
+      risk: section({ items: [], field_regions_assessed: 0 }), warnings: section({ items: [] }),
+      monitor: section({ stations: [], readings: [], metrics: [], unlocated_count: 0 }),
+    } }))
+    await page.route('**/api/v1/overview/inbox?*', route => route.fulfill({ json: section({
+      total: 10, items: Array.from({ length: 5 }, (_, i) => ({
+        id: `wrn_${i}`, title: '监测区域泥石流演练预警', status: 'raised', created_at: asOf,
+        source: 'drill', level: 1, region_code: '540121',
+      })),
+    }) }))
+    await page.goto('/dashboard')
+    const trigger = page.getByTestId('inbox-alerts-drill')
+    await expect(trigger).toHaveAccessibleName('演练 · 红橙告警待确认，10 条')
+    await expect(page.getByTestId('alert-banner')).toHaveAccessibleName('现场 · 红橙告警待确认，0 条')
+    const openMap = await page.getByRole('button', { name: '打开交互地图' }).boundingBox()
+    const nav = await page.getByTestId('mobile-nav').boundingBox()
+    expect(openMap!.y + openMap!.height).toBeLessThanOrEqual(nav!.y)
+    expect(requests).not.toContain('/api/v1/overview/inbox')
+    await trigger.press('Enter')
+    await expect(page.locator('.inbox-rows li')).toHaveCount(5)
+    await page.getByRole('button', { name: '收起待办明细' }).press('Escape')
+    await expect(trigger).toBeFocused()
+    await expect(page.locator('.overview-map__viewport .map-shell')).toHaveCount(0)
+    expect(requests).not.toContain('/api/v1/telemetry')
+    const openMonitor = page.getByRole('button', { name: '展开监测' })
+    const telemetry = page.waitForRequest(request => new URL(request.url()).pathname === '/api/v1/telemetry')
+    await openMonitor.press('Enter')
+    expect(new URL((await telemetry).url()).searchParams.get('field_only')).toEqual('true')
+    await expect(page.getByRole('heading', { name: '现场监测' })).toHaveCount(1)
+    await page.getByRole('button', { name: '收起监测' }).press('Enter')
+    await expect(openMonitor).toBeFocused()
+    expect(await page.locator('.main-content').evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
+  })
+}
 
 /** 对比度豁免：这些位置的字按 antd/交互语义本就该是"非正文"色，不是内容读不到。 */
 const CONTRAST_ALLOW = [
@@ -756,7 +833,7 @@ test.describe('空数据态不变量 @1440', () => {
         expect(empty.inCard, `${name} 同一屏并排着两种空态习语（芯片块 + ${empty.inCard} 处 antd 居中空态）`).toBe(0)
       }
       if (name === 'dashboard') {
-        await expect(page.locator('#risk-map').getByRole('link', { name: '全屏查看' })).toHaveAttribute('href', '/map?view=tibet')
+        await expect(page.locator('#risk-map').getByRole('link', { name: '全屏查看' })).toHaveAttribute('href', '/map?view=tibet&basemap=amap&style=satellite')
         await page.getByRole('button', { name: '展开监测' }).click()
         await expect(page.locator('#monitor').getByRole('link', { name: '查看数据摄取批次' })).toBeVisible()
       }
@@ -2739,9 +2816,8 @@ test.describe('减动效与动画中的可读性 @1440', () => {
  * `0.6s`＝时间线那一笔**一次性描线**（不是状态反馈，慢才读得出"在长"）。
  * 判据读的是计算样式，所以"库内部的默认时长没被 token 压住"这种漂移也抓得到。
  */
-const MOTION_ALLOW = ['0.1s', '0.15s', '0.2s', '0.6s']
-
 const scanDurations = (): { strays: string[]; tally: Record<string, number> } => {
+  const MOTION_ALLOW = ['0.1s', '0.15s', '0.2s', '0.6s']
   const pathOf = (el: Element): string => {
     const cls = el.classList
     return el.tagName.toLowerCase() + (cls.length ? '.' + [...cls].slice(0, 2).join('.') : '')
@@ -2756,9 +2832,7 @@ const scanDurations = (): { strays: string[]; tally: Record<string, number> } =>
       if (d === '0s') continue
       tally[d] = (tally[d] ?? 0) + 1
     }
-    /* 这份名单与上面的 `MOTION_ALLOW` 是**故意重复**的：`page.evaluate` 只序列化函数本身，
-       引用不到模块作用域的常量（引用了就是运行时 undefined）。改一处要改两处。 */
-    const bad = durations.filter((d) => d !== '0s' && !['0.1s', '0.15s', '0.2s', '0.6s'].includes(d))
+    const bad = durations.filter((d) => d !== '0s' && !MOTION_ALLOW.includes(d))
     if (bad.length > 0) strays.push(`${pathOf(el)} → ${bad.join('/')}`)
   }
   return { strays, tally }

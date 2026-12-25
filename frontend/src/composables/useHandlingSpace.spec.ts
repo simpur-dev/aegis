@@ -31,10 +31,12 @@ vi.mock('@/api/spaces', () => ({
     transfer: (...args: unknown[]) => transferMock(...args),
   },
   SpaceApiError: class extends Error {
-    status: number
-    constructor(status: number, message: string) {
+    readonly status: number
+    readonly code: string
+    constructor(status: number, message: string, data?: { detail?: { code?: string } }) {
       super(message)
       this.status = status
+      this.code = data?.detail?.code ?? ''
     }
   },
 }))
@@ -137,6 +139,48 @@ describe('useHandlingSpace', () => {
     expect(space.persistent.value).toBe(true)
   })
 
+  it('列表之外的空间可按预警读取，对账后仍保留原选择', async () => {
+    listMock.mockResolvedValue({ count: 1, items: [summary(SPACE_A)], persistent: true })
+    detailMock.mockImplementation(async (id: string) => detailOf(
+      id === SPACE_B ? [task(STU_B, { space_id: SPACE_B, objective: '核对旧记录' })] : [],
+      { space: summary(id), persistent: true },
+    ))
+    const space = await fresh()
+    space.refresh()
+    space.selectWarning(SPACE_B)
+    await vi.waitFor(() => expect(space.tasks.value[0]?.stu_id).toBe(STU_B))
+    await vi.waitFor(() => expect(space.syncing.value).toBe(false))
+    expect(space.spaces.value.map(row => row.space_id)).toEqual([SPACE_B, SPACE_A])
+    expect(space.currentSpaceId.value).toBe(SPACE_B)
+    space.refresh()
+    await vi.waitFor(() => expect(space.syncing.value).toBe(false))
+    expect(space.currentSpaceId.value).toBe(SPACE_B)
+    expect(space.tasks.value[0]?.objective).toBe('核对旧记录')
+    space.showRecent()
+    await vi.waitFor(() => expect(space.detail.value?.space.space_id).toBe(SPACE_A))
+    expect(space.spaces.value.map(row => row.space_id)).toEqual([SPACE_A])
+  })
+
+  it('区分无处置空间与接口异常，旧请求的错误不覆盖当前预警', async () => {
+    const { SpaceApiError } = await import('@/api/spaces')
+    let expire!: (error: unknown) => void
+    detailMock.mockReturnValueOnce(new Promise((_, reject) => { expire = reject }))
+      .mockRejectedValueOnce(new SpaceApiError(404, '没有空间', { detail: { code: 'E_TARGET_NOT_FOUND' } }))
+      .mockRejectedValueOnce(new SpaceApiError(503, '台账暂不可用'))
+    const space = await fresh()
+    space.selectWarning(SPACE_A)
+    expect(space.detailLoading.value).toBe(true)
+    space.selectWarning(SPACE_B)
+    await vi.waitFor(() => expect(space.missing.value).toBe(true))
+    expire(new SpaceApiError(503, '上一条失败'))
+    await Promise.resolve()
+    expect(space.currentSpaceId.value).toBe(SPACE_B)
+    expect(space.error.value).toBe('')
+    space.selectWarning(SPACE_B)
+    await vi.waitFor(() => expect(space.error.value).toBe('台账暂不可用'))
+    expect(space.missing.value).toBe(false)
+  })
+
   it('只认 handling.task.changed，且旧版本帧不把界面改回去', async () => {
     detailMock.mockResolvedValue(detailOf([task(STU_A, { version: 1 })]))
     const space = await fresh()
@@ -169,6 +213,42 @@ describe('useHandlingSpace', () => {
     events.value = [taskEvent(SPACE_B, task(STU_B, { space_id: SPACE_B }))] as never
     await vi.advanceTimersByTimeAsync(450)
     expect(listMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('切预警时立即隐藏上一条任务，迟到的认领结果不能写到另一处置空间', async () => {
+    let finish!: (v: { task: HandlingTaskDto }) => void
+    claimMock.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    detailMock.mockResolvedValueOnce(detailOf([task(STU_A)]))
+      .mockResolvedValueOnce(detailOf([task(STU_B, { space_id: SPACE_B })], { space: summary(SPACE_B) }))
+    const space = await fresh()
+    space.select(SPACE_A)
+    await vi.waitFor(() => expect(space.tasks.value).toHaveLength(1))
+    const old = space.tasks.value[0]!
+    const pending = space.claim(old)
+    space.select(SPACE_B)
+    expect(space.tasks.value).toHaveLength(0)
+    await vi.waitFor(() => expect(space.tasks.value[0]?.task_id).toBe(STU_B))
+    finish({ task: task(STU_A, { status: 'claimed', version: 2 }) })
+    await pending
+    expect(space.tasks.value.map(row => row.task_id)).toEqual([STU_B])
+    expect(await space.claim(old)).toContain('预警已切换')
+    expect(claimMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('同一预警对账途中收到更新版本，刷新后保留新状态并补齐任务描述', async () => {
+    let finish!: (v: SpaceDetailDto) => void
+    detailMock.mockResolvedValueOnce(detailOf([task(STU_A)]))
+      .mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    const space = await fresh()
+    space.select(SPACE_A)
+    await vi.waitFor(() => expect(space.tasks.value).toHaveLength(1))
+    space.select(SPACE_A)
+    const events = ref([taskEvent(SPACE_A, task(STU_A, { version: 2, status: 'claimed' }))])
+    space.attachStream({ events: events as never, connected: ref(true) as never })
+    finish(detailOf([task(STU_A, { objective: '确认现场状态' })]))
+    await vi.waitFor(() => expect(space.tasks.value[0]?.objective).toBe('确认现场状态'))
+    expect(space.tasks.value[0]?.version).toBe(2)
+    expect(space.statusCounts.value).toEqual({ claimed: 1 })
   })
 
   it('409 说"已被他人处置"并重新对账，不拿旧视图覆盖', async () => {

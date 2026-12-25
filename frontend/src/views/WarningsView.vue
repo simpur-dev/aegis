@@ -611,6 +611,7 @@ function onDrawerVisible(visible: boolean): void {
 .warnings-handling h1 { margin: 0; font-size: var(--aeg-font-xl); }
 .warnings-handling__links { display: flex; gap: 14px; }
 .warnings-handling__panes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; align-items: start; }
+.warnings-handling__panes :deep(.handling__tasks) { max-height: none; overflow: visible; }
 .warnings-handling-link { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
 @media (max-width: 720px) { .warnings-handling__panes { grid-template-columns: minmax(0, 1fr); } }
 .warnings-page {

@@ -11,6 +11,7 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import HandlingBar from '@/components/assistant/HandlingBar.vue'
+import { setOperatorSeat } from '@/api/operatorSeat'
 import { resetHandlingSpace } from '@/composables/useHandlingSpace'
 import type { HandlingTaskDto, SpaceDetailDto, SpaceSummaryDto } from '@/api/spaces'
 
@@ -90,6 +91,7 @@ function byTestid(wrapper: ReturnType<typeof mount>, id: string) {
 
 describe('HandlingBar', () => {
   beforeEach(() => {
+    setOperatorSeat('')
     listMock.mockReset().mockResolvedValue({ count: 0, items: [], persistent: false })
     detailMock.mockReset().mockRejectedValue(new Error('no space selected'))
     claimMock.mockReset()
@@ -105,9 +107,32 @@ describe('HandlingBar', () => {
     expect(wrapper.find('[data-testid="space-tasks"]').exists()).toBe(false)
   })
 
+  it('有预警编号时直接读取历史空间，已关闭的空间只展示任务记录', async () => {
+    listMock.mockResolvedValue({ count: 0, items: [], persistent: true })
+    detailMock.mockResolvedValue(detailOf([task(STU_A, { objective: '核对历史监测记录' })], {
+      space: summary(SPACE_A, { status: 'closed' }),
+      persistent: true,
+      warning: {
+        title: '归档沟道预警', region_codes: ['540121'], risk_level: 2,
+        generated_at: '2026-11-21T09:23:42Z', released_at: '2026-11-21T09:23:56Z', revoked_at: null,
+      },
+    }))
+    const wrapper = mount(HandlingBar, { props: { warningId: SPACE_A } })
+    await flushPromises()
+    expect(detailMock).toHaveBeenCalledWith(SPACE_A)
+    expect(byTestid(wrapper, 'space-facts').text()).toContain('已关闭')
+    expect(byTestid(wrapper, 'space-warning-context').text()).toContain('归档沟道预警')
+    expect(byTestid(wrapper, 'space-warning-context').text()).toContain('区划 540121')
+    expect(byTestid(wrapper, 'space-warning-context').text()).toContain('发布 2026-11-21 17:23:56')
+    expect(byTestid(wrapper, 'space-task').text()).toContain('核对历史监测记录')
+    for (const id of ['task-claim', 'task-ack', 'task-transfer']) {
+      expect(wrapper.find(`[data-testid="${id}"]`).exists()).toBe(false)
+    }
+  })
+
   it('任务按状态给按钮：认领后本地就位，回执按钮出现', async () => {
     listMock.mockResolvedValue({ count: 1, items: [summary(SPACE_A, { tasks_total: 1, tasks_open: 1 })], persistent: false })
-    detailMock.mockResolvedValue(detailOf([task(STU_A), task(STU_B, { status: 'closed' })]))
+    detailMock.mockResolvedValue(detailOf([task(STU_A, { objective: '核验监测记录' }), task(STU_B, { status: 'closed' })]))
     claimMock.mockResolvedValue({ task: task(STU_A, { status: 'claimed', assignee: 'duty-01', version: 2 }), space_id: SPACE_A })
 
     const wrapper = mount(HandlingBar)
@@ -119,14 +144,30 @@ describe('HandlingBar', () => {
     expect(closedRow.find('[data-testid="task-transfer"]').exists()).toBe(false)
 
     await byTestid(wrapper, 'task-claim').trigger('click')
+    expect(wrapper.emitted('request-seat')).toHaveLength(1)
+    expect(claimMock).not.toHaveBeenCalled()
+    setOperatorSeat('duty-01')
+    await byTestid(wrapper, 'task-claim').trigger('click')
     await flushPromises()
     expect(claimMock).toHaveBeenCalledWith(SPACE_A, STU_A, 1)
     await flushPromises()
     expect(wrapper.findAll('[data-testid="space-task"]')[0]!.text()).toContain('已认领')
+    expect(wrapper.findAll('[data-testid="space-task"]')[0]!.text()).toContain('核验监测记录')
     expect(wrapper.findAll('[data-testid="space-task"]')[0]!.find('[data-testid="task-ack"]').exists()).toBe(true)
   })
 
+  it('当前值班员没有移交权限时只显示能操作的认领按钮', async () => {
+    setOperatorSeat('duty-01')
+    listMock.mockResolvedValue({ count: 1, items: [summary(SPACE_A)], persistent: true })
+    detailMock.mockResolvedValue(detailOf([task(STU_A)]))
+    const wrapper = mount(HandlingBar, { props: { canTransfer: false } })
+    await flushPromises()
+    expect(byTestid(wrapper, 'task-claim').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="task-transfer"]').exists()).toBe(false)
+  })
+
   it('移交要填受理席位；不填就地拦下', async () => {
+    setOperatorSeat('lead-01')
     listMock.mockResolvedValue({ count: 1, items: [summary(SPACE_A, { tasks_total: 1, tasks_open: 1 })], persistent: false })
     detailMock.mockResolvedValue(detailOf([task(STU_A)]))
     const wrapper = mount(HandlingBar)

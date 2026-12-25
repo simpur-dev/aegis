@@ -11,7 +11,7 @@
  * 演练卡（drill=true）走同一分级呈现，但绝不触发升级——升级在后端就排除了演练。
  */
 
-import { computed, ref, watch, type Ref } from 'vue'
+import { computed, ref, triggerRef, watch, type Ref } from 'vue'
 
 import { AlertApiError, alertApi, type AlertDto } from '@/api/alerts'
 import { notificationApi, type NotificationDto } from '@/api/notifications'
@@ -47,6 +47,15 @@ function isOpen(card: AlertDto): boolean {
 function snoozeActive(card: AlertDto): boolean {
   return card.snooze_until !== null && Date.parse(card.snooze_until) > Date.now()
 }
+
+// 到点即恢复角标和紧急列表，不依赖下次事件推送。只保留距离最近的一个计时器。
+watch(() => cards.value.map(card => card.snooze_until), (times, _, onCleanup) => {
+  const now = Date.now()
+  const deadlines = times.flatMap(time => time ? [Date.parse(time)] : []).filter(time => time > now)
+  if (!deadlines.length) return
+  const timer = window.setTimeout(() => triggerRef(cards), Math.min(Math.min(...deadlines) - now, 2_147_483_647))
+  onCleanup(() => window.clearTimeout(timer))
+})
 
 const urgentCards = computed(() => cards.value.filter(
   (card) => isOpen(card) && card.status !== 'acked' && card.level <= 2 && !snoozeActive(card),
@@ -171,9 +180,11 @@ function onEvents(events: StreamEvent[]): void {
 
 /** 处置动作的统一出口：失败返回一句可读原因，成功返回空串并就地更新卡片。 */
 async function runAction(card: AlertDto, run: (alertId: string) => Promise<AlertDto>): Promise<string> {
+  const seat = operatorSeat.value
   let alertId = card.alert_id
   if (!alertId) {
     await sync()
+    if (operatorSeat.value !== seat) return '值班席位已切换，请重新核对告警。'
     alertId = cards.value.find((row) => row.warning_id === card.warning_id)?.alert_id ?? ''
   }
   if (!alertId) return '告警尚未落账，稍后再试'
@@ -184,7 +195,7 @@ async function runAction(card: AlertDto, run: (alertId: string) => Promise<Alert
     return ''
   } catch (error) {
     if (error instanceof AlertApiError) {
-      if (error.code === 'E_OPERATOR_REQUIRED') return '请先在在案告警面板确认值班席位。'
+      if (error.code === 'E_OPERATOR_REQUIRED') return '请先在告警面板确认值班席位。'
       if (error.status === 403) return error.message || '当前席位没有这个处置权限'
       if (error.status === 409) return '这条告警已被处置，刷新后以台账为准'
       if (error.status === 404) return '告警不存在或台账形态不可用'

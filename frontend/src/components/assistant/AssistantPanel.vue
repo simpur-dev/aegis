@@ -1,31 +1,20 @@
 <script setup lang="ts">
-/**
- * AssistantPanel —— 唯一的会话实现。页面（`/assistant`）与全站抽屉都渲染它，
- * 只是容器不同（`mode="page" | "dock"`）。
- *
- * 语义约束一条没动，都来自后端事实，不是审美：
- * 1. **帧序列是过程事实**。后端刻意不做 token 级伪流式，给出的每一帧都是"哪一步在等什么"：
- *    meta/intent/status/result/done 一帧不少，但收进「过程 ｜ N 帧」一个折行（原生 details）；
- *    流式进行中在输入区上方报最新帧名，过程仍然可见。
- * 2. **执行类动作经确认落地**。取消提案与确认共用后端动作台账。
- * 3. **能力面读不到 ≠ 一切正常**。503（腿没装配）与 404（出口未启用）是两句话；
- *    `llm_configured=false` 的口径由页头 caps-state 标签承担（黄色横幅已按要求移除）。
- * 4. **角色不够的动作照样列出来**，置灰并说明缺什么——把动作藏起来，用户只会以为助手不会这个。
- * 5. 独立桌面页的告警和处置区同时可见，保留面板高度调节。
- *    抽屉和窄屏独立页通过工具栏切换这两个区，输入区始终在会话底部。
- */
+/** 会话页与侧栏共用一份会话。所有动作只填草稿，提案的最终状态只认后台回执。 */
 import { message } from 'ant-design-vue'
 import {
-  ApartmentOutlined, BellOutlined, DownOutlined, LockOutlined, PlayCircleOutlined, RightOutlined,
-  SearchOutlined, SendOutlined, SettingOutlined, ThunderboltOutlined, ToolOutlined, UploadOutlined, UserOutlined,
+  ApartmentOutlined, ArrowRightOutlined, BellOutlined, CloseOutlined, CopyOutlined, HistoryOutlined,
+  DownOutlined, EditOutlined, InfoCircleOutlined, LockOutlined, MessageOutlined, PlayCircleOutlined,
+  PlusOutlined, ReloadOutlined, RightOutlined, SearchOutlined, SendOutlined, SettingOutlined,
+  TeamOutlined, ThunderboltOutlined, ToolOutlined, UploadOutlined, UserOutlined,
 } from '@ant-design/icons-vue'
 import { useMediaQuery } from '@vueuse/core'
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, useId, watch } from 'vue'
 import type { ComponentPublicInstance } from 'vue'
 
-import type { ActionSpecDto, ConfirmResultDto, ProposalFrame } from '@/api/assistant'
-import { assistantApi, CHAT_LIMITS } from '@/api/assistant'
+import type { ActionSpecDto, AssistantFrame, ConfirmResultDto, ProposalFrame } from '@/api/assistant'
+import { AssistantApiError, assistantApi, assistantIdentity, CHAT_LIMITS, hasPlanSteps } from '@/api/assistant'
 import { operatorSeat } from '@/api/operatorSeat'
+import AssistantResult from './AssistantResult.vue'
 import ResearchReceipt from './ResearchReceipt.vue'
 import ReportForm from '@/components/reports/ReportForm.vue'
 import AlertStack from '@/components/assistant/AlertStack.vue'
@@ -36,6 +25,7 @@ import { useAlerts } from '@/composables/useAlerts'
 import { useConversationModel } from '@/composables/useConversationModel'
 import { useHandlingSpace } from '@/composables/useHandlingSpace'
 import { frameText, proposalText } from '@/utils/frameText'
+import { formatOperatingTime } from '@/utils/clock'
 
 const props = withDefaults(defineProps<{ mode?: 'page' | 'dock' }>(), { mode: 'page' })
 const narrowViewport = useMediaQuery('(max-width: 720px)')
@@ -46,19 +36,71 @@ const {
   capabilities,
   error: capabilitiesError,
   kind: capabilitiesKind,
+  loading: capabilitiesLoading,
   load: loadCapabilities,
 } = useAssistantCapabilities()
 
 // 时间线与会话号在组件外面：换菜单、换容器（页面 ↔ 抽屉）都还得接得上
 const {
-  frames, sentTexts, sessionId, decisions, draft, reporter, regionCode, streaming, streamError, clearTimeline, send, stopStream,
+  frames, sentTexts, sessionId, decisions, draft, reporter, regionCode, streaming, streamError, clearTimeline, newConversation,
+  pendingText, refreshProposal, send, stopStream, handlingWarning,
 } = useAssistantSession()
-const { turns, mainFrames, quietFrames, collapseQuiet } = useConversationModel(frames, sentTexts)
+const { turns, mainFrames, quietFrames } = useConversationModel(frames, sentTexts)
+
+// 输入下一句话时不重复格式化历史大结果。已处理的提案只在过程记录里保留最初的确认提醒。
+const processText = new WeakMap<AssistantFrame, string>()
+const displayTurns = computed(() => turns.value.map(turn => {
+  const primary = mainFrames(turn)
+  const errors = new Set(primary.flatMap(frame => frame.type === 'error' ? [frame.message.trim()] : []))
+  const reviewed = primary.some(frame => frame.type === 'proposal' && decisions[frame.action_id])
+  const quiet = new Set(quietFrames(turn))
+  const visible = primary.filter(frame => {
+    if (frame.type !== 'answer') return true
+    if (reviewed) quiet.add(frame)
+    return !reviewed && !errors.has(frame.text.trim())
+  })
+  const process = turn.frames.filter(frame => quiet.has(frame)).map(frame => {
+    const text = processText.get(frame) ?? frameText(frame)
+    processText.set(frame, text)
+    return { type: frame.type, text }
+  })
+  return { ...turn, visible, process }
+}))
+
+function conciseAnswer(frames: AssistantFrame[], fallback: string): string {
+  const result = frames.find(frame => frame.type === 'result')
+  if (hasPlanSteps(result)) {
+    return result.text.split('\n', 1)[0] + ' · 预案参考，未执行'
+  }
+  return typeof result?.brief === 'string' && result.brief.trim() ? result.brief : fallback
+}
+
+function completeAnswer(frames: AssistantFrame[], fallback: string): string {
+  const result = frames.find(frame => frame.type === 'result')
+  // answer 帧有长度上限，展开记录与复制的原文应一致。
+  if (result?.evidence && typeof result.facts === 'string' && result.facts) return result.facts
+  if (result?.action === 'plan.ask' && typeof result.text === 'string' && result.text) return result.text
+  return fallback
+}
 
 const reportOpen = ref(false)
+let followReceipt = false
 const composerBox = ref<HTMLElement | null>(null)
 const contextOpen = ref(false)
 const showShortcuts = ref(false)
+const sessionOpen = ref(false)
+const sessionInfoId = useId()
+const resetRequest = ref<'clear' | 'new' | null>(null)
+const outstanding = computed(() => frames.value.some(frame =>
+  frame.type === 'proposal' && !['cancelled', 'dismissed', 'result'].includes(decisions[frame.action_id]?.kind ?? ''),
+))
+const decisionPending = computed(() => Object.values(decisions).some(decision => decision.kind === 'busy'))
+const catalogId = useId()
+const showCatalog = ref(false)
+const catalogSearch = ref<HTMLInputElement | null>(null)
+const search = ref('')
+const onlyAvailable = ref(false)
+const reportKey = ref(0)
 const replacementExample = ref('')
 const hasConversation = computed(() => frames.value.length > 0 || streaming.value)
 const contextId = useId()
@@ -69,13 +111,57 @@ const dockPane = ref<'alerts' | 'handling' | null>(null)
 const panelRoot = ref<HTMLElement | null>(null)
 const pendingAlertsOnly = ref(false)
 const dockPaneId = useId()
-const { openCards, refresh: refreshAlerts } = useAlerts()
-const { detail: handlingDetail, refresh: refreshHandling } = useHandlingSpace()
+const { openCards, urgentCards, refresh: refreshAlerts } = useAlerts()
+const { spaces, currentSpaceId, selectWarning, detail: handlingDetail, refresh: refreshHandling } = useHandlingSpace()
+const recentAlert = computed(() => urgentCards.value.find(card => !card.drill) ?? urgentCards.value[0])
+const selectedWarning = computed(() => spaces.value.find(space => space.space_id === currentSpaceId.value)?.warning_id)
+// 整页刷新时按预警编号恢复，近期列表外的记录也可以直接查看。
+const savedWarning = handlingWarning.value
+onMounted(() => {
+  if (!currentSpaceId.value && savedWarning) selectWarning(savedWarning)
+})
+watch(selectedWarning, (warningId) => {
+  if (frames.value.length && warningId) handlingWarning.value = warningId
+})
+// 只有明确查询成功才联动处置空间，不因选中示例、轮询或切换面板而切走当前任务。
+watch(() => frames.value.at(-1), (frame) => {
+  if (frame?.type !== 'result' || frame.found !== true || typeof frame.warning_id !== 'string' ||
+    (frame.action !== 'warning.explain' && frame.action !== 'chain.explain')) return
+  handlingWarning.value = frame.warning_id
+  selectWarning(frame.warning_id)
+}, { flush: 'sync' })
 const dockAlertCount = computed(() => openCards.value.length)
 const dockHandlingCount = computed(() => handlingDetail.value?.tasks_total ?? 0)
+const canTransferTask = computed(() => !operatorSeat.value ||
+  capabilities.value?.actions.find(action => action.action === 'task.transfer')?.allowed !== false)
+
+watch(assistantIdentity, () => {
+  // 本地弹层和未填入的示例与当前席位绑定，后续不能把上一人的内容送进新会话。
+  reportOpen.value = false
+  followReceipt = false
+  reportKey.value++
+  replacementExample.value = ''
+  resetRequest.value = null
+  sessionOpen.value = false
+  contextOpen.value = false
+  closeShortcuts()
+  followsLatest.value = true
+})
+
 function toggleDockPane(pane: 'alerts' | 'handling'): void {
   if (pane === 'alerts') pendingAlertsOnly.value = false
   dockPane.value = dockPane.value === pane ? null : pane
+}
+async function returnToChat(): Promise<void> {
+  dockPane.value = null
+  await nextTick()
+  scrollHost.value?.focus({ preventScroll: true })
+}
+async function showRelatedTasks(warningId: string): Promise<void> {
+  selectWarning(warningId)
+  if (compact.value) dockPane.value = 'handling'
+  await nextTick()
+  panelRoot.value?.querySelector<HTMLElement>('[data-testid="handling-bar"]')?.focus()
 }
 async function showPendingAlerts(): Promise<void> {
   pendingAlertsOnly.value = true
@@ -87,23 +173,52 @@ async function showSeatSetup(): Promise<void> {
   if (compact.value) dockPane.value = 'alerts'
   await nextTick()
   const alerts = panelRoot.value?.querySelector<HTMLElement>('[data-testid="alert-stack"]')
-  const input = alerts?.querySelector<HTMLInputElement>('[data-testid="alert-seat"]:not(:disabled)')
+  const field = operatorSeat.value && needsPersonalKey.value ? 'assistant-key' : 'alert-seat'
+  const input = alerts?.querySelector<HTMLInputElement>(`[data-testid="${field}"]:not(:disabled)`)
   const target = input ?? alerts
   target?.focus()
 }
-defineExpose({ showPendingAlerts })
-/** Esc 先收展开层、再按才关抽屉：capture 阶段拦在 AssistantDock 的 bubble 监听之前。 */
+function focusInput(): void {
+  // 横竖屏切换后，浏览器可能沿用页脚所在的滚动位置。只在用户主动回到提问时定位工作区。
+  const panel = panelRoot.value
+  if (panel && compact.value && props.mode === 'page') {
+    const main = panel.closest<HTMLElement>('.main-content')
+    if (main && main.scrollTop > 0 && panel.offsetHeight <= main.clientHeight) main.scrollTop = 0
+  }
+  composerBox.value?.querySelector('textarea')?.focus({ preventScroll: true })
+}
+defineExpose({ showPendingAlerts, focusInput })
+/** 先收会话内的浮层，保留底层页面和已填写的草稿。 */
 function onDockEscape(ev: KeyboardEvent): void {
-  if (!compact.value || dockPane.value === null || ev.key !== 'Escape') return
-  if (panelRoot.value?.closest('[aria-hidden="true"]')) return
+  if (ev.key !== 'Escape' || ev.isComposing || reportOpen.value) return
+  const root = panelRoot.value
+  if (!root || root.closest('[aria-hidden="true"]')) return
+  if (ev.target instanceof Element && !root.contains(ev.target)) return
+  if (compact.value && dockPane.value !== null) {
+    root.querySelector<HTMLButtonElement>(`[data-testid="dock-toggle-${dockPane.value}"]`)?.focus()
+    dockPane.value = null
+  } else if (resetRequest.value || replacementExample.value) {
+    resetRequest.value = null
+    replacementExample.value = ''
+    focusInput()
+  } else if (contextOpen.value || sessionOpen.value) {
+    contextOpen.value = sessionOpen.value = false
+    focusInput()
+  } else if (showCatalog.value || showShortcuts.value) {
+    if (search.value) {
+      search.value = ''
+      catalogSearch.value?.focus()
+    } else {
+      closeShortcuts()
+      focusInput()
+    }
+  } else return
   ev.stopPropagation()
-  panelRoot.value?.querySelector<HTMLButtonElement>(`[data-testid="dock-toggle-${dockPane.value}"]`)?.focus()
-  dockPane.value = null
 }
 onMounted(() => {
   window.addEventListener('keydown', onDockEscape, true)
   // 面板随抽屉首开才挂载；挂载即对账一次，徽标在展开前就是真数
-  if (props.mode === 'dock') {
+  if (compact.value) {
     refreshAlerts()
     refreshHandling()
   }
@@ -112,18 +227,40 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onDockEscape, true))
 
 const scrollHost = ref<HTMLElement | null>(null)
 const followsLatest = ref(true)
+let anchoredAtStart = false
+let savedScroll = 0
+function lastTurn(el: HTMLElement): HTMLElement | undefined {
+  const rows = el.querySelectorAll<HTMLElement>('.dialogue > .turn')
+  return rows[rows.length - 1]
+}
 function updateScrollPosition(): void {
   const el = scrollHost.value
-  if (el) followsLatest.value = el.scrollHeight - el.scrollTop - el.clientHeight < 56
+  if (!el || showShortcuts.value || dockPane.value || !frames.value.length) return
+  savedScroll = el.scrollTop
+  followsLatest.value = el.scrollHeight - el.scrollTop - el.clientHeight < 56
+  const last = lastTurn(el)
+  anchoredAtStart = !!last && Math.abs(last.getBoundingClientRect().top - el.getBoundingClientRect().top - 12) < 8
 }
 function jumpToLatest(): void {
   const el = scrollHost.value
   followsLatest.value = true
   if (el) el.scrollTop = el.scrollHeight
 }
-onMounted(jumpToLatest)
-watch([() => frames.value.length, streaming], () => {
-  if (followsLatest.value) jumpToLatest()
+/** 长回复对齐本轮开头，避免数据卡片挤走用户的问题和结论。手动「回到最新」仍可直达末尾。 */
+function revealTurn(): void {
+  const el = scrollHost.value
+  if (!el || showShortcuts.value || dockPane.value) return
+  const latest = lastTurn(el)
+  if (!latest) return
+  const top = el.scrollTop + latest.getBoundingClientRect().top - el.getBoundingClientRect().top - 12
+  el.scrollTop = Math.min(el.scrollHeight - el.clientHeight, Math.max(0, top))
+  anchoredAtStart = true
+}
+// 等首屏布局的高度约束生效后再定位，否则刷新时会把整段历史当作一屏。
+onMounted(() => { void nextTick(revealTurn) })
+watch([() => frames.value.length, streaming, pendingText, dockPane, showShortcuts, compact], () => {
+  if (followsLatest.value || anchoredAtStart) revealTurn()
+  else if (scrollHost.value && !dockPane.value && !showShortcuts.value) scrollHost.value.scrollTop = savedScroll
 }, { flush: 'post' })
 
 const frameLabels = {
@@ -132,37 +269,112 @@ const frameLabels = {
 }
 const progressText = computed(() => {
   const frame = turns.value.at(-1)?.frames.at(-1)
-  if (frame === undefined || frame.type === 'done' || frame.type === 'meta') return '正在理解问题'
+  if (pendingText.value || frame === undefined || frame.type === 'done' || frame.type === 'meta') return '正在理解问题'
   if (frame.type === 'status') return frame.text
   return frameLabels[frame.type]
 })
 
-/** 点建议条只填句子、不代发：发不发仍是值班员的决定，这里任何时候都不替人按下发送。 */
-function useExample(spec: ActionSpecDto): void {
-  if (spec.example === '') return
-  if (draft.value.trim() && draft.value !== spec.example) {
-    replacementExample.value = spec.example
-    return
-  }
-  applyExample(spec.example)
+function closeShortcuts(): void {
+  showCatalog.value = showShortcuts.value = false
+  search.value = ''
+  onlyAvailable.value = false
 }
 
-function applyExample(example: string): void {
-  draft.value = example
+function fillExample(text: string): void {
+  if (!text) return
+  dockPane.value = null
+  resetRequest.value = null
+  if (draft.value.trim() && draft.value !== text) {
+    replacementExample.value = text
+    void nextTick(() => panelRoot.value?.querySelector<HTMLButtonElement>('[data-testid="replace-draft"]')?.focus())
+    return
+  }
+  applyExample(text)
+}
+
+function askAboutReport(question: string) {
+  followReceipt = true
+  reportOpen.value = false
+  fillExample(question)
+}
+
+function afterReportClose() {
+  if (!followReceipt) return
+  followReceipt = false
+  // 弹窗关闭动画结束后再交还焦点，已有草稿时先交给用户选择。
+  if (replacementExample.value) panelRoot.value?.querySelector<HTMLButtonElement>('[data-testid="replace-draft"]')?.focus()
+  else focusInput()
+}
+
+function reportReceived() {
+  refreshAlerts()
+  refreshHandling()
+}
+
+function applyExample(text: string): void {
+  draft.value = text
   replacementExample.value = ''
-  showShortcuts.value = false
-  composerBox.value?.querySelector('textarea')?.focus({ preventScroll: true })
+  closeShortcuts()
+  dockPane.value = null
+  void nextTick(() => {
+    focusInput()
+    const placeholder = sampleId.value
+    if (placeholder) {
+      const start = text.indexOf(placeholder)
+      composerBox.value?.querySelector('textarea')?.setSelectionRange(start, start + placeholder.length)
+    }
+  })
+}
+
+async function copyReply(text: string): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(text)
+    message.success('回复已复制')
+  } catch {
+    message.info('无法访问剪贴板，请选中回复后复制。')
+  }
+}
+
+function resetConversation(mode: 'clear' | 'new'): void {
+  if (streaming.value || decisionPending.value) return
+  if (resetRequest.value !== mode && (mode === 'new' || outstanding.value)) {
+    resetRequest.value = mode
+    sessionOpen.value = false
+    replacementExample.value = ''
+    return
+  }
+  if (mode === 'new') newConversation()
+  else clearTimeline()
+  resetRequest.value = null
+  sessionOpen.value = false
+  closeShortcuts()
+  dockPane.value = null
+  followsLatest.value = true
+  void nextTick(focusInput)
 }
 
 async function toggleShortcuts(): Promise<void> {
-  showShortcuts.value = !showShortcuts.value
-  if (!showShortcuts.value) return
+  if (showShortcuts.value) {
+    closeShortcuts()
+    focusInput()
+    return
+  }
   dockPane.value = null
+  showShortcuts.value = true
   await nextTick()
   const actions = panelRoot.value?.querySelector<HTMLElement>(`[id="${shortcutsId}"]`)
   const firstAction = actions?.querySelector<HTMLButtonElement>('.quick-task:not(:disabled)')
     ?? actions?.querySelector<HTMLButtonElement>('button:not(:disabled)')
   firstAction?.focus()
+}
+
+async function toggleCatalog(): Promise<void> {
+  showCatalog.value = !showCatalog.value
+  search.value = ''
+  onlyAvailable.value = false
+  await nextTick()
+  if (scrollHost.value) scrollHost.value.scrollTop = 0
+  if (showCatalog.value) catalogSearch.value?.focus({ preventScroll: true })
 }
 
 const reporterInvalid = computed(() => {
@@ -172,22 +384,32 @@ const reporterInvalid = computed(() => {
 const regionInvalid = computed(() => Boolean(regionCode.value.trim()) && !CHAT_LIMITS.region_code.pattern.test(regionCode.value.trim()))
 
 function submitPrompt(): void {
+  if (sampleId.value) {
+    applyExample(draft.value)
+    return
+  }
+  if (deniedExample.value) {
+    void showSeatSetup()
+    return
+  }
   replacementExample.value = ''
-  showShortcuts.value = false
+  resetRequest.value = null
+  sessionOpen.value = false
+  closeShortcuts()
   dockPane.value = null
-  if (reporterInvalid.value || regionInvalid.value) contextOpen.value = true
+  contextOpen.value = reporterInvalid.value || regionInvalid.value
   followsLatest.value = true
   void send()
 }
 
-const catalogId = useId()
-const showCatalog = ref(false)
-
+// 首屏先给能直接得到结果的查询。需要对象编号的操作放入可搜索的指令清单。
 const QUICK_TASKS = [
-  { action: 'warning.list', title: '查询预警', detail: '查看近期风险预警', icon: SearchOutlined },
-  { action: 'chain.explain', title: '解释链路', detail: '回看研判与处置', icon: ApartmentOutlined },
-  { action: 'drill.start', title: '发起演练', detail: '推演应急处置流程', icon: PlayCircleOutlined },
-  { action: 'report.submit', title: '上报险情', detail: '记录现场异常与风险', icon: UploadOutlined },
+  { action: 'warning.list', title: '查询预警', icon: BellOutlined },
+  { action: 'chain.list', title: '最近事件', icon: ApartmentOutlined },
+  { action: 'history.query', title: '历史灾情', icon: HistoryOutlined },
+  { action: 'agent.list', title: '在线智能体', icon: TeamOutlined },
+  { action: 'drill.start', title: '发起演练', icon: PlayCircleOutlined },
+  { action: 'report.submit', title: '上报险情', icon: UploadOutlined },
 ] as const
 const DOMAIN_LABELS = {
   query: '查询与解读', drill: '演练与上报', warning: '预警处置', task: '处置任务',
@@ -198,20 +420,57 @@ const ROLE_LABELS: Record<string, string> = { duty: '值班员', lead: '值班�
 const quickTasks = computed(() => QUICK_TASKS.flatMap((task) => {
   const spec = capabilities.value?.actions.find((action) => action.action === task.action)
   return spec ? [{ ...task, spec }] : []
-}))
-
+}).slice(0, 4))
+function commandExample(spec: ActionSpecDto): string {
+  if (spec.action === 'history.query' && regionCode.value.trim() && !regionInvalid.value) {
+    return spec.example.replace(/\b\d{6}\b/, regionCode.value.trim())
+  }
+  return spec.example
+}
+const hasCatalog = computed(() => (capabilities.value?.actions.length ?? 0) > quickTasks.value.length)
+const catalogVisible = computed(() => hasCatalog.value && (showCatalog.value || !quickTasks.value.length))
+const needsPersonalKey = computed(() => capabilities.value?.strong_auth && !capabilities.value.key_verified)
+function requirement(spec: ActionSpecDto): string {
+  if (!spec.allowed) return `需${roleNote(spec)}`
+  return spec.needs_confirm && needsPersonalKey.value ? '需验证个人令牌' : ''
+}
+const deniedExample = computed(() => capabilities.value?.actions.find(
+  spec => spec.example && draft.value.trim() === spec.example && requirement(spec),
+))
 const catalogGroups = computed(() => {
-  const featured = new Set<string>(quickTasks.value.map((task) => task.action))
-  const remaining = capabilities.value?.actions.filter((action) => !featured.has(action.action)) ?? []
-  const groups = Object.entries(DOMAIN_LABELS).map(([domain, label]) => ({
-    domain, label, items: remaining.filter((action) => action.domain === domain),
-  }))
-  groups.push({
-    domain: 'other',
-    label: '其他',
-    items: remaining.filter((action) => !Object.hasOwn(DOMAIN_LABELS, action.domain)),
-  })
-  return groups.filter((group) => group.items.length)
+  const actions = capabilities.value?.actions ?? []
+  const keyword = search.value.trim().toLowerCase()
+  return Object.entries({ ...DOMAIN_LABELS, other: '其他' }).map(([domain, label]) => ({
+    domain, label, items: actions.filter((spec) => {
+      if (onlyAvailable.value && (!spec.example || requirement(spec))) return false
+      if (domain === 'other' ? Object.hasOwn(DOMAIN_LABELS, spec.domain) : spec.domain !== domain) return false
+      return !keyword || [label, spec.title, spec.action, commandExample(spec)].some(text => text.toLowerCase().includes(keyword))
+    }),
+  })).filter((group) => group.items.length)
+})
+const catalogMatches = computed(() => catalogGroups.value.flatMap(group => group.items))
+function onCatalogKeydown(event: KeyboardEvent) {
+  if (event.isComposing || event.keyCode === 229 || event.repeat) return
+  const match = catalogMatches.value[0]
+  if (event.key === 'Enter' && search.value.trim() && catalogMatches.value.length === 1 && match?.example) {
+    event.preventDefault()
+    fillExample(commandExample(match))
+  } else if (event.key === 'ArrowDown' || event.key === 'Enter') {
+    event.preventDefault()
+    scrollHost.value?.querySelector<HTMLButtonElement>('.caps__action:not(:disabled)')?.focus()
+  }
+}
+watch([search, onlyAvailable], () => {
+  if (catalogVisible.value && scrollHost.value) scrollHost.value.scrollTop = 0
+})
+// 占位编号来自服务端示例，选中后可以直接粘贴真实编号。响应卡带来的实际编号无需再改。
+const objectId = /\b(?:trc|wrn|stu|act|wfi|sug)_[a-zA-Z0-9_-]+\b/g
+const sampleIds = computed(() => capabilities.value?.actions.flatMap((spec) =>
+  spec.example.match(objectId) ?? [],
+) ?? [])
+const sampleId = computed(() => {
+  const ids = draft.value.match(objectId)
+  return ids?.find(id => sampleIds.value.includes(id))
 })
 
 function roleNote(spec: ActionSpecDto): string {
@@ -219,7 +478,7 @@ function roleNote(spec: ActionSpecDto): string {
 }
 
 function actionTitle(spec: ActionSpecDto): string {
-  const hint = spec.example ? `填入：${spec.example}` : '该动作没有示例句'
+  const hint = spec.example ? `填入「${commandExample(spec)}」` : '该动作没有示例句'
   return spec.allowed ? hint : `${hint} ｜ ${spec.denied_reason || '当前席位无权限'}`
 }
 
@@ -242,11 +501,20 @@ function onMessageKeydown(event: KeyboardEvent): void {
   submitPrompt()
 }
 
+function receiptUncertain(error: unknown): boolean {
+  return error instanceof AssistantApiError && [0, 409, 500, 502, 504].includes(error.status)
+}
+
 async function confirmProposal(proposal: ProposalFrame): Promise<void> {
-  if (decisionFinal(proposal.action_id)) return
+  if (decisionFinal(proposal.action_id) || alreadyReviewed(proposal)) return
   decisions[proposal.action_id] = { kind: 'busy', operation: 'confirm' }
+  const active = decisions[proposal.action_id]
   try {
     const result = await assistantApi.confirm(proposal.action_id, { actor: reporter.value.trim() || undefined })
+    if (decisions[proposal.action_id] !== active) return
+    if (result?.action_id !== proposal.action_id || !Object.hasOwn(CONFIRM_STATUS_LABELS, result.status)) {
+      return refreshProposal(proposal)
+    }
     if (result.status === 'awaiting_review') {
       // 第一票只记票、不执行：卡片不能锁上，另一名席位还要能点"确认"。
       decisions[proposal.action_id] = { kind: 'review', result }
@@ -254,10 +522,15 @@ async function confirmProposal(proposal: ProposalFrame): Promise<void> {
       return
     }
     decisions[proposal.action_id] = { kind: 'result', result }
-    if (result.status !== 'executed') {
+    if (result.status === 'executed') {
+      refreshAlerts()
+      refreshHandling()
+    } else {
       message.warning(`确认结果：${CONFIRM_STATUS_LABELS[result.status] ?? result.status}`)
     }
   } catch (error) {
+    if (decisions[proposal.action_id] !== active) return
+    if (receiptUncertain(error)) return refreshProposal(proposal)
     decisions[proposal.action_id] = {
       kind: 'error',
       message: `确认请求失败：${error instanceof Error ? error.message : String(error)}`,
@@ -268,13 +541,15 @@ async function confirmProposal(proposal: ProposalFrame): Promise<void> {
 async function dismissProposal(proposal: ProposalFrame): Promise<void> {
   if (decisionFinal(proposal.action_id)) return
   decisions[proposal.action_id] = { kind: 'busy', operation: 'cancel' }
+  const active = decisions[proposal.action_id]
   try {
     const receipt = await assistantApi.cancelProposal(proposal.action_id)
-    if (receipt.status !== 'revoked' || receipt.action_id !== proposal.action_id) {
-      throw new Error('后台未返回对应提案的取消回执')
-    }
+    if (decisions[proposal.action_id] !== active) return
+    if (receipt?.status !== 'revoked' || receipt.action_id !== proposal.action_id) return refreshProposal(proposal)
     decisions[proposal.action_id] = { kind: 'cancelled' }
   } catch (error) {
+    if (decisions[proposal.action_id] !== active) return
+    if (receiptUncertain(error)) return refreshProposal(proposal)
     decisions[proposal.action_id] = {
       kind: 'error',
       message: `取消请求失败：${error instanceof Error ? error.message : String(error)}`,
@@ -282,7 +557,7 @@ async function dismissProposal(proposal: ProposalFrame): Promise<void> {
   }
 }
 
-/** 后端 confirm() 的四条返回分支：一分支一句话，不许合并。 */
+/** 首次复核与最终执行分别呈现。 */
 const CONFIRM_STATUS_LABELS: Record<ConfirmResultDto['status'], string> = {
   executed: '已执行',
   rejected: '已拒绝',
@@ -297,8 +572,17 @@ function decisionFinal(actionId: string): boolean {
   return !!decision && decision.kind !== 'review' && decision.kind !== 'error'
 }
 
+function decisionSettled(actionId: string): boolean {
+  const state = decisions[actionId]?.kind
+  return state === 'cancelled' || state === 'dismissed' || state === 'result'
+}
+
 function proposalState(actionId: string): string {
   const decision = decisions[actionId]
+  if (decision?.kind === 'checking') return '核对中'
+  if (decision?.kind === 'unknown') return '待核对'
+  if (decision?.kind === 'busy') return decision.operation === 'confirm' ? '确认中' : '取消中'
+  if (decision?.kind === 'error') return '回执待核实'
   if (decision?.kind === 'result') return CONFIRM_STATUS_LABELS[decision.result.status]
   if (decision?.kind === 'cancelled') return '已取消'
   if (decision?.kind === 'dismissed') return '已收起'
@@ -311,33 +595,56 @@ function decisionBusy(actionId: string, operation: 'confirm' | 'cancel'): boolea
   return decision?.kind === 'busy' && decision.operation === operation
 }
 
-function proposalVotes(proposal: ProposalFrame): number {
+function proposalReviews(proposal: ProposalFrame) {
   const decision = decisions[proposal.action_id]
-  return (decision?.kind === 'review' ? decision.result.reviews?.length : proposal.reviews?.length) ?? 0
+  return (decision?.kind === 'review' || decision?.kind === 'result' ? decision.result.reviews : undefined)
+    ?? proposal.reviews ?? []
 }
 
-/** 执行类动作的闭环：把能跟进的号带回来，别让值班员手里一个号都没有。 */
-function executionHandles(result: ConfirmResultDto): string {
-  const raw = JSON.stringify(result.result ?? {})
-  const found: string[] = []
-  const patterns: ReadonlyArray<readonly [string, RegExp]> = [
-    ['链路', /trc_[0-9a-f]{6,}/],
-    ['预警', /wrn_[0-9a-f]{6,}/],
-    ['工单', /wfi_[0-9a-f]{6,}/],
-  ]
-  for (const [label, pattern] of patterns) {
-    const hit = raw.match(pattern)
-    if (hit !== null) found.push(`${label} ${hit[0]}`)
-  }
-  return found.length > 0 ? `｜ ${found.join(' ｜ ')}` : '｜ 后端没回可跟进的号，请到"预警发布"或"流程编排"页核对是否真的落地'
+function alreadyReviewed(proposal: ProposalFrame): boolean {
+  return !!operatorSeat.value && (proposal.review_required ?? 0) >= 2
+    && proposalReviews(proposal).some(vote => vote.operator_id === operatorSeat.value)
 }
+
+/** 只从结构化业务字段取编号，避免把上报正文、提示语中的示例号当成执行回执。 */
+const handleFields = [
+  { key: 'trace_id', pattern: /^trc_[0-9a-f]{6,}$/, label: '链路', ask: '解释链路 ' },
+  { key: 'warning_id', pattern: /^wrn_[0-9a-f]{6,24}$/, label: '预警', ask: '解释预警 ' },
+  { key: 'instance_id', pattern: /^wfi_[0-9a-f]{6,}$/, label: '工单', ask: '' },
+] as const
+const executionHandles = computed(() => {
+  const byAction = new Map<string, { id: string; label: string; ask: string }[]>()
+  for (const [id, decision] of Object.entries(decisions)) {
+    if (decision.kind !== 'result' || decision.result.status !== 'executed') continue
+    const found = new Map<string, string>()
+    function collect(value: unknown): void {
+      if (!value || typeof value !== 'object' || found.size === handleFields.length) return
+      for (const [key, item] of Object.entries(value)) {
+        if (typeof item === 'object') collect(item)
+        else if (typeof item === 'string' && !found.has(key)
+          && handleFields.some(field => field.key === key && field.pattern.test(item))) found.set(key, item)
+      }
+    }
+    collect(decision.result.result)
+    byAction.set(id, handleFields.flatMap(field => {
+      const handle = found.get(field.key)
+      if (!handle) return []
+      // 旧回执也保留原编号，但只有满足查询接口格式的链路才可追问。
+      const queryable = field.key !== 'trace_id' || /^trc_[0-9a-f]{16}$/.test(handle)
+      return [{ id: handle, label: field.label, ask: queryable && field.ask ? field.ask + handle : '' }]
+    }))
+  }
+  return byAction
+})
 
 function decisionText(actionId: string): string {
   const decision = decisions[actionId]
   if (!decision) return ''
+  if (decision.kind === 'checking') return '正在核对动作状态…'
+  if (decision.kind === 'unknown') return decision.message
   if (decision.kind === 'busy') return decision.operation === 'cancel' ? '正在取消提案…' : '正在提交确认…'
   if (decision.kind === 'dismissed') return '旧会话仅收起了这张卡片。实际状态以动作台账为准。'
-  if (decision.kind === 'cancelled') return '后端已取消提案并记录审计。'
+  if (decision.kind === 'cancelled') return '后端已取消提案。'
   if (decision.kind === 'error') return decision.message
   if (decision.kind === 'review') return `复核 ${decision.result.reviews?.length ?? 1}/${decision.result.review_required ?? 2}：还需另一名席位确认（不能是同一人）`
   const result = decision.result
@@ -345,7 +652,11 @@ function decisionText(actionId: string): string {
     return '已提交后台研判，可在下方查看任务进度。'
   }
   const label = CONFIRM_STATUS_LABELS[result.status] ?? result.status
-  if (result.status === 'executed') return `${label} ${result.action ?? ''}（后端回执 ${result.status}）${executionHandles(result)}`.trim()
+  if (result.status === 'executed') {
+    const handles = executionHandles.value.get(actionId)
+    const action = capabilities.value?.actions.find(spec => spec.action === result.action)?.title ?? result.action
+    return [action, label, handles?.length ? '' : '本次回执没有关联编号，可用动作号查询详情'].filter(Boolean).join(' · ')
+  }
   return `${label}：${result.reason ?? result.error ?? '后端未给出原因'}`
 }
 
@@ -659,25 +970,6 @@ const emitResearch = defineEmits<{ (event: 'research-navigate'): void }>()
 
 <template>
   <div ref="panelRoot" class="panel" :class="[`panel--${props.mode}`, { 'panel--compact': compact }]" data-testid="assistant-panel">
-    <a-alert
-      v-if="capabilitiesError && capabilitiesKind === 'unavailable'"
-      type="error"
-      show-icon
-      banner
-      data-testid="banner-unavailable"
-      message="语义交互腿未装配（503 / E_ASSISTANT_UNAVAILABLE）：这个出口当前不工作"
-      :description="capabilitiesError"
-    />
-    <a-alert
-      v-else-if="capabilitiesError"
-      type="error"
-      show-icon
-      banner
-      data-testid="banner-caps-error"
-      :message="capabilitiesKind === 'disabled' ? '助手出口未启用：路由整段没挂载（404）' : '读不到能力面：以下说明都按未验证处理'"
-      :description="capabilitiesError"
-    />
-
     <!-- page 模式值班台：左会话占满全高，右栏告警/处置竖排；抽屉模式 desk 退化为 contents -->
     <div
       ref="deskRef"
@@ -686,7 +978,7 @@ const emitResearch = defineEmits<{ (event: 'research-navigate'): void }>()
       :data-testid="props.mode === 'page' ? 'assistant-desk' : undefined"
     >
       <div class="chat">
-        <!-- 抽屉模式会话优先：两块收进图标栏，点开才滑出；问答框常驻底 -->
+        <!-- 窄屏一次只展示对话、在案告警、处置空间中的一块。 -->
         <template v-if="compact">
           <div class="dockbar" role="group" aria-label="值班工具" data-testid="dock-bar">
             <button
@@ -722,69 +1014,123 @@ const emitResearch = defineEmits<{ (event: 'research-navigate'): void }>()
           </div>
           <Transition name="dockpane">
             <div v-if="dockPane !== null" :id="dockPaneId" class="dockpane" data-testid="dock-pane">
-              <AlertStack v-show="dockPane === 'alerts'" v-model:pending-only="pendingAlertsOnly" />
-              <HandlingBar v-show="dockPane === 'handling'" @request-seat="showSeatSetup" />
+              <AlertStack v-show="dockPane === 'alerts'" v-model:pending-only="pendingAlertsOnly" :selected-warning="selectedWarning" assistant @ask="fillExample" />
+              <HandlingBar v-show="dockPane === 'handling'" :can-transfer="canTransferTask" @request-seat="showSeatSetup" />
             </div>
           </Transition>
         </template>
-        <div v-show="!compact || dockPane === null" ref="scrollHost" class="chat__scroll" data-testid="timeline" role="region" aria-label="会话记录" @scroll="updateScrollPosition">
-        <div v-if="!hasConversation || showShortcuts" class="welcome" :data-testid="hasConversation ? undefined : 'timeline-empty'">
-          <section v-if="!hasConversation" class="welcome__intro">
-            <span class="welcome__mark" aria-hidden="true">✦</span>
-            <div class="welcome__copy">
-              <h2>今天要查看什么？</h2>
-              <p>查预警、追踪事件，或整理现场情况。</p>
-            </div>
+        <div
+          v-show="!compact || dockPane === null"
+          ref="scrollHost"
+          class="chat__scroll"
+          data-testid="timeline"
+          role="region"
+          aria-label="会话记录"
+          tabindex="-1"
+          @scroll="updateScrollPosition"
+        >
+        <div v-if="capabilitiesError" class="caps-error">
+          <a-alert
+            type="error"
+            show-icon
+            :data-testid="capabilitiesKind === 'unavailable' ? 'banner-unavailable' : 'banner-caps-error'"
+            :message="capabilitiesKind === 'disabled' ? '此部署未启用智能助手（404）'
+              : capabilitiesKind === 'unavailable' ? '助手服务暂不可用（503 / E_ASSISTANT_UNAVAILABLE）'
+                : '无法获取助手指令'"
+            :description="capabilitiesError"
+          />
+          <button class="composer__tool" type="button" :disabled="capabilitiesLoading" data-testid="caps-retry" @click="loadCapabilities">
+            <ReloadOutlined aria-hidden="true" /> 重新连接
+          </button>
+        </div>
+        <div
+          v-if="!hasConversation || showShortcuts"
+          class="welcome"
+          :class="{ 'welcome--catalog': catalogVisible }"
+          :data-testid="hasConversation ? undefined : 'timeline-empty'"
+        >
+          <section v-if="!hasConversation && !catalogVisible && !capabilitiesError" class="welcome__intro">
+            <h2>今天想了解什么？</h2>
+            <p>{{ compact ? '查预警、看依据，也可以继续追问。' : '从预警、事件或区域开始，继续追问定级依据和处置预案。' }}</p>
           </section>
-
-          <section v-if="capabilities && (quickTasks.length || catalogGroups.length)" :id="shortcutsId" class="welcome__actions" data-testid="caps-actions">
+          <button v-if="compact && recentAlert?.warning_id && !catalogVisible && !hasConversation" type="button"
+            data-testid="recent-alert" class="recent-alert" @click="fillExample('解释预警 ' + recentAlert.warning_id)">
+            <span class="recent-alert__meta">
+              <span>待确认{{ recentAlert.drill ? ' · 演练' : '' }}</span>
+              <time :datetime="recentAlert.created_at" title="北京时间">{{ formatOperatingTime(recentAlert.created_at) }}</time>
+            </span>
+            <span class="recent-alert__title">
+              <strong>{{ recentAlert.title || recentAlert.region_code + ' 区域预警' }}</strong>
+              <span>解读 <ArrowRightOutlined aria-hidden="true" /></span>
+            </span>
+          </button>
+          <p v-if="capabilitiesLoading && !capabilities" role="status" class="welcome__loading">正在读取可用指令…</p>
+          <section v-if="capabilities?.actions.length" :id="shortcutsId" class="welcome__actions" data-testid="caps-actions">
             <header class="welcome__head">
-              <h3>快捷指令</h3>
+              <h3 v-if="catalogVisible" aria-live="polite">{{ search.trim() || onlyAvailable ? '匹配指令' : '全部指令' }} · {{ catalogMatches.length }}</h3>
+              <h3 v-else>常用查询</h3>
               <button
-                v-if="quickTasks.length && catalogGroups.length"
+                v-if="quickTasks.length && hasCatalog"
                 type="button"
                 class="welcome__disclosure"
                 :aria-expanded="showCatalog"
                 :aria-controls="catalogId"
                 data-testid="caps-disclosure"
-                @click="showCatalog = !showCatalog"
+                @click="toggleCatalog"
               >
-                {{ showCatalog ? '收起指令' : '全部指令' }} <DownOutlined aria-hidden="true" />
+                {{ showCatalog ? '返回常用' : `全部指令 · ${capabilities.actions.length}` }} <RightOutlined aria-hidden="true" />
               </button>
             </header>
 
-            <div v-if="quickTasks.length" class="welcome__grid" data-testid="quick-tasks">
+            <div v-if="!catalogVisible" class="welcome__grid" data-testid="quick-tasks">
               <button
                 v-for="task in quickTasks"
                 :key="task.action"
                 type="button"
                 class="quick-task"
-                :class="task.spec.allowed ? 'is-available' : 'is-denied'"
+                :class="requirement(task.spec) ? 'is-denied' : 'is-available'"
                 :data-testid="`action-${task.action}`"
                 :disabled="!task.spec.example"
                 :title="actionTitle(task.spec)"
-                @click="useExample(task.spec)"
+                @click="fillExample(commandExample(task.spec))"
               >
                 <span class="quick-task__icon"><component :is="task.icon" aria-hidden="true" /></span>
                 <span class="quick-task__copy">
                   <strong>{{ task.title }}</strong>
-                  <span class="quick-task__detail">{{ task.detail }}</span>
                   <span v-if="!task.spec.allowed || task.spec.needs_confirm" class="quick-task__rules">
-                    <span v-if="!task.spec.allowed"><LockOutlined aria-hidden="true" /> 需{{ roleNote(task.spec) }}</span>
+                    <span v-if="requirement(task.spec)"><LockOutlined aria-hidden="true" /> {{ requirement(task.spec) }}</span>
                     <span v-if="task.spec.needs_confirm">需确认</span>
                   </span>
+                  <span v-else class="quick-task__detail">{{ commandExample(task.spec) }}</span>
                 </span>
-                <RightOutlined class="quick-task__arrow" aria-hidden="true" />
+                <ArrowRightOutlined class="quick-task__arrow" aria-hidden="true" />
               </button>
             </div>
 
-            <div
-              v-if="catalogGroups.length"
-              v-show="showCatalog || !quickTasks.length"
-              :id="catalogId"
-              class="caps"
-              data-testid="caps-catalog"
-            >
+            <div v-else :id="catalogId" class="caps" data-testid="caps-catalog">
+              <div class="caps__filters">
+                <label class="caps__search">
+                  <SearchOutlined aria-hidden="true" />
+                  <input
+                    ref="catalogSearch"
+                    v-model="search"
+                    type="search"
+                    aria-label="搜索助手指令"
+                    placeholder="搜索指令或示例"
+                    autocomplete="off"
+                    data-testid="caps-search"
+                    @keydown="onCatalogKeydown"
+                  />
+                </label>
+                <label class="caps__available">
+                  <input v-model="onlyAvailable" type="checkbox" data-testid="caps-available" />
+                  仅看可用
+                </label>
+              </div>
+              <div v-if="!catalogGroups.length" role="status" class="caps__empty">
+                没有匹配的指令。
+                <button type="button" class="composer__tool" @click="search = ''; onlyAvailable = false; catalogSearch?.focus()">清除筛选</button>
+              </div>
               <section v-for="group in catalogGroups" :key="group.domain" class="caps__group">
                 <h4>{{ group.label }}</h4>
                 <div class="caps__row">
@@ -792,53 +1138,49 @@ const emitResearch = defineEmits<{ (event: 'research-navigate'): void }>()
                     v-for="spec in group.items"
                     :key="spec.action"
                     type="button"
-                    class="caps__chip"
-                    :class="spec.allowed ? 'is-available' : 'is-denied'"
+                    class="caps__action"
+                    :class="requirement(spec) ? 'is-denied' : 'is-available'"
                     :data-testid="`action-${spec.action}`"
                     :disabled="!spec.example"
                     :title="actionTitle(spec)"
-                    @click="useExample(spec)"
+                    @click="fillExample(commandExample(spec))"
                   >
-                    <LockOutlined v-if="!spec.allowed" aria-hidden="true" />
-                    {{ spec.title }}
-                    <span v-if="spec.needs_confirm">需确认</span>
-                    <span v-if="!spec.allowed">需{{ roleNote(spec) }}</span>
+                    <span class="caps__label">{{ spec.title }}</span>
+                    <small v-if="requirement(spec)"><LockOutlined aria-hidden="true" /> {{ requirement(spec) }}</small>
+                    <small v-else-if="capabilities.dual_review_enabled && spec.dual_review">双人复核</small>
+                    <small v-else-if="spec.needs_confirm">需确认</small>
+                    <ArrowRightOutlined v-else aria-hidden="true" class="caps__arrow" />
+                    <span v-if="search.trim() && spec.example" class="caps__example">{{ commandExample(spec) }}</span>
                   </button>
                 </div>
               </section>
             </div>
           </section>
-
-          <details v-if="capabilities && !hasConversation" class="welcome__retention">
-            <summary>会话与操作记录</summary>
-            <p data-testid="caps-ttl">
-              会话保留 {{ Math.round(capabilities.session_ttl_seconds / 60) }} 分钟 ·
-              待确认动作 {{ Math.round(capabilities.confirm_ttl_seconds / 60) }} 分钟内有效 ·
-              动作台账{{ capabilities.control_actions_persistent ? '已持久化' : '为内存形态，重启即失' }}
-            </p>
-          </details>
         </div>
 
         <!-- 会话流：按轮分组，用户在右、助手在左；答案先给，过程帧折一行 -->
-        <template v-for="turn in turns" :key="turn.frames[0]">
+        <div v-show="!showShortcuts" class="dialogue">
+        <template v-for="turn in displayTurns" :key="turn.frames[0]">
           <div class="turn">
             <p v-if="turn.frames[0]?.type === 'meta' && turn.frames[0].context_reset" class="session-reset">
-              已开启新上下文。上方对话可回看。
+              上次会话已结束。可以回看历史消息，追问时请补充具体对象。
             </p>
             <div v-if="turn.userText !== null" class="turn__user">
-              <span class="turn__user-label">你</span>
+              <button class="turn__reuse" type="button" title="重新编辑问题" aria-label="重新编辑问题" data-testid="reuse-question" @click="fillExample(turn.userText)">
+                <EditOutlined aria-hidden="true" />
+              </button>
               <div class="bubble-user">{{ turn.userText }}</div>
             </div>
             <div class="turn__assistant">
-              <span v-if="mainFrames(turn).length" class="reply-author"><span aria-hidden="true">✦</span> AEGIS 助手</span>
-              <template v-for="(frame, frameIndex) in mainFrames(turn)" :key="frameIndex">
+              <span v-if="turn.visible.length" class="reply-author"><MessageOutlined aria-hidden="true" /> AEGIS 助手</span>
+              <template v-for="(frame, frameIndex) in turn.visible" :key="frameIndex">
                 <!-- 提案帧渲染成待确认卡：确认/放弃在卡上，处置结果也落回这张卡 -->
                 <div v-if="frame.type === 'proposal'" class="proposal" :data-state="decisions[frame.action_id]?.kind" :data-testid="`proposal-${frame.action_id}`">
                   <div class="proposal__head">
-                    <span class="proposal__badge" :data-state="decisions[frame.action_id]?.kind">{{ proposalState(frame.action_id) }}</span>
+                    <span class="proposal__badge" :data-state="decisions[frame.action_id]?.kind" :data-status="proposalState(frame.action_id)">{{ proposalState(frame.action_id) }}</span>
                     <span class="proposal__text">{{ capabilities?.actions.find(spec => spec.action === frame.action)?.title ?? frame.action }}</span>
-                    <span v-if="(frame.review_required ?? 0) >= 2" class="proposal__review" data-testid="review-progress">
-                      双人复核 {{ proposalVotes(frame) }}/{{ frame.review_required }}
+                    <span v-if="(frame.review_required ?? 0) >= 2 && !decisionFinal(frame.action_id)" class="proposal__review" data-testid="review-progress">
+                      双人复核 {{ proposalReviews(frame).length }}/{{ frame.review_required }}
                     </span>
                   </div>
                   <strong class="proposal__summary">{{ frame.action === 'research.start' ? frame.args.user_request : frame.summary || frame.action }}</strong>
@@ -857,16 +1199,16 @@ const emitResearch = defineEmits<{ (event: 'research-navigate'): void }>()
                     <p>{{ frame.action }} · {{ proposalText(frame) }}</p>
                     <pre v-if="Object.keys(frame.args ?? {}).length">{{ JSON.stringify(frame.args, null, 2) }}</pre>
                   </details>
-                  <a-space size="small">
+                  <a-space v-show="!decisionSettled(frame.action_id)" wrap size="small" class="proposal__actions">
                     <a-button
                       type="primary"
                       size="small"
-                      :disabled="decisionFinal(frame.action_id)"
+                      :disabled="decisionFinal(frame.action_id) || alreadyReviewed(frame)"
                       :loading="decisionBusy(frame.action_id, 'confirm')"
                       :data-testid="`confirm-${frame.action_id}`"
                       @click="confirmProposal(frame)"
                     >
-                      确认执行
+                      {{ (frame.review_required ?? 0) >= 2 ? '确认复核' : '确认执行' }}
                     </a-button>
                     <a-button
                       size="small"
@@ -877,57 +1219,108 @@ const emitResearch = defineEmits<{ (event: 'research-navigate'): void }>()
                     >
                       取消提案
                     </a-button>
+                    <a-button
+                      v-if="decisions[frame.action_id]?.kind === 'unknown'"
+                      size="small"
+                      :data-testid="`recheck-${frame.action_id}`"
+                      @click="refreshProposal(frame)"
+                    >
+                      核对状态
+                    </a-button>
                   </a-space>
-                  <div v-if="decisionText(frame.action_id)" class="decision" data-testid="decision" role="status">{{ decisionText(frame.action_id) }}</div>
+                  <div v-if="decisionText(frame.action_id)" class="decision" data-testid="decision" role="status">
+                    <span>{{ decisionText(frame.action_id) }}</span>
+                    <template v-for="handle in executionHandles.get(frame.action_id)" :key="handle.id">
+                      <button v-if="handle.ask" type="button" @click="fillExample(handle.ask)">
+                        解读{{ handle.label }} {{ handle.id }} ↗
+                      </button>
+                      <span v-else>{{ handle.label }} {{ handle.id }}</span>
+                    </template>
+                  </div>
                 </div>
 
                 <!-- 回答是主回复 -->
                 <div v-else-if="frame.type === 'answer'" class="frame frame--answer" :data-testid="`frame-${frame.type}`">
-                  <span class="body">{{ frameText(frame) }}</span>
+                  <span class="body" aria-live="polite">{{ conciseAnswer(turn.frames, frame.text) }}</span>
+                  <button class="reply-copy" type="button" aria-label="复制完整回复" title="复制完整回复" data-testid="copy-answer" @click="copyReply(completeAnswer(turn.frames, frame.text))">
+                    <CopyOutlined aria-hidden="true" />
+                  </button>
                 </div>
 
                 <!-- 拒绝与错误是必须看见的事实，不折叠 -->
                 <div v-else class="frame refusal" :data-testid="`frame-${frame.type}`">
                   <span class="kind">{{ frameLabels[frame.type] }}</span>
                   <span class="body">{{ frameText(frame) }}</span>
+                  <button
+                    v-if="frame.type === 'error' && frame.code && ['E_OPERATOR_REQUIRED', 'E_OPERATOR_INVALID', 'E_OPERATOR_KEY_REQUIRED', 'E_ACTION_NOT_ALLOWED'].includes(frame.code)"
+                    type="button"
+                    class="composer__tool"
+                    data-testid="resolve-seat"
+                    @click="showSeatSetup"
+                  >
+                    {{ needsPersonalKey && operatorSeat ? '验证个人令牌' : '设置值班席位' }}
+                  </button>
                 </div>
               </template>
 
               <ResearchReceipt :frames="turn.frames" :decisions="decisions" @navigate="emitResearch('research-navigate')" />
-              <!-- 过程帧：有回答就折一行（原生 details，要核对时点开）；没有回答就原样摆出 -->
-              <details v-if="collapseQuiet(turn)" class="process">
-                <summary><RightOutlined aria-hidden="true" /> 查看处理过程 <span>{{ quietFrames(turn).length }} 步</span></summary>
-                <div v-for="(frame, frameIndex) in quietFrames(turn)" :key="frameIndex" class="frame" :data-testid="`frame-${frame.type}`">
+              <AssistantResult :frames="turn.frames" @ask="fillExample" @tasks="showRelatedTasks" />
+
+              <details v-if="turn.process.length" class="process">
+                <summary><RightOutlined aria-hidden="true" /> 查看处理过程 <span>{{ turn.process.length }} 步</span></summary>
+                <div v-for="(frame, frameIndex) in turn.process" :key="frameIndex" class="frame" :data-testid="`frame-${frame.type}`">
                   <span class="kind">{{ frameLabels[frame.type] }}</span>
-                  <span class="body">{{ frameText(frame) }}</span>
+                  <span class="body">{{ frame.text }}</span>
                 </div>
               </details>
-              <template v-else>
-                <div v-for="(frame, frameIndex) in quietFrames(turn)" :key="frameIndex" class="frame" :data-testid="`frame-${frame.type}`">
-                  <span class="kind">{{ frameLabels[frame.type] }}</span>
-                  <span class="body">{{ frameText(frame) }}</span>
-                </div>
-              </template>
             </div>
           </div>
         </template>
+
+        <div v-if="pendingText" class="turn">
+          <div class="turn__user">
+            <div class="bubble-user" data-testid="pending-question">{{ pendingText }}</div>
+          </div>
+        </div>
 
         <!-- 流式进行中：报最新帧名，过程折叠了但"此刻在等什么"仍一眼可见 -->
         <div v-if="streaming" class="typing" role="status">
           <span class="typing__dot" aria-hidden="true" />
           <span>{{ progressText }}</span>
         </div>
+        </div>
       </div>
 
-      <div class="composer">
-        <button v-if="frames.length && !followsLatest" class="jump-latest" type="button" @click="jumpToLatest">
-          <DownOutlined aria-hidden="true" /> 回到最新回复
+      <div v-if="compact && dockPane" class="dock-return">
+        <button type="button" class="composer__tool dock-return__button" data-testid="return-to-chat" @click="returnToChat">
+          <ArrowRightOutlined aria-hidden="true" /> 返回对话
         </button>
-        <p v-if="streamError" role="status" class="error" data-testid="stream-error">{{ streamError }}</p>
-        <div v-if="replacementExample" class="composer__suggestion" role="group" aria-label="套用快捷指令">
-          <span>用快捷指令替换当前草稿？</span>
-          <button type="button" class="composer__tool" @click="replacementExample = ''">保留草稿</button>
+        <span v-if="draft.trim()" class="dock-return__note">草稿已保留</span>
+      </div>
+      <div v-show="!compact || !dockPane" class="composer" data-testid="assistant-composer">
+        <div v-if="streamError" role="status" class="error" data-testid="stream-error">
+          <span>{{ streamError }}</span>
+          <button type="button" class="composer__tool" aria-label="关闭提示" @click="streamError = ''"><CloseOutlined aria-hidden="true" /></button>
+        </div>
+        <div v-if="replacementExample" class="composer__suggestion" role="group" aria-label="替换草稿">
+          <span>替换当前草稿？</span>
+          <button type="button" class="composer__tool" @click="replacementExample = ''; focusInput()">保留草稿</button>
           <button type="button" class="composer__tool" data-testid="replace-draft" @click="applyExample(replacementExample)">替换</button>
+        </div>
+        <div v-else-if="resetRequest" class="composer__suggestion" role="group" aria-label="确认清除对话">
+          <span>{{ resetRequest === 'new' ? '清空记录并开始新对话？草稿会保留。' : '清空记录并保留当前上下文？' }}</span>
+          <strong v-if="outstanding">未完成的提案会从本页移除，不会自动取消。</strong>
+          <button type="button" class="composer__tool" @click="resetRequest = null">返回</button>
+          <button type="button" class="composer__tool" data-testid="confirm-reset" :disabled="streaming || decisionPending" @click="resetConversation(resetRequest)">确认</button>
+        </div>
+        <div v-show="sessionOpen" :id="sessionInfoId" class="composer__session">
+          <span v-if="sessionId" data-testid="session-id">会话 {{ sessionId }}</span>
+          <span v-if="capabilities" data-testid="caps-ttl">
+            会话保留 {{ Math.round(capabilities.session_ttl_seconds / 60) }} 分钟 ·
+            提案 {{ Math.round(capabilities.confirm_ttl_seconds / 60) }} 分钟内有效 ·
+            动作记录{{ capabilities.control_actions_persistent ? '已持久化' : '仅存于内存，重启即失' }}
+          </span>
+          <button v-if="frames.length" type="button" class="composer__tool" data-testid="clear" :disabled="streaming || decisionPending" @click="resetConversation('clear')">清空记录，保留上下文</button>
         </div>
         <div v-show="contextOpen" :id="contextId" class="composer__context">
           <div class="composer__field">
@@ -953,54 +1346,64 @@ const emitResearch = defineEmits<{ (event: 'research-navigate'): void }>()
             />
           </div>
         </div>
+        <p v-if="sampleId" class="composer__hint" role="status" data-testid="sample-id-note">请先将示例编号 {{ sampleId }} 换成实际编号。</p>
+        <div v-else-if="deniedExample" class="composer__suggestion" role="status" data-testid="seat-note">
+          <span>{{ deniedExample.title }}{{ requirement(deniedExample) }}</span>
+          <button type="button" class="composer__tool" @click="showSeatSetup">{{ needsPersonalKey && operatorSeat ? '验证个人令牌' : '设置值班席位' }}</button>
+        </div>
         <div ref="composerBox" class="composer__box">
           <a-textarea
             v-model:value="draft"
-            :rows="2"
-            :auto-size="{ minRows: 2, maxRows: compact ? 3 : 6 }"
+            :rows="compact ? 1 : 2"
+            :auto-size="{ minRows: compact ? 1 : 2, maxRows: compact ? 3 : 5 }"
             :maxlength="CHAT_LIMITS.message.max"
             aria-label="输入你的问题或指令"
-            placeholder="例如：最近有哪些预警？"
+            :placeholder="hasConversation ? '继续提问或输入指令…' : '输入问题，例如最近有哪些预警？'"
             data-testid="field-message"
             @focus="dockPane = null"
             @keydown="onMessageKeydown"
           />
-        </div>
-        <!-- 计数自己渲染而不是用 antd 的 show-count：那一个的文本挂在 data-count 上，界面上看得见却测不着 -->
-        <div class="composer__meta">
-          <div class="composer__tools" role="group" aria-label="消息工具">
-            <button type="button" class="composer__tool" :aria-expanded="contextOpen" :aria-controls="contextId" data-testid="toggle-context" @click="contextOpen = !contextOpen">
-              <SettingOutlined aria-hidden="true" /> <span>上下文</span><span v-if="regionCode.trim()" class="composer__region">{{ regionCode.trim() }}</span>
-            </button>
-            <button type="button" class="composer__tool" data-testid="open-report" @click="reportOpen = true">
-              <UploadOutlined aria-hidden="true" /> <span>人工上报</span>
-            </button>
-            <button v-if="hasConversation && capabilities && (quickTasks.length || catalogGroups.length)" type="button" class="composer__tool" :aria-expanded="showShortcuts" :aria-controls="showShortcuts ? shortcutsId : undefined" data-testid="reopen-shortcuts" @click="toggleShortcuts">
-              <ThunderboltOutlined aria-hidden="true" /> <span>快捷指令</span>
-            </button>
-          </div>
-          <div class="composer__actions">
-            <a-button v-if="streaming" danger size="small" data-testid="stop" @click="stopStream">停止</a-button>
-            <a-button v-else type="primary" data-testid="send" @click="submitPrompt">
-              <template #icon><SendOutlined aria-hidden="true" /></template>
-              发送
-            </a-button>
+          <div class="composer__meta">
+            <div class="composer__tools" role="group" aria-label="消息工具">
+              <button type="button" class="composer__tool" :aria-expanded="contextOpen" :aria-controls="contextId" data-testid="toggle-context" title="设置区划和上报人" @click="contextOpen = !contextOpen; sessionOpen = false">
+                <SettingOutlined aria-hidden="true" /> <span>{{ regionCode.trim() ? '区划' : '区划与上报人' }}</span><span v-if="regionCode.trim()" class="composer__region">{{ regionCode.trim() }}</span>
+              </button>
+              <button type="button" class="composer__tool" data-testid="open-report" @click="reportOpen = true">
+                <UploadOutlined aria-hidden="true" /> <span>人工上报</span>
+              </button>
+              <button v-if="hasConversation && capabilities?.actions.length" type="button" class="composer__tool" :aria-expanded="showShortcuts" :aria-controls="showShortcuts ? shortcutsId : undefined" data-testid="reopen-shortcuts" @click="toggleShortcuts">
+                <ThunderboltOutlined aria-hidden="true" /> <span>指令</span>
+              </button>
+            </div>
+            <div class="composer__actions">
+              <a-button v-if="streaming" danger size="small" data-testid="stop" @click="stopStream">停止</a-button>
+              <a-button v-else type="primary" data-testid="send" :disabled="!!sampleId || !!deniedExample" @click="submitPrompt">
+                <template #icon><SendOutlined aria-hidden="true" /></template>
+                发送
+              </a-button>
+            </div>
           </div>
         </div>
         <div class="composer__foot">
-          <div class="composer__info">
-            <div class="composer__identity">
-              <button type="button" class="composer__tool composer__seat" data-testid="open-seat" @click="showSeatSetup">
-                <UserOutlined aria-hidden="true" /> {{ operatorSeat ? `席位 ${operatorSeat}` : '设置值班席位' }}
-              </button>
-              <span v-if="sessionId" class="composer__session" data-testid="session-id" :title="sessionId">会话 {{ sessionId }}</span>
-            </div>
-            <span class="composer__count" data-testid="char-count">
-              <span>{{ draft.length }} / {{ CHAT_LIMITS.message.max }} 字</span>
-              <span class="composer__keys">Enter 发送，Shift+Enter 换行</span>
-            </span>
-          </div>
-          <button v-if="frames.length" type="button" class="composer__tool" data-testid="clear" :disabled="streaming" @click="clearTimeline">清空记录</button>
+          <button type="button" class="composer__tool composer__seat" data-testid="open-seat" :title="operatorSeat || '设置值班席位'" :aria-label="operatorSeat ? `席位 ${operatorSeat}` : '设置值班席位'" @click="showSeatSetup">
+            <UserOutlined aria-hidden="true" />
+            <span v-if="operatorSeat">席位 {{ operatorSeat }}</span>
+            <span v-else><span class="composer__seat-prefix">设置值班</span>席位</span>
+          </button>
+          <button type="button" class="composer__tool composer__info" :aria-controls="sessionInfoId" :aria-expanded="sessionOpen" title="会话信息与记录" aria-label="会话信息与记录" data-testid="toggle-session" @click="sessionOpen = !sessionOpen; contextOpen = false">
+            <InfoCircleOutlined aria-hidden="true" />
+          </button>
+          <!-- 固定在工具栏内，滚动时不改变对话区可用高度。 -->
+          <button v-if="frames.length && !followsLatest && !showShortcuts && !dockPane" class="jump-latest" type="button" title="回到最新回复" aria-label="回到最新回复" @click="jumpToLatest">
+            <DownOutlined aria-hidden="true" /><span>回到最新回复</span>
+          </button>
+          <span class="composer__count" data-testid="char-count">
+            <span class="composer__keys">Enter 发送，Shift+Enter 换行</span>
+            <span>{{ draft.length }} / {{ CHAT_LIMITS.message.max }} 字</span>
+          </span>
+          <button v-if="sessionId || frames.length" class="composer__tool" type="button" data-testid="new-conversation" :disabled="streaming || decisionPending" @click="resetConversation('new')">
+            <PlusOutlined aria-hidden="true" /> 新对话
+          </button>
         </div>
       </div>
       </div>
@@ -1017,8 +1420,8 @@ const emitResearch = defineEmits<{ (event: 'research-navigate'): void }>()
           :data-testid="`${pane.kind}-pane`"
         >
           <div class="side-pane__body">
-            <AlertStack v-if="pane.kind === 'alerts'" v-model:pending-only="pendingAlertsOnly" />
-            <HandlingBar v-else @request-seat="showSeatSetup" />
+            <AlertStack v-if="pane.kind === 'alerts'" v-model:pending-only="pendingAlertsOnly" :selected-warning="selectedWarning" assistant @ask="fillExample" />
+            <HandlingBar v-else :can-transfer="canTransferTask" @request-seat="showSeatSetup" />
           </div>
           <div
             class="side-pane__handle"
@@ -1064,40 +1467,54 @@ const emitResearch = defineEmits<{ (event: 'research-navigate'): void }>()
       <span class="side-pane__grip" aria-hidden="true"></span>
     </div>
 
-    <a-modal v-model:open="reportOpen" title="人工上报" :footer="null" width="720px" wrap-class-name="assistant-report-dialog" data-testid="report-modal">
-      <ReportForm :initial-region-code="regionCode" :initial-reporter="reporter" />
+    <a-modal v-model:open="reportOpen" centered title="人工上报" :footer="null" width="720px" :after-close="afterReportClose" wrap-class-name="assistant-report-dialog" data-testid="report-modal">
+      <ReportForm :key="reportKey" :initial-region-code="regionCode" :initial-reporter="reporter" @submitted="reportReceived">
+        <template #receipt-actions="{ chain }">
+          <div class="report-follow" role="group" aria-label="继续解读本次上报">
+            <button v-if="chain.warning_id && /^wrn_[0-9a-f]{6,24}$/.test(chain.warning_id)" type="button" data-testid="report-ask-warning"
+              @click="askAboutReport('解释预警 ' + chain.warning_id)">解读预警 <ArrowRightOutlined aria-hidden="true" /></button>
+            <button v-if="/^trc_[0-9a-f]{16}$/.test(chain.trace_id)" type="button" data-testid="report-ask-chain"
+              @click="askAboutReport('解释链路 ' + chain.trace_id)">解读链路 <ArrowRightOutlined aria-hidden="true" /></button>
+          </div>
+        </template>
+      </ReportForm>
     </a-modal>
   </div>
 </template>
 
 <style scoped>
 .panel {
-  --assistant-surface: var(--aeg-color-card);
+  --assistant-surface: var(--aeg-color-overview-panel);
+  --assistant-card-base: var(--aeg-color-overview-tile);
   --assistant-card-top: var(--aeg-color-card);
-  --assistant-card-base: var(--aeg-color-overview-panel);
-  --assistant-card-fill: linear-gradient(145deg, var(--assistant-card-top), var(--assistant-card-base));
+  --assistant-card-fill: var(--assistant-card-base);
   --assistant-field: var(--aeg-color-card);
   --assistant-edge: var(--aeg-color-border-surface);
-  --assistant-field-edge: var(--aeg-color-border-strong);
+  --assistant-field-edge: color-mix(in srgb, var(--assistant-edge) 76%, var(--aeg-color-command-line));
   --assistant-copy: var(--aeg-color-text-secondary);
-  --assistant-reply: var(--aeg-color-overview-panel);
-  --assistant-message: var(--aeg-color-brand-soft);
-  --assistant-message-edge: var(--aeg-color-brand-line);
+  --assistant-reply: var(--assistant-card-base);
+  --assistant-message: var(--aeg-color-command-selected);
+  --assistant-message-edge: var(--aeg-color-command-line);
+  --assistant-accent: var(--aeg-color-masthead-tab);
+  --assistant-max: 800px;
+  --assistant-gutter: clamp(16px, 4cqi, 36px);
   display: flex;
   flex-direction: column;
   gap: var(--aeg-space-s3);
   min-height: 0;
 }
 html[data-theme='dark'] .panel {
-  --assistant-surface: var(--aeg-color-overview-panel);
-  --assistant-card-top: color-mix(in srgb, var(--aeg-color-overview-tile) 93%, var(--aeg-color-text));
-  --assistant-card-base: var(--aeg-color-overview-tile);
-  --assistant-field: var(--aeg-color-sunken);
-  --assistant-field-edge: color-mix(in srgb, var(--assistant-edge) 74%, var(--aeg-color-text));
-  --assistant-copy: color-mix(in srgb, var(--aeg-color-text-secondary) 52%, var(--aeg-color-text));
-  --assistant-reply: var(--assistant-card-base);
-  --assistant-message: color-mix(in srgb, var(--aeg-color-command-selected) 67%, var(--aeg-color-overview-panel));
-  --assistant-message-edge: color-mix(in srgb, var(--aeg-color-overview-accent) 65%, var(--aeg-color-command-line));
+  --assistant-card-base: color-mix(in srgb, var(--aeg-color-overview-tile) 94%, var(--aeg-color-text));
+  --assistant-card-top: color-mix(in srgb, var(--aeg-color-overview-tile) 86%, var(--aeg-color-text));
+  --assistant-field: color-mix(in srgb, var(--aeg-color-overview-tile) 90%, var(--aeg-color-text));
+  --assistant-field-edge: color-mix(in srgb, var(--assistant-edge) 70%, var(--aeg-color-text));
+  --assistant-copy: color-mix(in srgb, var(--aeg-color-text-secondary) 68%, var(--aeg-color-text));
+  --assistant-message: color-mix(in srgb, var(--aeg-color-command-selected) 76%, var(--assistant-surface));
+  --assistant-message-edge: color-mix(in srgb, var(--aeg-color-overview-accent) 50%, var(--aeg-color-command-line));
+}
+.panel :is(button, summary):focus-visible {
+  outline: 2px solid var(--assistant-accent);
+  outline-offset: -2px;
 }
 .panel--page {
   width: 100%;
@@ -1110,7 +1527,7 @@ html[data-theme='dark'] .panel {
   display: grid;
   flex: none;
   min-height: 0;
-  grid-template-columns: minmax(0, 2.15fr) minmax(290px, 1fr);
+  grid-template-columns: minmax(0, 1fr) clamp(316px, 32%, 480px);
   grid-template-rows: minmax(0, 1fr);
   gap: var(--aeg-space-s4);
 }
@@ -1132,9 +1549,9 @@ html[data-theme='dark'] .panel {
   max-height: 100%;
   display: flex;
   flex-direction: column;
-  background: linear-gradient(165deg, var(--assistant-card-base), var(--assistant-surface) 68%);
+  background: var(--assistant-surface);
   border: 1px solid var(--assistant-edge);
-  border-radius: var(--aeg-radius-xl);
+  border-radius: var(--aeg-radius-lg);
   overflow: hidden;
   /* 与驾驶舱同一口径：自成合成层，面板内滚动只动纹理，不重栅整页 */
   transform: translateZ(0);
@@ -1214,6 +1631,10 @@ html[data-theme='dark'] .panel {
 
 .panel--dock {
   height: 100%;
+  background: var(--assistant-surface);
+}
+.panel--compact {
+  --assistant-gutter: var(--aeg-space-s3);
 }
 .panel--page.panel--compact {
   flex: none;
@@ -1235,8 +1656,8 @@ html[data-theme='dark'] .panel {
   flex-direction: column;
   background: var(--assistant-surface);
   border: 1px solid var(--assistant-edge);
-  border-radius: var(--aeg-radius-xl);
-  box-shadow: inset 0 1px 0 var(--aeg-color-glass-border), var(--aeg-shadow-md);
+  border-radius: var(--aeg-radius-lg);
+  box-shadow: inset 0 1px 0 var(--aeg-color-glass-border), var(--aeg-shadow-sm);
   overflow: hidden;
 }
 .panel--compact .chat {
@@ -1270,21 +1691,21 @@ html[data-theme='dark'] .panel {
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
-  padding: var(--aeg-space-s4);
+  scroll-padding-block: var(--aeg-space-s3);
+  padding: var(--aeg-space-s5) var(--assistant-gutter);
+  scrollbar-width: thin;
 }
 .panel--compact .chat__scroll {
-  padding: var(--aeg-space-s3);
+  padding-block: var(--aeg-space-s3);
 }
 .dockbar {
   flex: none;
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: var(--aeg-space-s1);
-  margin: var(--aeg-space-s3) var(--aeg-space-s3) 0;
-  padding: var(--aeg-space-s1);
-  border: 1px solid var(--assistant-edge);
-  border-radius: var(--aeg-radius-lg);
-  background: var(--assistant-card-base);
+  padding: var(--aeg-space-s1) var(--aeg-space-s2);
+  border-bottom: 1px solid var(--assistant-edge);
+  background: color-mix(in srgb, var(--assistant-card-base) 62%, transparent);
 }
 .dockbar__button {
   display: inline-flex;
@@ -1308,7 +1729,7 @@ html[data-theme='dark'] .panel {
   font-size: var(--aeg-font-md);
 }
 .dockbar__button:is(:hover, .is-open) {
-  background: var(--assistant-card-fill);
+  background: var(--assistant-message);
   border-color: var(--assistant-message-edge);
 }
 .dockbar__chevron {
@@ -1316,6 +1737,7 @@ html[data-theme='dark'] .panel {
   color: var(--aeg-color-text-secondary);
   font-size: var(--aeg-font-xs);
 }
+.dockbar__button.is-open .dockbar__chevron { transform: rotate(90deg); }
 .dockbar__badge {
   min-width: 16px;
   padding: 0 var(--aeg-space-s1);
@@ -1340,6 +1762,19 @@ html[data-theme='dark'] .panel {
   padding: var(--aeg-space-s2) var(--aeg-space-s3);
 }
 .dockpane :deep(.handling__tasks) { max-height: none; }
+.dock-return {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 12px;
+  border-top: 1px solid var(--assistant-edge);
+  background: var(--assistant-surface);
+}
+.dock-return .dock-return__button { min-height: 40px; color: var(--aeg-color-overview-accent); }
+.dock-return__button .anticon { transform: rotate(180deg); }
+.dock-return__note { font-size: var(--aeg-font-sm); color: var(--assistant-copy); }
 .dockpane-enter-active {
   animation: dockpane-in var(--aeg-motion-base) ease;
 }
@@ -1356,78 +1791,50 @@ html[data-theme='dark'] .panel {
     transform: translateY(0);
   }
 }
-.welcome {
-  display: grid;
-  gap: var(--aeg-space-s4);
+.welcome,
+.dialogue,
+.caps-error {
+  width: min(100%, var(--assistant-max));
   min-width: 0;
-  width: 100%;
-  max-width: 760px;
+  flex: none;
   margin-inline: auto;
 }
-.welcome[data-testid='timeline-empty'] {
+.welcome {
+  display: grid;
+  gap: clamp(20px, 4cqi, 32px);
+}
+.welcome[data-testid='timeline-empty']:not(.welcome--catalog) {
   margin-block: auto;
 }
+.welcome--catalog { grid-template-columns: minmax(0, 1fr); }
 .welcome__intro {
   position: relative;
   isolation: isolate;
-  display: flex;
-  align-items: center;
-  gap: var(--aeg-space-s3);
-  overflow: hidden;
-  padding: clamp(18px, 4cqi, 32px);
-  border: 1px solid var(--assistant-edge);
-  border-radius: var(--aeg-radius-xl);
-  background:
-    radial-gradient(ellipse at 84% 38%, var(--aeg-color-brand-soft), transparent 64%),
-    var(--assistant-card-fill);
-  box-shadow: inset 0 1px 0 var(--aeg-color-glass-border);
+  padding-block: var(--aeg-space-s1);
 }
-.welcome__intro::before {
+.welcome__intro::after {
   position: absolute;
   z-index: -1;
-  inset: 0 0 0 48%;
-  background: url('/backgrounds/assistant-heading-radar.webp') right center / contain no-repeat;
-  opacity: 0.45;
-  mask-image: linear-gradient(90deg, transparent, black 33%);
+  inset: 0 0 0 56%;
+  background: var(--assistant-accent);
+  mask: url('/backgrounds/aegis-overview-contours.svg') right center / cover no-repeat;
+  opacity: 0.32;
   content: '';
 }
-.welcome__mark,
-.quick-task__icon {
-  display: grid;
-  place-items: center;
-  width: 36px;
-  height: 36px;
-  flex: 0 0 36px;
-  border: 1px solid var(--aeg-color-brand-line);
-  border-radius: var(--aeg-radius-md);
-  background: var(--aeg-color-brand-soft);
-  color: var(--aeg-color-overview-accent);
-  font-size: var(--aeg-font-md);
-}
-.welcome__mark {
-  width: 44px;
-  height: 44px;
-  flex-basis: 44px;
-  border-radius: 15px;
-  font-size: var(--aeg-font-xl);
-}
-.welcome__copy {
-  min-width: 0;
-}
-.welcome__copy h2,
+.welcome__intro h2,
 .welcome__head h3 {
   margin: 0;
   color: var(--aeg-color-text);
-  font-weight: var(--aeg-weight-bold);
+  font-weight: var(--aeg-weight-semibold);
 }
-.welcome__copy h2 {
-  font-size: clamp(22px, 4cqi, 32px);
-  line-height: var(--aeg-lh-tight);
+.welcome__intro h2 {
+  font-size: clamp(22px, 3.6cqi, 30px);
+  line-height: var(--aeg-lh-snug);
 }
-.welcome__copy p {
-  color: var(--assistant-copy);
+.welcome__intro p {
   font-size: var(--aeg-font-base);
-  line-height: var(--aeg-lh-normal);
+  line-height: var(--aeg-lh-relaxed);
+  color: var(--assistant-copy);
   margin: var(--aeg-space-s2) 0 0;
 }
 .welcome__head {
@@ -1437,153 +1844,219 @@ html[data-theme='dark'] .panel {
   gap: var(--aeg-space-s2);
   margin-bottom: var(--aeg-space-s2);
 }
-.welcome__head h3 {
-  font-size: var(--aeg-font-md);
+.welcome__head h3 { font-size: var(--aeg-font-base); }
+.recent-alert {
+  display: grid;
+  width: 100%;
+  min-width: 0;
+  gap: 6px;
+  padding: 12px 14px;
+  text-align: left;
+  border: 1px solid var(--assistant-edge);
+  border-radius: 14px;
+  color: var(--aeg-color-text);
+  background: var(--assistant-card-base);
+  cursor: pointer;
 }
+.recent-alert:hover { border-color: var(--assistant-accent); }
+.recent-alert__meta, .recent-alert__title {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 14px;
+  line-height: 1.5;
+}
+.recent-alert__meta { color: var(--assistant-copy); font-size: 12px; }
+.recent-alert__meta > span { color: var(--aeg-tag-orange-text); }
+.recent-alert__title > span { flex: none; color: var(--assistant-accent); font-size: 13px; }
+.recent-alert__title strong { overflow-wrap: anywhere; }
 .welcome__disclosure {
-  min-height: 32px;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--aeg-space-s1);
+  min-height: 36px;
   padding: 0 var(--aeg-space-s1);
   border: 0;
   background: transparent;
-  color: var(--aeg-color-overview-accent);
+  color: var(--assistant-accent);
   cursor: pointer;
-  font-size: var(--aeg-font-sm);
+  font-size: var(--aeg-font-base);
 }
+.welcome__disclosure :deep(svg) { font-size: var(--aeg-font-xs); }
 .welcome__disclosure[aria-expanded='true'] :deep(svg) {
   transform: rotate(180deg);
 }
 .welcome__grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: var(--aeg-space-s2);
+  gap: var(--aeg-space-s3);
 }
 .quick-task {
   display: flex;
   align-items: center;
-  gap: var(--aeg-space-s2);
+  gap: var(--aeg-space-s3);
   min-width: 0;
-  min-height: 82px;
-  padding: var(--aeg-space-s3);
+  min-height: 80px;
+  padding: var(--aeg-space-s3) var(--aeg-space-s4);
   border: 1px solid var(--assistant-edge);
   border-radius: var(--aeg-radius-lg);
-  background: var(--assistant-card-fill);
-  box-shadow: inset 0 1px 0 var(--aeg-color-glass-border), var(--aeg-shadow-sm);
+  background: var(--assistant-card-base);
+  box-shadow: inset 0 1px 0 var(--aeg-color-glass-border);
   color: var(--aeg-color-text);
   text-align: left;
   cursor: pointer;
-  transition: border-color var(--aeg-motion-base), background-color var(--aeg-motion-base), transform var(--aeg-motion-base);
+  transition: border-color var(--aeg-motion-base), background-color var(--aeg-motion-base);
+}
+.quick-task__icon {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 36px;
+  height: 36px;
+  border-radius: 11px;
+  background: color-mix(in srgb, var(--assistant-accent) 10%, transparent);
+  font-size: var(--aeg-font-lg);
+  color: var(--assistant-accent);
 }
 .quick-task__arrow {
   margin-left: auto;
-  color: var(--aeg-color-text-secondary);
-  font-size: var(--aeg-font-xs);
+  color: var(--assistant-copy);
+  font-size: var(--aeg-font-base);
 }
-.quick-task:focus-visible { outline-offset: -2px; }
 .quick-task:hover:not(:disabled) {
-  border-color: var(--assistant-message-edge);
+  border-color: var(--assistant-accent);
   background: var(--assistant-card-top);
 }
 @media (prefers-reduced-motion: no-preference) and (hover: hover) {
-  .quick-task:hover:not(:disabled) { transform: translateY(-2px); }
-  .quick-task:active:not(:disabled) { transform: scale(.98); }
+  .quick-task__arrow { transition: transform var(--aeg-motion-base); }
+  .quick-task:hover:not(:disabled) .quick-task__arrow { transform: translateX(3px); }
 }
-.quick-task:disabled,
-.caps__chip:disabled {
-  opacity: 0.6;
-  cursor: not-allowed;
-}
+.quick-task:disabled, .caps__action:disabled { opacity: 0.65; cursor: not-allowed; }
 .quick-task__copy {
   display: grid;
   gap: var(--aeg-space-s1);
   min-width: 0;
 }
-.quick-task:nth-child(2) .quick-task__icon {
-  color: var(--aeg-color-editor-cat-human);
-  background: color-mix(in srgb, currentColor 12%, transparent);
-  border-color: color-mix(in srgb, currentColor 26%, transparent);
-}
-.quick-task:nth-child(3) .quick-task__icon {
-  color: var(--aeg-color-brand-hover);
-}
-.quick-task:nth-child(4) .quick-task__icon {
-  color: var(--aeg-color-editor-cat-logic);
-  background: color-mix(in srgb, currentColor 12%, transparent);
-  border-color: color-mix(in srgb, currentColor 26%, transparent);
-}
 .quick-task__copy strong {
   font-size: var(--aeg-font-md);
-  font-weight: var(--aeg-weight-bold);
+  font-weight: var(--aeg-weight-semibold);
 }
 .quick-task__detail,
 .quick-task__rules {
   color: var(--assistant-copy);
   font-size: var(--aeg-font-sm);
+  overflow-wrap: anywhere;
 }
 .quick-task__rules {
   display: flex;
   flex-wrap: wrap;
   gap: var(--aeg-space-s1);
 }
-.quick-task__rules > span {
-  padding-inline: var(--aeg-space-s1);
-  border: 1px solid var(--aeg-color-border);
-  border-radius: var(--aeg-radius-pill);
-  background: var(--aeg-color-sunken);
-  white-space: nowrap;
-}
 .caps {
   display: grid;
-  gap: var(--aeg-space-s3);
-  padding: var(--aeg-space-s3) 0 0;
+  gap: var(--aeg-space-s4);
+  min-width: 0;
+}
+.caps__filters,
+.caps__search,
+.caps__available {
+  display: flex;
+  align-items: center;
+  gap: var(--aeg-space-s2);
+}
+.caps__filters {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  padding-block: 5px;
+  background: var(--assistant-surface);
+  justify-content: space-between;
+  min-width: 0;
+}
+.caps__search {
+  flex: 1;
+  min-width: 0;
+  padding-inline: var(--aeg-space-s3);
+  border: 1px solid var(--assistant-field-edge);
+  border-radius: var(--aeg-radius-md);
+  background: var(--assistant-field);
+  color: var(--assistant-copy);
+}
+.caps__search:focus-within { border-color: var(--assistant-accent); }
+.caps__search input {
+  width: 100%;
+  min-width: 0;
+  height: 40px;
+  font-size: var(--aeg-font-md);
+  color: var(--aeg-color-text);
+  border: 0;
+  box-shadow: none;
+  outline: 0;
+  background: transparent;
+}
+.caps__search input::placeholder { color: var(--assistant-copy); }
+.caps__available {
+  flex: none;
+  font-size: var(--aeg-font-base);
+  cursor: pointer;
+  min-height: 40px;
+}
+.caps__available input {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--assistant-accent);
+}
+.caps__empty, .welcome__loading {
+  color: var(--assistant-copy);
+  font-size: var(--aeg-font-base);
+  margin: 0;
 }
 .caps__group h4 {
-  margin: 0 0 var(--aeg-space-s1);
-  font-size: var(--aeg-font-sm);
-  color: var(--aeg-color-text-secondary);
+  margin: 0 0 var(--aeg-space-s2);
+  font-size: var(--aeg-font-base);
+  color: var(--assistant-copy);
 }
 .caps__row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--aeg-space-s1);
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 282px), 1fr));
+  gap: 1px;
+  border: 1px solid var(--assistant-edge);
+  border-radius: var(--aeg-radius-lg);
+  background: var(--assistant-edge);
+  overflow: clip;
 }
-.caps__chip {
-  display: inline-flex;
-  flex-wrap: wrap;
+.caps__action {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
-  gap: var(--aeg-space-s1);
-  min-height: 30px;
-  padding: var(--aeg-space-s1) var(--aeg-space-s2);
-  border: 1px solid var(--aeg-color-border);
-  border-radius: var(--aeg-radius-pill);
-  background: var(--aeg-color-overview-tile);
+  gap: 3px 10px;
+  min-width: 0;
+  min-height: 46px;
+  padding: 10px 14px;
+  scroll-margin-block-start: 56px;
+  border: 0;
+  background: var(--assistant-card-base);
   color: var(--aeg-color-text);
-  font-size: var(--aeg-font-sm);
+  font-size: var(--aeg-font-base);
+  text-align: left;
+  overflow-wrap: anywhere;
   cursor: pointer;
 }
-.caps__chip:hover:not(:disabled) {
-  border-color: var(--aeg-color-brand-line);
-}
-.caps__chip.is-denied,
-.caps__chip > span {
-  color: var(--aeg-color-text-secondary);
-}
-.welcome__retention {
-  color: var(--aeg-color-text-secondary);
-  font-size: var(--aeg-font-sm);
-}
-.welcome__retention summary {
-  cursor: pointer;
-}
-.welcome__retention p {
-  margin: var(--aeg-space-s2) 0 0;
-}
-.turn {
+.caps__action:last-child:nth-child(odd) { grid-column: 1 / -1; }
+.caps__action:is(:hover, :focus-visible):not(:disabled) { background: var(--assistant-card-top); }
+.caps__action small, .caps__example { color: var(--assistant-copy); font-size: var(--aeg-font-sm); }
+.caps__action small { white-space: nowrap; }
+.caps__example { grid-column: 1 / -1; }
+.caps__arrow { color: var(--assistant-accent); }
+.dialogue, .turn {
   display: flex;
   flex-direction: column;
+  min-width: 0;
   gap: var(--aeg-space-s3);
-  width: min(100%, 760px);
-  margin-inline: auto;
 }
+.dialogue { gap: var(--aeg-space-s5); }
+.dialogue:empty { display: none; }
 .session-reset {
   align-self: center;
   margin: 0;
@@ -1591,20 +2064,33 @@ html[data-theme='dark'] .panel {
   font-size: var(--aeg-font-xs);
 }
 .turn__user {
-  display: grid;
-  justify-items: end;
+  display: flex;
+  align-items: center;
   align-self: flex-end;
-  gap: 5px;
+  gap: var(--aeg-space-s1);
   min-width: 0;
-  max-width: 87%;
+  max-width: 92%;
 }
-.turn__user-label {
-  padding-inline-end: 3px;
-  color: var(--aeg-color-text-secondary);
-  font-size: var(--aeg-font-sm);
-  font-weight: var(--aeg-weight-semibold);
+.turn__reuse, .reply-copy {
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--aeg-radius-md);
+  background: transparent;
+  color: var(--assistant-copy);
+  font-size: var(--aeg-font-base);
+  cursor: pointer;
+}
+.turn__reuse:hover, .reply-copy:hover {
+  color: var(--aeg-color-text);
+  background: var(--aeg-color-brand-soft);
 }
 .bubble-user {
+  min-width: 0;
   max-width: 100%;
   background: var(--assistant-message);
   border: 1px solid var(--assistant-message-edge);
@@ -1612,8 +2098,8 @@ html[data-theme='dark'] .panel {
   border-bottom-right-radius: var(--aeg-radius-sm);
   padding: 10px 15px;
   color: var(--aeg-color-text);
-  font-size: 15px;
-  line-height: 1.6;
+  font-size: var(--aeg-font-md);
+  line-height: var(--aeg-lh-relaxed);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
@@ -1631,15 +2117,7 @@ html[data-theme='dark'] .panel {
   font-size: var(--aeg-font-sm);
   font-weight: var(--aeg-weight-semibold);
 }
-.reply-author span {
-  display: grid;
-  place-items: center;
-  width: 24px;
-  height: 24px;
-  border-radius: 8px;
-  background: var(--aeg-color-brand-soft);
-  color: var(--aeg-color-overview-accent);
-}
+.reply-author .anticon { color: var(--assistant-accent); font-size: var(--aeg-font-md); }
 .frame {
   display: flex;
   gap: var(--aeg-space-s2);
@@ -1665,8 +2143,10 @@ html[data-theme='dark'] .panel {
 }
 .frame--answer {
   align-self: flex-start;
+  align-items: flex-start;
   max-width: 100%;
-  padding: 12px 16px;
+  min-width: 0;
+  padding: var(--aeg-space-s3) var(--aeg-space-s2) var(--aeg-space-s3) var(--aeg-space-s4);
   border: 1px solid var(--assistant-edge);
   border-start-start-radius: var(--aeg-radius-sm);
   border-start-end-radius: var(--aeg-radius-lg);
@@ -1680,8 +2160,10 @@ html[data-theme='dark'] .panel {
   font-size: 16px;
   line-height: 1.65;
   white-space: pre-wrap;
-  max-width: 66ch;
+  text-wrap: pretty;
+  max-width: 76ch;
 }
+.reply-copy { margin-block: -3px; }
 .frame.refusal {
   flex-wrap: wrap;
   padding: var(--aeg-space-s2) var(--aeg-space-s3);
@@ -1743,18 +2225,23 @@ html[data-theme='dark'] .panel {
   border-radius: 50%;
 }
 .jump-latest {
-  display: block;
-  margin: 0 auto var(--aeg-space-s2);
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  margin-inline-start: auto;
   min-height: 32px;
   padding: 0 var(--aeg-space-s3);
   border: 1px solid var(--aeg-color-brand-line);
   border-radius: var(--aeg-radius-pill);
   background: var(--aeg-color-sunken);
-  color: var(--aeg-color-brand-hover);
+  color: var(--assistant-accent);
   font: inherit;
   font-size: var(--aeg-font-xs);
   cursor: pointer;
 }
+.jump-latest:hover { background: var(--aeg-color-brand-soft); }
 .proposal {
   border: 1px solid color-mix(in srgb, var(--aeg-tag-orange-line) 62%, var(--aeg-color-border));
   border-inline-start: 3px solid var(--aeg-tag-orange-text);
@@ -1769,6 +2256,11 @@ html[data-theme='dark'] .panel {
   border-color: var(--assistant-edge);
   background: var(--assistant-card-fill);
 }
+.proposal__actions :deep(.ant-btn) {
+  min-height: 36px;
+  border-radius: var(--aeg-radius-md);
+  padding-inline: var(--aeg-space-s3);
+}
 .proposal__head {
   display: flex;
   align-items: baseline;
@@ -1780,7 +2272,7 @@ html[data-theme='dark'] .panel {
   flex: none;
   font-size: var(--aeg-font-xs);
   font-weight: var(--aeg-weight-semibold);
-  line-height: 16px;
+  line-height: 22px;
   color: var(--aeg-tag-orange-text);
   background: var(--aeg-color-card);
   border: 1px solid var(--aeg-tag-orange-line);
@@ -1818,6 +2310,21 @@ html[data-theme='dark'] .panel {
   color: var(--aeg-color-text-secondary);
   border-color: var(--aeg-color-border);
 }
+.proposal__badge[data-state='result'] {
+  color: var(--aeg-color-text);
+  background: var(--assistant-card-base);
+  border-color: var(--assistant-edge);
+}
+.proposal__badge[data-status='已执行'] {
+  color: var(--aeg-tag-green-text);
+  background: var(--aeg-tag-green-bg);
+  border-color: var(--aeg-tag-green-line);
+}
+.proposal__badge:is([data-status='执行失败'], [data-status='已拒绝']) {
+  color: var(--aeg-tag-red-text);
+  background: var(--aeg-tag-red-bg);
+  border-color: var(--aeg-tag-red-line);
+}
 .proposal__details p {
   margin: 0 0 var(--aeg-space-s1);
   overflow-wrap: anywhere;
@@ -1835,27 +2342,64 @@ html[data-theme='dark'] .panel {
   overflow-wrap: anywhere;
 }
 .decision {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 16px;
   font-size: var(--aeg-font-sm);
   color: var(--aeg-color-text-secondary);
   word-break: break-word;
 }
+.decision button {
+  min-height: 36px;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+  color: var(--aeg-color-overview-accent);
+  font: inherit;
+  overflow-wrap: anywhere;
+  text-align: left;
+  background: transparent;
+}
+.decision button:hover { text-decoration: underline; }
 .error {
-  color: var(--aeg-color-status-danger);
-  font-size: var(--aeg-font-sm);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-inline: var(--aeg-space-s2);
   margin: 0 0 var(--aeg-space-s2);
+  border-radius: var(--aeg-radius-md);
+  background: var(--aeg-tag-red-bg);
+  color: var(--aeg-tag-red-text);
+  font-size: var(--aeg-font-base);
+  overflow-wrap: anywhere;
 }
 .composer {
   flex: none;
-  margin: 0 var(--aeg-space-s3) var(--aeg-space-s3);
-  border: 1px solid var(--assistant-edge);
-  border-radius: var(--aeg-radius-xl);
-  padding: 10px var(--aeg-space-s3) 6px;
-  background: var(--assistant-card-base);
-  box-shadow: inset 0 1px 0 var(--aeg-color-glass-border), var(--aeg-shadow-sm);
+  align-self: center;
+  width: min(calc(100% - 2 * var(--assistant-gutter)), var(--assistant-max));
+  max-height: 76%;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: var(--aeg-space-s1) 2px var(--aeg-space-s2);
+  scrollbar-width: thin;
 }
-.panel--compact .composer {
-  margin: 0 var(--aeg-space-s3) var(--aeg-space-s3);
-  padding: 8px 9px 4px;
+.composer__session {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--aeg-space-s1) var(--aeg-space-s3);
+  color: var(--assistant-copy);
+  font-size: var(--aeg-font-sm);
+  overflow-wrap: anywhere;
+  margin-bottom: var(--aeg-space-s2);
+}
+.composer__session button { color: var(--assistant-accent); }
+.composer__hint {
+  margin: 0 0 var(--aeg-space-s2);
+  color: var(--aeg-tag-orange-text);
+  font-size: var(--aeg-font-base);
+  overflow-wrap: anywhere;
 }
 .composer__context {
   display: grid;
@@ -1874,7 +2418,8 @@ html[data-theme='dark'] .panel {
   font-size: var(--aeg-font-sm);
 }
 .composer__context :deep(.ant-input) {
-  min-height: 32px;
+  min-height: 36px;
+  font-size: var(--aeg-font-md);
   border-color: var(--assistant-field-edge);
   border-radius: var(--aeg-radius-md);
   background: var(--assistant-field);
@@ -1885,39 +2430,33 @@ html[data-theme='dark'] .panel {
 }
 .composer__box {
   display: flex;
-  align-items: flex-end;
+  flex-direction: column;
+  gap: var(--aeg-space-s2);
+  padding: var(--aeg-space-s3);
   border: 1px solid var(--assistant-field-edge);
   border-radius: var(--aeg-radius-lg);
   background: var(--assistant-field);
-  padding: var(--aeg-space-s2) var(--aeg-space-s3);
   transition: border-color var(--aeg-motion-base), box-shadow var(--aeg-motion-base);
 }
 .composer__box:focus-within {
-  border-color: var(--aeg-color-overview-accent);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--aeg-color-overview-accent) 30%, transparent);
+  border-color: var(--assistant-accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--assistant-accent) 24%, transparent);
 }
 .composer__box :deep(.ant-input) {
-  min-height: 40px;
-  padding: 0;
+  min-height: 24px;
+  padding: 0 var(--aeg-space-s1);
   border: none;
   box-shadow: none;
   background: transparent;
   resize: none;
   color: var(--aeg-color-text);
-  font-size: 16px;
-  line-height: 1.5;
+  font-size: var(--aeg-font-md);
+  line-height: var(--aeg-lh-normal);
 }
-.composer :deep(.ant-input::placeholder) {
-  color: var(--assistant-copy);
-}
-.composer__actions {
-  flex: none;
-  display: flex;
-  align-items: center;
-  gap: var(--aeg-space-s1);
-}
+.composer :deep(.ant-input::placeholder) { color: var(--assistant-copy); }
+.composer__actions { flex: none; }
 .composer__actions :deep(.ant-btn) {
-  min-height: 36px;
+  min-height: 40px;
   border-radius: var(--aeg-radius-md);
 }
 .composer__meta .composer__actions :deep(.ant-btn-primary:not(:disabled)) {
@@ -1925,126 +2464,109 @@ html[data-theme='dark'] .panel {
   border-color: var(--aeg-color-masthead-tab);
   color: var(--aeg-color-masthead-tab-ink);
   font-weight: var(--aeg-weight-semibold);
-  box-shadow: var(--aeg-shadow-sm);
 }
-.composer__meta .composer__actions :deep(.ant-btn-primary:not(:disabled):hover) {
-  filter: brightness(1.08);
-}
-.composer__actions :deep(.ant-btn-text) {
-  color: var(--aeg-color-text-secondary);
-}
+.composer__meta .composer__actions :deep(.ant-btn-primary:not(:disabled):hover) { filter: brightness(1.08); }
 .composer__meta,
 .composer__foot {
-  margin-top: var(--aeg-space-s2);
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: var(--aeg-space-s2);
 }
 .composer__foot {
-  padding-top: 2px;
-  margin-top: 3px;
-  border-top: 1px solid var(--assistant-edge);
+  gap: var(--aeg-space-s1);
+  padding-top: var(--aeg-space-s1);
 }
 .composer__tools,
 .composer__suggestion {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 2px 6px;
+  gap: 2px var(--aeg-space-s2);
   min-width: 0;
 }
 .composer__suggestion {
-  padding: 4px 7px;
+  padding: var(--aeg-space-s1) var(--aeg-space-s2);
   margin-bottom: var(--aeg-space-s2);
   border-radius: var(--aeg-radius-md);
   background: var(--aeg-color-brand-soft);
   color: var(--aeg-color-text);
-  font-size: var(--aeg-font-sm);
+  font-size: var(--aeg-font-base);
 }
+.composer__suggestion strong { color: var(--aeg-tag-orange-text); }
 .composer__tool {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  min-height: 30px;
-  padding: 3px 7px;
+  justify-content: center;
+  gap: var(--aeg-space-s1);
+  min-height: 32px;
+  padding: var(--aeg-space-s1) var(--aeg-space-s2);
   border: 0;
-  border-radius: 8px;
+  border-radius: var(--aeg-radius-md);
   background: transparent;
   color: var(--assistant-copy);
   font-size: var(--aeg-font-sm);
-  white-space: nowrap;
   cursor: pointer;
+  white-space: nowrap;
 }
+.composer__tools .composer__tool {
+  font-size: var(--aeg-font-base);
+  min-height: 36px;
+}
+.composer__tool .anticon { font-size: var(--aeg-font-base); }
 .composer__tool:is(:hover, [aria-expanded='true']):not(:disabled) {
   color: var(--aeg-color-text);
   background: var(--aeg-color-brand-soft);
 }
-.composer__tool:disabled { opacity: .5; cursor: default; }
-.composer__region {
-  max-width: 8ch;
+.composer__tool:disabled { opacity: .65; cursor: default; }
+.composer__region,
+.composer__seat > span:last-child {
+  max-width: 16ch;
   overflow: hidden;
-  color: var(--aeg-color-text-muted);
-  font-variant-numeric: tabular-nums;
   text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
 }
-.composer__info {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 0 8px;
-  min-width: 0;
-  color: var(--aeg-color-text-secondary);
-  font-size: var(--aeg-font-sm);
-}
+.composer__region { max-width: 8ch; }
 .composer__seat {
-  display: block;
-  color: var(--aeg-color-overview-accent);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.composer__identity {
-  display: flex;
-  align-items: baseline;
-  gap: var(--aeg-space-s2);
   min-width: 0;
+  color: var(--assistant-accent);
 }
-.composer__identity .composer__seat { flex: none; max-width: 22ch; }
 .composer__count {
+  margin-left: auto;
   display: flex;
-  flex-wrap: wrap;
-  gap: 0 var(--aeg-space-s2);
+  align-items: center;
+  gap: var(--aeg-space-s4);
+  color: var(--assistant-copy);
   font-variant-numeric: tabular-nums;
-}
-.composer__session {
-  display: block;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  font-size: var(--aeg-font-sm);
   white-space: nowrap;
-  max-width: 23ch;
-  font-size: var(--aeg-font-xs);
 }
-
-.panel--page .chat,
-.panel--page .side-pane {
-  border-radius: 15px;
+.report-follow { display: flex; flex-wrap: wrap; gap: 8px; }
+.report-follow:empty { display: none; }
+.report-follow button {
+  display: inline-flex; justify-content: center; align-items: center; gap: 6px;
+  padding: 0 12px; min-height: 40px; border-radius: 10px;
+  color: var(--aeg-color-overview-accent); background: var(--aeg-color-brand-soft);
+  border: 1px solid var(--aeg-color-brand-line); font: inherit; cursor: pointer;
 }
-.panel--page:not(.panel--compact) .welcome {
-  gap: var(--aeg-space-s3);
-}
-.panel--page:not(.panel--compact) .quick-task {
-  min-height: 72px;
-  padding: var(--aeg-space-s2) var(--aeg-space-s3);
-}
-.panel--page .composer {
-  border-radius: var(--aeg-radius-lg);
-}
+.report-follow button:hover { border-color: currentColor; }
 :global(.assistant-report-dialog .ant-modal-content) {
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100dvh - 48px);
   border: 1px solid var(--aeg-color-border-strong);
   border-radius: var(--aeg-radius-xl);
   background: var(--aeg-color-elevated);
   box-shadow: var(--aeg-shadow-lg);
+}
+:global(.assistant-report-dialog .ant-modal-body) {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  min-height: 0;
+  scrollbar-width: thin;
+  margin-inline: -4px;
+  padding-inline: 4px;
+  padding-bottom: 4px;
 }
 :global(.assistant-report-dialog .ant-modal-header) {
   padding-block-end: var(--aeg-space-s3);
@@ -2061,70 +2583,62 @@ html[data-theme='dark'] .panel {
   opacity: 1;
 }
 
-@media (max-height: 850px) {
-  .panel--page:not(.panel--compact) .chat__scroll { padding: var(--aeg-space-s3); }
-  .panel--page:not(.panel--compact) .welcome__intro { padding-block: 15px; }
-  .panel--page:not(.panel--compact) .welcome__copy h2 { font-size: clamp(22px, 3.6cqi, 26px); }
-  .panel--page:not(.panel--compact) .welcome__copy p { margin-top: var(--aeg-space-s1); }
-  .panel--page:not(.panel--compact) .quick-task { min-height: 68px; }
-  .panel--page:not(.panel--compact) .quick-task__copy { gap: 2px; }
+@media (max-height: 750px) {
+  .chat__scroll { padding-block: var(--aeg-space-s3); }
+  .welcome { gap: var(--aeg-space-s3); }
+  .quick-task { min-height: 66px; padding-block: var(--aeg-space-s2); }
+  .composer__box { gap: var(--aeg-space-s1); padding-block: var(--aeg-space-s2); }
 }
-@container assistant-chat (max-width: 320px) {
-  .composer__keys {
-    display: none;
-  }
+@container assistant-chat (max-width: 700px) {
+  .composer__keys, .welcome__intro::after { display: none; }
+  .quick-task { padding: var(--aeg-space-s3); }
+  .quick-task__arrow { display: none; }
+}
+@container assistant-chat (max-width: 550px) {
+  .jump-latest { width: 32px; padding: 0; }
+  .jump-latest > span:last-child { display: none; }
+  .turn__assistant:has(.result__evidence) .frame--answer .body { text-wrap: balance; word-break: keep-all; }
+  .welcome { gap: var(--aeg-space-s3); }
+  .welcome__grid { gap: var(--aeg-space-s2); }
+  .welcome__intro p { margin-block-start: var(--aeg-space-s1); }
+  .quick-task { gap: var(--aeg-space-s2); min-height: 60px; }
+  .quick-task__icon { font-size: var(--aeg-font-md); width: 28px; height: 28px; border-radius: 8px; }
+  .quick-task__copy strong { font-size: var(--aeg-font-base); }
+  .quick-task__detail { display: none; }
+  .dockbar__chevron { display: none; }
+  .dockbar__button { justify-content: center; }
+  .turn__assistant { max-width: 100%; }
+  .composer__box { padding: var(--aeg-space-s3) var(--aeg-space-s2) var(--aeg-space-s2); }
+  .composer__tool { padding-inline: var(--aeg-space-s1); min-height: 36px; }
+  .composer__tools { gap: var(--aeg-space-s1); }
+  .composer__tools .composer__tool { font-size: var(--aeg-font-sm); }
+  .composer__region { max-width: 6ch; }
+  .composer__actions :deep(.ant-btn) { padding-inline: var(--aeg-space-s2); }
+  .composer__foot { gap: 0; }
+  .composer__info { min-width: 32px; }
+  .composer__count { margin-right: var(--aeg-space-s1); }
+  .frame--answer { padding-left: var(--aeg-space-s3); gap: var(--aeg-space-s1); }
 }
 @container assistant-chat (max-width: 410px) {
-  .quick-task {
-    align-items: flex-start;
-    min-height: 60px;
-    padding: var(--aeg-space-s2);
-  }
-  .quick-task__arrow, .quick-task__detail { display: none; }
-  .quick-task__icon {
-    width: 28px;
-    height: 28px;
-    flex-basis: 28px;
-  }
-  .quick-task__copy strong {
-    font-size: var(--aeg-font-base);
-  }
-  .dockbar__chevron {
-    display: none;
-  }
-  .composer__keys { display: none; }
-  .composer__tool { min-height: 34px; padding-inline: 4px; }
+  .composer__tools .composer__tool :deep(.anticon) { display: none; }
+  .composer__tools .composer__tool { padding-inline: var(--aeg-space-s1); }
   .composer__region { display: none; }
-  .composer__session { max-width: 15ch; }
-  .panel--page.panel--compact .welcome {
-    gap: var(--aeg-space-s3);
-  }
-  .panel--page.panel--compact .welcome__intro {
-    padding: var(--aeg-space-s3);
-  }
-  .panel--page.panel--compact .welcome__copy h2 {
-    font-size: var(--aeg-font-lg);
-  }
-  .panel--page.panel--compact .quick-task {
-    flex-direction: row;
-    gap: var(--aeg-space-s1);
-    min-height: 60px;
-    padding: var(--aeg-space-s2);
-  }
+  .composer__meta { gap: 0; }
 }
 @container assistant-chat (max-width: 340px) {
-  .panel--compact .welcome { gap: var(--aeg-space-s2); }
-  .panel--compact .welcome__intro { padding: var(--aeg-space-s2); }
-  .welcome__intro::before { display: none; }
-  .welcome__mark { width: 32px; height: 32px; flex-basis: 32px; }
-  .welcome__copy p { font-size: var(--aeg-font-sm); margin-top: 4px; }
-  .panel--page.panel--compact .quick-task { min-height: 49px; }
+  .composer__seat-prefix { display: none; }
+  .jump-latest { margin-inline: 2px; }
+  .quick-task { padding: var(--aeg-space-s2); min-height: 50px; }
+  .composer__tools { gap: 0; }
+  .composer__seat > span:last-child { max-width: 11ch; }
+  .composer__actions :deep(.ant-btn) { padding-inline: var(--aeg-space-s2); }
 }
 @container assistant-chat (max-width: 300px) {
-  .composer__tools { gap: 2px; }
-  .composer__tools .composer__tool :deep(.anticon) { display: none; }
-  .composer__actions :deep(.ant-btn) { padding-inline: 9px; }
-  .composer__identity .composer__session { display: none; }
+  .quick-task { gap: 5px; }
+  .quick-task__icon { width: 20px; height: 24px; background: none; }
+  .composer__actions :deep(.ant-btn-primary .anticon) { display: none; }
+  .composer__actions :deep(.ant-btn-primary span) { margin-inline: 0; }
+  .composer__tools .composer__tool { padding-inline: 3px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .dockpane-enter-active,

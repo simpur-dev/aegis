@@ -11,13 +11,19 @@
 
 import { computed, onMounted, ref, useId, watch } from 'vue'
 
+import type { AlertDto } from '@/api/alerts'
+import { assistantIdentity, assistantKeyPresent, setAssistantKey, verifyAssistantKey } from '@/api/assistant'
 import { clearOperatorSeat, lookupOperatorSeat, operatorSeat, setOperatorSeat } from '@/api/operatorSeat'
 import { RISK_LABELS, type RiskLevel } from '@/api/types'
 import { useAlerts } from '@/composables/useAlerts'
+import { useAssistantCapabilities } from '@/composables/useAssistantCapabilities'
+import { formatOperatingTime } from '@/utils/clock'
 
-const props = defineProps<{ warningId?: string }>()
+const props = defineProps<{ warningId?: string; assistant?: boolean; selectedWarning?: string }>()
+const emit = defineEmits<{ ask: [question: string] }>()
+const { capabilities } = useAssistantCapabilities()
 const pendingOnly = defineModel<boolean>('pendingOnly', { default: false })
-const { cards, syncing, syncError, openCards, urgentCards, refresh, ack, transfer, snooze, snoozeActive: isSnoozed, notices, noticeError, dismissNotice } =
+const { syncing, syncError, openCards, urgentCards, refresh, ack, transfer, snooze, snoozeActive: isSnoozed, notices, noticeError, dismissNotice } =
   useAlerts()
 
 const seatDraft = ref(operatorSeat.value)
@@ -28,34 +34,59 @@ const seatError = ref('')
 const checkingSeat = ref(false)
 const busyId = ref('')
 const message = ref('')
+const keyDraft = ref('')
+const keyError = ref('')
+const verifying = ref(false)
+const transferTarget = ref('')
+const transferringId = ref('')
 let seatCheck = 0
 
 const seatRoles = { duty: '值班员', lead: '值班长', admin: '管理员' }
 const confirmedSeat = computed(() => {
   const profile = seatProfile.value
   if (!profile?.active || profile.operator_id !== operatorSeat.value || !profile.role) return ''
-  return `${profile.display_name || profile.operator_id} · ${seatRoles[profile.role]}`
+  const role = seatRoles[profile.role]
+  return profile.display_name === role ? role : `${profile.display_name || profile.operator_id} · ${role}`
 })
 
 onMounted(() => {
   refresh()
-  void checkSeat(operatorSeat.value)
+  if (operatorSeat.value) void checkSeat(operatorSeat.value)
 })
 
-watch(operatorSeat, (seat) => {
+watch(assistantIdentity, ({ seat }, previous) => {
+  keyDraft.value = keyError.value = ''
+  if (seat === previous.seat && previous.serviceRevision === assistantIdentity.value.serviceRevision) return
+  ++seatCheck
+  checkingSeat.value = false
+  transferringId.value = transferTarget.value = ''
   seatDraft.value = seat
-  message.value = ''
-  if (seatProfile.value?.operator_id !== seat) {
+  message.value = seatError.value = ''
+  if (seatProfile.value?.operator_id !== seat || previous.serviceRevision !== assistantIdentity.value.serviceRevision) {
     seatProfile.value = null
-    void checkSeat(seat)
+    if (seat) void checkSeat(seat)
   }
 })
+
+async function validatePersonalKey(): Promise<void> {
+  if (verifying.value || !confirmedSeat.value || seatDraft.value.trim() !== operatorSeat.value) return
+  const identity = assistantIdentity.value
+  verifying.value = true
+  keyError.value = ''
+  try {
+    await verifyAssistantKey(keyDraft.value)
+  } catch (error) {
+    if (assistantIdentity.value === identity) keyError.value = error instanceof Error ? error.message : '认证失败，请重试。'
+  } finally {
+    keyDraft.value = ''
+    verifying.value = false
+  }
+}
 
 const levelLabel = (level: number): string => RISK_LABELS[(level as RiskLevel) in RISK_LABELS ? (level as RiskLevel) : 5]
 
 function timeOf(card: { created_at: string }): string {
-  const moment = Date.parse(card.created_at)
-  return Number.isFinite(moment) ? new Date(moment).toLocaleTimeString('zh-CN', { hour12: false }) : '时间未取到'
+  return formatOperatingTime(card.created_at)
 }
 
 function canAct(): boolean {
@@ -66,34 +97,36 @@ function canAct(): boolean {
   return false
 }
 
-async function run(card: (typeof cards.value)[number], action: () => Promise<string>): Promise<void> {
+async function run(card: AlertDto, action: () => Promise<string>): Promise<void> {
   if (busyId.value !== '' || !canAct()) return
   busyId.value = card.alert_id || card.warning_id
-  message.value = await action()
-  busyId.value = ''
+  const identity = assistantIdentity.value
+  try {
+    const result = await action()
+    if (identity === assistantIdentity.value) message.value = result
+  } finally {
+    busyId.value = ''
+  }
 }
 
-const onAck = (card: (typeof cards.value)[number]) => run(card, () => ack(card))
-const onSnooze = (card: (typeof cards.value)[number]) => run(card, () => snooze(card, 15))
+const onAck = (card: AlertDto) => run(card, () => ack(card))
+const onSnooze = (card: AlertDto) => run(card, () => snooze(card, 15))
 
-const transferTarget = ref('')
-const transferringId = ref('')
-
-function toggleTransfer(card: (typeof cards.value)[number]): void {
+function toggleTransfer(card: AlertDto): void {
   if (!canAct()) return
   transferringId.value = transferringId.value === card.alert_id ? '' : card.alert_id
   transferTarget.value = ''
   message.value = ''
 }
 
-async function confirmTransfer(card: (typeof cards.value)[number]): Promise<void> {
+async function confirmTransfer(card: AlertDto): Promise<void> {
   const target = transferTarget.value.trim()
   if (target === '') {
     message.value = '请输入受理席位编号。'
     return
   }
   await run(card, () => transfer(card, target))
-  transferringId.value = ''
+  if (!message.value) transferringId.value = ''
 }
 
 async function checkSeat(seat: string, save = false): Promise<void> {
@@ -143,9 +176,9 @@ const shown = computed(() => {
     <header class="alerts__bar">
       <span class="alerts__title">{{ listTitle }}</span>
       <span v-if="shown.length" class="alerts__count" :aria-label="`${shown.length} 条${listTitle}`">{{ shown.length }}</span>
-      <span v-if="syncing" class="alerts__sync">对账中…</span>
+      <span v-if="syncing" class="alerts__sync">同步中…</span>
       <span v-else-if="syncError" class="alerts__sync alerts__sync--bad">{{ syncError }}</span>
-      <button class="alerts__refresh" type="button" data-testid="alert-refresh" @click="refresh()">对账</button>
+      <button class="alerts__refresh" type="button" data-testid="alert-refresh" :disabled="syncing" @click="refresh()">刷新</button>
       <button v-if="pendingOnly" class="alerts__refresh" type="button" @click="pendingOnly = false">全部在案</button>
     </header>
 
@@ -158,7 +191,7 @@ const shown = computed(() => {
           v-model="seatDraft"
           class="alerts__seat-input"
           data-testid="alert-seat"
-          placeholder="输入已配置的席位编号"
+          placeholder="输入席位编号"
           autocomplete="off"
           spellcheck="false"
           maxlength="32"
@@ -172,16 +205,30 @@ const shown = computed(() => {
           data-testid="alert-seat-confirm"
           :disabled="checkingSeat || busyId !== ''"
         >
-          {{ checkingSeat ? '验证中' : '确认席位' }}
+          {{ checkingSeat ? '验证中' : confirmedSeat && seatDraft.trim() !== operatorSeat ? '切换席位' : '确认席位' }}
         </button>
       </form>
       <div :id="`${seatInputId}-status`" class="alerts__seat-status" aria-live="polite">
         <p v-if="confirmedSeat" class="alerts__seat-current" data-testid="alert-seat-current">当前使用 {{ confirmedSeat }}</p>
         <p v-if="seatError" class="alerts__message" data-testid="alert-seat-error">{{ seatError }}</p>
-        <p v-else-if="!confirmedSeat" class="alerts__seat-help">确认后可用于告警接手、任务认领和助手处置。</p>
+        <p v-else-if="!confirmedSeat" class="alerts__seat-help">查询可直接使用。接手告警或认领任务前请确认席位。</p>
         <button v-if="operatorSeat" class="alerts__seat-clear" type="button" :disabled="checkingSeat || busyId !== ''" @click="leaveSeat">
           退出席位
         </button>
+      </div>
+      <div v-if="assistant && (capabilities?.strong_auth || assistantKeyPresent)" class="alerts__key">
+        <div v-if="assistantKeyPresent" class="alerts__seat-status">
+          <span>{{ capabilities?.key_verified ? '个人令牌已验证' : '个人令牌待核验' }}</span>
+          <button type="button" class="alerts__seat-clear" @click="setAssistantKey('')">清除令牌</button>
+        </div>
+        <form v-else-if="confirmedSeat && seatDraft.trim() === operatorSeat" class="alerts__seat-form" @submit.prevent="validatePersonalKey">
+          <label class="alerts__seat-label" :for="seatInputId + '-key'">个人令牌</label>
+          <input :id="seatInputId + '-key'" v-model="keyDraft" type="password" autocomplete="off"
+            class="alerts__seat-input" placeholder="仅本次助手会话使用" data-testid="assistant-key" :disabled="verifying" />
+          <button class="alert__btn" type="submit" :disabled="verifying || !keyDraft.trim()">{{ verifying ? '验证中' : '验证令牌' }}</button>
+        </form>
+        <p v-else class="alerts__seat-help">助手处置需先确认席位，再验证个人令牌。</p>
+        <p v-if="keyError" class="alerts__message" role="alert">{{ keyError }}</p>
       </div>
     </div>
 
@@ -201,28 +248,34 @@ const shown = computed(() => {
         v-for="card in shown"
         :key="card.warning_id"
         class="alert"
-        :class="{ 'alert--drill': card.drill }"
+        :class="{ 'alert--drill': card.drill, 'alert--selected': card.warning_id === selectedWarning }"
+        :aria-current="card.warning_id === selectedWarning ? 'true' : undefined"
         data-testid="alert-card"
       >
         <span class="alert__level" :style="{ color: `var(--aeg-risk-text-${card.level})` }">
-          {{ levelLabel(card.level) }}{{ card.level }}级
+          {{ levelLabel(card.level) }}
         </span>
         <div class="alert__body">
           <p class="alert__headline">
-            <strong>{{ card.title || '标题未取到' }}</strong>
+            <strong>{{ card.title || (card.region_code ? card.region_code + ' 区域预警' : '区域预警') }}</strong>
             <span v-if="card.drill" class="alert__flag">演练</span>
             <span v-if="card.status === 'escalated'" class="alert__flag">已升级</span>
             <span v-if="card.status === 'acked'" class="alert__flag alert__flag--muted">已接手</span>
-            <span v-if="isSnoozed(card)" class="alert__flag alert__flag--muted">稍后提醒中</span>
+            <span v-if="card.snooze_until && isSnoozed(card)" class="alert__flag alert__flag--muted">
+              {{ formatOperatingTime(card.snooze_until).slice(11, 16) }} 再提醒
+            </span>
           </p>
           <p class="alert__meta">
-            {{ card.region_code || '区域未取到' }} ｜ {{ timeOf(card) }}
+            <template v-if="card.region_code && !card.title?.includes(card.region_code)">{{ card.region_code }} · </template>
+            <time :datetime="card.created_at" title="北京时间">{{ timeOf(card) }}</time>
             <template v-if="card.assigned_to">｜ 处置 {{ card.assigned_to }}</template>
             <template v-if="card.ack_by">｜ 确认 {{ card.ack_by }}</template>
           </p>
           <p v-if="busyId === (card.alert_id || card.warning_id)" class="alert__busy">执行中…</p>
 
           <div class="alert__actions">
+            <button v-if="assistant && card.warning_id" type="button" class="alert__btn alert__btn--explain"
+              data-testid="alert-explain" @click="emit('ask', '解释预警 ' + card.warning_id)">解读</button>
             <button
               v-if="card.status !== 'acked'"
               class="alert__btn alert__btn--primary"
@@ -233,21 +286,21 @@ const shown = computed(() => {
             >
               接手
             </button>
-            <button class="alert__btn" type="button" data-testid="alert-transfer" :disabled="busyId !== ''" @click="toggleTransfer(card)">
+            <button v-if="seatProfile?.role !== 'duty'" class="alert__btn" type="button" data-testid="alert-transfer" :disabled="busyId !== ''" @click="toggleTransfer(card)">
               转派
             </button>
             <button class="alert__btn" type="button" data-testid="alert-snooze" :disabled="busyId !== ''" @click="onSnooze(card)">
-              稍后15分
+              稍后 15 分
             </button>
           </div>
-          <div v-if="transferringId === card.alert_id" class="alert__transfer">
-            <input v-model="transferTarget" class="alert__transfer-input" placeholder="受理席位 ID" @keyup.enter="confirmTransfer(card)" />
-            <button class="alert__btn alert__btn--primary" type="button" @click="confirmTransfer(card)">确认转派</button>
+          <div v-if="transferringId && transferringId === card.alert_id" class="alert__transfer">
+            <input v-model="transferTarget" class="alert__transfer-input" aria-label="受理席位编号" placeholder="受理席位编号" @keyup.enter="confirmTransfer(card)" />
+            <button class="alert__btn alert__btn--primary" type="button" :disabled="busyId !== ''" @click="confirmTransfer(card)">确认转派</button>
           </div>
         </div>
       </li>
     </ul>
-    <p v-if="shown.length === 0" class="alerts__empty">
+    <p v-if="shown.length === 0 && !syncing && !syncError" class="alerts__empty">
       {{ warningId ? '这条预警暂无在案告警。' : pendingOnly ? '当前没有待确认的红色或橙色告警。' : '当前没有在案告警。新预警发布后会自动出现在这里。' }}
     </p>
   </section>
@@ -305,12 +358,10 @@ const shown = computed(() => {
 
 .alerts__seat {
   display: grid;
-  gap: var(--aeg-space-s1);
-  padding: var(--aeg-space-s2);
-  border: 1px solid var(--assistant-edge, var(--aeg-color-border));
-  border-radius: var(--aeg-radius-md);
-  background: var(--assistant-card-base, var(--aeg-color-card));
+  gap: 6px;
+  padding-bottom: 4px;
 }
+.alerts__key { min-width: 0; font-size: 13px; color: var(--assistant-copy, var(--aeg-color-text-secondary)); }
 .alerts__seat-form,
 .alerts__seat-status {
   display: flex;
@@ -351,8 +402,8 @@ const shown = computed(() => {
   border-radius: var(--aeg-radius-sm);
   background: var(--assistant-field, var(--aeg-color-card));
   color: var(--aeg-color-text);
-  font-size: var(--aeg-font-xs);
-  min-height: 28px;
+  font-size: 14px;
+  min-height: 34px;
   padding: var(--aeg-space-s1) var(--aeg-space-s2);
 }
 .alerts__seat-input::placeholder { color: var(--assistant-copy, var(--aeg-color-text-secondary)); }
@@ -427,6 +478,10 @@ const shown = computed(() => {
 .alert--drill {
   border-left-color: var(--aeg-tag-orange-line);
 }
+.alert--selected {
+  border-color: color-mix(in srgb, var(--aeg-color-overview-accent) 56%, var(--assistant-edge));
+  box-shadow: inset 3px 0 var(--aeg-color-overview-accent);
+}
 .alert__level {
   flex: none;
   font-size: var(--aeg-font-xs);
@@ -446,7 +501,7 @@ const shown = computed(() => {
   display: flex;
   align-items: baseline;
   flex-wrap: wrap;
-  gap: var(--aeg-space-s2);
+  gap: 3px var(--aeg-space-s2);
   font-size: var(--aeg-font-base);
   color: var(--aeg-color-text);
   overflow-wrap: anywhere;
@@ -467,6 +522,7 @@ const shown = computed(() => {
   margin: 2px 0 0;
   font-size: var(--aeg-font-sm);
   color: var(--assistant-copy, var(--aeg-color-text-secondary));
+  font-variant-numeric: tabular-nums;
 }
 .alert__busy {
   margin: 2px 0 0;
@@ -477,18 +533,25 @@ const shown = computed(() => {
 .alert__actions {
   display: flex;
   flex-wrap: wrap;
-  gap: var(--aeg-space-s2);
+  gap: 6px;
   margin-top: var(--aeg-space-s2);
 }
 .alert__btn {
-  min-height: 30px;
+  min-height: 32px;
   border: 1px solid var(--assistant-edge, var(--aeg-color-border-strong));
   border-radius: var(--aeg-radius-sm);
   background: var(--assistant-card-base, transparent);
   color: var(--assistant-copy, var(--aeg-color-text-secondary));
   font-size: var(--aeg-font-sm);
-  padding: 2px 10px;
+  padding: 2px 8px;
   cursor: pointer;
+}
+.alert__btn--explain { color: var(--aeg-color-overview-accent); }
+.alert__btn:hover:not(:disabled), .alerts__refresh:hover:not(:disabled) { border-color: var(--aeg-color-brand); }
+@media (pointer: coarse) {
+  .alert__btn, .alerts__refresh, .alerts__seat-input, .alerts__seat-clear { min-height: 42px; }
+  .alert__btn { min-width: 44px; }
+  .alerts__seat-input, .alert__transfer-input { font-size: 16px; }
 }
 /* 实底主色 + 反色字：浅底蓝字实测 4.37:1 过不了 11px 的 4.5 门槛（e2e 对比度判据），
    白压浅主色 5.98:1、深字压深主色 5.37:1，两主题都过 */

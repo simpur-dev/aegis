@@ -1,38 +1,66 @@
-/**
- * 语义交互契约层（后端 `backend/src/aegis/api/assistant_api.py` 的前端视图）。
- *
- * 与 `@/api/workflow.ts`、`@/api/map.ts` 同一隔离边界：自带 axios 实例与错误包装，
- * **不**从 `@/api/client` 导入符号，其他 agent 改动通用客户端时不波及这里。
- *
- * 后端事实（决定本模块能声明什么，不臆造）：
- * - 路由四条形：`GET /capabilities`（assistant_api.py:70）、`POST /chat`（:75）、
- *   `POST /confirm`（:104）、`GET /sessions/{session_id}`（:110）；
- * - 出口开关是配置面的：`AEGIS_ASSISTANT_ENABLED=false` 时整段路由**不挂载**
- *   （`api/app.py` 的 `if cfg.assistant_enabled:`），此时四条都读成 404；语义腿没装配时是 503 +
- *   `detail.code = "E_ASSISTANT_UNAVAILABLE"`（assistant_api.py:57-63）。
- *   两者都得原样外显成"这个出口不存在/这条腿没接上"，不许渲染成"没有回复"；
- * - 请求体 `extra="forbid"`（assistant_api.py:33）：多一个字段就是 422，
- *   所以提交前用 `toChatBody` 收敛白名单，snake_case 一律不转；
- * - `session_id` 口径 `^[A-Za-z0-9_-]{4,64}$`（assistant_api.py:29）：由 `meta`/`proposal`
- *   帧回给前端，前端不自己造（造出来的大概率不合模式，白吃一次 422）；
- * - `/chat` 是 **POST + SSE**，帧形如 `data: {json}\n\n`，另有注释帧 `: keep-alive\n\n`
- *   （assistant_api.py:145）。EventSource 只能发 GET，所以这里必须用
- *   `fetch` + `response.body.getReader()` 自己按空行切帧；
- * - 一帧的字典是 `{type, ...data}` 平铺的（services/assistant.py:157 `as_dict`），
- *   帧类型集合见 services/assistant.py:283-330 与 :480-512。
- */
+/** 对应 backend/src/aegis/api/assistant_api.py。对话走 POST + SSE，确认和核对以动作编号定位。 */
 
 import axios, { AxiosError, type AxiosInstance, type AxiosRequestConfig } from 'axios'
+import { computed, readonly, shallowRef, watch } from 'vue'
 
 import { describeValidationDetail } from '@/utils/validationDetail'
-import { installOperatorHeader, operatorHeaders } from '@/api/operatorSeat'
-import { installServiceToken, tokenHeaders } from '@/api/serviceToken'
+import { installOperatorHeader, operatorHeaders, operatorSeat } from '@/api/operatorSeat'
+import { authRejected, installServiceToken, serviceToken, tokenHeaders } from '@/api/serviceToken'
 import { drainSseData, splitSseData } from '@/utils/sse'
 
 const http = axios.create({ baseURL: '/', timeout: 20_000 })
+// 先区分助手个人令牌与服务令牌。个人令牌失效时全站仍能正常访问。
+http.interceptors.response.use(undefined, (error: unknown) => {
+  if (error instanceof AxiosError && error.response?.status === 401) {
+    const failure = credentialError(error.response.data)
+    if (failure) throw failure
+  }
+  throw error
+})
 installServiceToken(http)
 // 席位头与告警/处置空间同源：助手写动作、确认、撤销都靠它把账落到具体席位
 installOperatorHeader(http)
+
+// 个人令牌仅在助手请求中使用。界面能读身份变更和是否持有令牌，不暴露原值。
+const KEY_HEADER = 'X-Aegis-Operator-Key'
+let personalKey = ''
+let verification: AbortController | null = null
+let requests = new AbortController()
+const identity = shallowRef({ seat: operatorSeat.value, serviceRevision: 0, hasKey: false })
+export const assistantIdentity = readonly(identity)
+export const assistantKeyPresent = computed(() => identity.value.hasKey)
+
+function personalHeaders(): Record<string, string> {
+  return personalKey ? { [KEY_HEADER]: personalKey } : {}
+}
+
+function changeIdentity(key: string, serviceChanged = false): void {
+  verification?.abort()
+  verification = null
+  requests.abort()
+  requests = new AbortController()
+  personalKey = key
+  identity.value = {
+    seat: operatorSeat.value,
+    serviceRevision: identity.value.serviceRevision + Number(serviceChanged),
+    hasKey: key !== '',
+  }
+}
+
+export function setAssistantKey(key: string): void {
+  const value = key.trim()
+  if (value && !operatorSeat.value) throw new Error('请先选择值班席位。')
+  if (personalKey === value) {
+    verification?.abort()
+    verification = null
+    return
+  }
+  changeIdentity(value)
+}
+
+watch([operatorSeat, serviceToken], ([, token], [, previous]) => {
+  changeIdentity('', token !== previous)
+}, { flush: 'sync' })
 
 /**
  * 对话/确认这两个请求体的字段在界面上的叫法，供 422 的字段名配中文。
@@ -73,15 +101,34 @@ export class AssistantApiError extends Error {
 
   /** 后端把机器可读码放在 `detail.code`（HTTPException 的 detail 是字典时才成立）。 */
   get code(): string {
-    const record = (this.detail ?? {}) as Record<string, unknown>
-    const nested = (record.detail ?? record) as Record<string, unknown>
-    return typeof nested?.code === 'string' ? nested.code : ''
+    return detailCode(this.detail)
   }
+}
+
+function detailCode(detail: unknown): string {
+  const record = (detail ?? {}) as Record<string, unknown>
+  const nested = (record.detail ?? record) as Record<string, unknown>
+  return typeof nested?.code === 'string' ? nested.code : ''
+}
+
+function credentialError(detail: unknown): AssistantApiError | undefined {
+  const code = detailCode(detail)
+  if (code === 'E_UNAUTHORIZED') {
+    authRejected.value = true
+    return new AssistantApiError(401, '请检查平台服务令牌。', { code })
+  }
+  if (!code.startsWith('E_OPERATOR_KEY_')) return
+  const reason = code === 'E_OPERATOR_KEY_LOCKED'
+    ? '当前席位的个人令牌验证已锁定，请稍后重试。'
+    : code === 'E_OPERATOR_KEY_MISMATCH'
+      ? '个人令牌与当前席位不匹配。'
+      : '请在值班席位中重新验证个人令牌。'
+  return new AssistantApiError(401, reason, { code })
 }
 
 /** 语义腿没装配（503 + E_ASSISTANT_UNAVAILABLE）：上层按"这条腿没接上"渲染。 */
 export function isAssistantUnavailable(error: unknown): boolean {
-  return error instanceof AssistantApiError && (error.status === 503 || error.code === 'E_ASSISTANT_UNAVAILABLE')
+  return error instanceof AssistantApiError && error.code === 'E_ASSISTANT_UNAVAILABLE'
 }
 
 /** 用户主动停止这一轮：调用方要认出来单独措辞，不能翻成"对话中断"。 */
@@ -151,6 +198,8 @@ export interface ActionSpecDto {
 
 export interface CapabilitiesDto {
   llm_configured: boolean
+  strong_auth?: boolean
+  key_verified?: boolean
   actions: ActionSpecDto[]
   session_ttl_seconds: number
   /** 待确认动作的有效期（秒）：超时后确认无效。 */
@@ -170,12 +219,53 @@ export function capabilitiesShape(raw: unknown): CapabilitiesDto {
   const actions = Array.isArray(record.actions) ? record.actions : []
   return {
     llm_configured: record.llm_configured === true,
+    strong_auth: record.strong_auth === true,
+    key_verified: record.key_verified === true,
     actions: actions.map((item) => actionSpec(item)),
     session_ttl_seconds: Number(record.session_ttl_seconds ?? 0),
     confirm_ttl_seconds: Number(record.confirm_ttl_seconds ?? 0),
     control_actions_persistent: record.control_actions_persistent === true,
     dual_review_enabled: record.dual_review_enabled === true,
   }
+}
+
+/** 未验证的候选令牌只用于本次校验。换席位、退出或另一次校验会使旧结果失效。 */
+export async function verifyAssistantKey(key: string): Promise<void> {
+  const value = key.trim()
+  if (!operatorSeat.value) throw new Error('请先选择值班席位。')
+  if (!value) throw new Error('请输入个人令牌。')
+  verification?.abort()
+  const attempt = new AbortController()
+  verification = attempt
+  const timer = setTimeout(() => attempt.abort(), 20_000)
+  try {
+    const response = await fetch(ASSISTANT_ENDPOINTS.capabilities, {
+      headers: { ...tokenHeaders(), ...operatorHeaders(), [KEY_HEADER]: value },
+      signal: attempt.signal,
+      cache: 'no-store',
+      redirect: 'error',
+    })
+    if (response.status === 401 || response.status === 403) {
+      const detail = await response.json().catch(() => null)
+      attempt.signal.throwIfAborted()
+      const failure = credentialError(detail)
+      if (failure) throw failure
+      throw new AssistantApiError(response.status, '认证失败，请核对当前席位与令牌。')
+    }
+    if (!response.ok) throw new Error()
+    const caps = capabilitiesShape(await response.json())
+    if (attempt !== verification || attempt.signal.aborted) throw new Error()
+    if (!caps.key_verified) throw new AssistantApiError(401, '助手未确认个人令牌，请检查认证配置。')
+  } catch (cause) {
+    // 避免将包含个人令牌的请求对象或服务器回显的请求头留在错误信息里。
+    if (attempt !== verification) throw new Error('席位或凭据已变化，请重新验证。')
+    if (cause instanceof AssistantApiError) throw cause
+    throw new Error('暂时无法验证个人令牌，请稍后重试。')
+  } finally {
+    clearTimeout(timer)
+    if (verification === attempt) verification = null
+  }
+  setAssistantKey(value)
 }
 
 function actionSpec(raw: unknown): ActionSpecDto {
@@ -227,6 +317,7 @@ export interface ReviewVoteDto {
 export interface ActionRecordDto {
   action_id: string
   operator_id: string
+  utterance?: string
   action: string
   status: 'proposed' | 'executing' | 'executed' | 'failed' | 'rejected' | 'expired' | 'revoked'
   resolved_args: Record<string, unknown>
@@ -238,6 +329,7 @@ export interface ActionRecordDto {
   updated_at: string | null
   review_required?: number
   reviews?: ReviewVoteDto[]
+  reviewers?: ReviewVoteDto[]
 }
 
 export interface ConfirmActionRequestDto {
@@ -312,15 +404,21 @@ export const CHAT_LIMITS = {
  */
 export function preflightChat(request: ChatRequestDto): string {
   const text = request.message
-  if (text.length < CHAT_LIMITS.message.min) {
+  // 复制粘贴和 maxlength 截断可能留下空字节或孤立代理项。按 Python 的 Unicode 字符口径校验。
+  const invalidText = /[\u0000\uD800-\uDFFF]/u
+  if (invalidText.test(text)) return '对话内容含有无效字符，请检查粘贴或截断的文字。'
+  const length = Array.from(text).length
+  if (length < CHAT_LIMITS.message.min) {
     return `对话内容为空：后端要求 ${CHAT_LIMITS.message.min}..${CHAT_LIMITS.message.max} 字，这一条没有发出去。`
   }
-  if (text.length > CHAT_LIMITS.message.max) {
-    return `对话内容 ${text.length} 字，超过后端的 ${CHAT_LIMITS.message.max} 字上限：请缩短后重发。`
+  if (length > CHAT_LIMITS.message.max) {
+    return `对话内容 ${length} 字，超过后端的 ${CHAT_LIMITS.message.max} 字上限：请缩短后重发。`
   }
   const reporter = request.reporter
   if (reporter !== undefined && reporter !== '') {
-    if (reporter.length < CHAT_LIMITS.reporter.min || reporter.length > CHAT_LIMITS.reporter.max) {
+    if (invalidText.test(reporter)) return '上报人姓名含有无效字符，请检查粘贴或截断的文字。'
+    const reporterLength = Array.from(reporter).length
+    if (reporterLength < CHAT_LIMITS.reporter.min || reporterLength > CHAT_LIMITS.reporter.max) {
       return `上报人名义「${reporter}」不合口径：后端要求 ${CHAT_LIMITS.reporter.min}..${CHAT_LIMITS.reporter.max} 字，这一条没有发出去。`
     }
   }
@@ -350,7 +448,7 @@ export interface MetaFrame {
 
 export interface IntentFrame {
   type: 'intent'
-  action: string
+  action: string | null
   args: Record<string, unknown>
   confidence: number
   decided_by: string
@@ -402,6 +500,16 @@ export interface ResultFrame {
   [key: string]: unknown
 }
 
+/** 只有步骤和原文都完整时才折叠长回复，兼容只有纯文本的旧会话。 */
+export function hasPlanSteps(result?: ResultFrame): result is ResultFrame & {
+  text: string
+  steps: Array<Record<string, unknown> & { objective: string }>
+} {
+  return result?.action === 'plan.ask' && Array.isArray(result.steps) && result.steps.length > 0 &&
+    result.steps.every(step => typeof step?.objective === 'string' && step.objective.trim()) &&
+    typeof result.text === 'string' && result.text.includes('\n')
+}
+
 export interface AnswerFrame {
   type: 'answer'
   text: string
@@ -444,7 +552,50 @@ const FRAME_TYPES = new Set([
 ])
 
 function malformed(message: string): ErrorFrame {
-  return { type: 'error', message }
+  return { type: 'error', code: 'E_ASSISTANT_FRAME', message }
+}
+
+function validReviews(value: unknown): boolean {
+  return value === undefined || (Array.isArray(value) && value.every((vote) =>
+    typeof vote?.operator_id === 'string' && vote.operator_id.trim() !== ''))
+}
+
+export function isAssistantFrame(value: unknown): value is AssistantFrame {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const frame = value as Record<string, unknown>
+  switch (frame.type) {
+    case 'meta':
+    case 'done':
+      return typeof frame.session_id === 'string' && /^[A-Za-z0-9_-]{4,64}$/.test(frame.session_id)
+    case 'answer':
+    case 'status':
+      return typeof frame.text === 'string'
+    case 'error':
+      return typeof frame.message === 'string'
+    case 'proposal': {
+      // 提案既会被即时渲染，也能从浏览器恢复。损坏的动作号或预览不能生成可点的确认按钮。
+      if (typeof frame.action_id !== 'string' || !/^act_[0-9a-f]{6,24}$/.test(frame.action_id)
+        || typeof frame.action !== 'string' || typeof frame.summary !== 'string'
+        || (frame.status !== 'proposed' && frame.status !== 'pending') || !validReviews(frame.reviews)
+        || typeof frame.session_id !== 'string' || !/^[A-Za-z0-9_-]{4,64}$/.test(frame.session_id)
+        || typeof frame.expires_in_seconds !== 'number' || !Number.isFinite(frame.expires_in_seconds)) return false
+      const preview = frame.preview as ProposalFrame['preview']
+      if (!preview) return true
+      return typeof preview === 'object' && !Array.isArray(preview)
+        && [preview.channels, preview.warnings, preview.irreversible]
+          .every((items) => items === undefined || (Array.isArray(items) && items.every((v) => typeof v === 'string')))
+        && (preview.targets === undefined || (Array.isArray(preview.targets)
+          && preview.targets.every((target) => target && typeof target.id === 'string')))
+    }
+    case 'rejected':
+      return typeof frame.reason === 'string'
+    case 'intent':
+      return frame.action === null || typeof frame.action === 'string'
+    case 'result':
+      return typeof frame.action === 'string'
+    default:
+      return false
+  }
 }
 
 /**
@@ -456,7 +607,7 @@ function decodeFrame(payload: string): AssistantFrame {
   try {
     parsed = JSON.parse(payload)
   } catch {
-    return malformed(`SSE 帧不是合法 JSON：${payload.slice(0, 120)}`)
+    return malformed('SSE 帧不是合法 JSON')
   }
   if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
     return malformed('SSE 帧不是对象')
@@ -465,7 +616,7 @@ function decodeFrame(payload: string): AssistantFrame {
   const type = typeof record.type === 'string' ? record.type : ''
   if (!type) return malformed('SSE 帧缺少 type 字段')
   if (!FRAME_TYPES.has(type)) return malformed(`未识别的帧类型：${type}`)
-  return parsed as AssistantFrame
+  return isAssistantFrame(parsed) ? parsed : malformed(`助手回复中的 ${type} 帧缺少有效字段，请重试。`)
 }
 
 /**
@@ -494,6 +645,7 @@ interface StreamBodyLike {
 export interface ChatResponseLike {
   ok: boolean
   status: number
+  headers?: Pick<Headers, 'get'>
   body: StreamBodyLike | null
   json(): Promise<unknown>
   text(): Promise<string>
@@ -508,7 +660,7 @@ interface StreamChatOptions {
 }
 
 /** 非 2xx 的响应体翻成带码错误：503 的 body 是 `{detail:{code,message}}`，422 的是数组，两种都要能读。 */
-async function toApiError(response: ChatResponseLike): Promise<AssistantApiError> {
+async function toApiError(response: ChatResponseLike, signal: AbortSignal): Promise<AssistantApiError> {
   let detail: unknown
   try {
     detail = await response.json()
@@ -517,7 +669,13 @@ async function toApiError(response: ChatResponseLike): Promise<AssistantApiError
   }
   // 422 的 detail 是 FastAPI 的校验数组：以前这里只落到"HTTP 422"一句话，
   // 把"哪一格、为什么"整段丢了——贴一段长文本进来被拒，用户完全不知道在说什么。
+  // 错误正文也会异步到达，换席位后不能把先前的 401 记到新凭据上。
+  signal.throwIfAborted()
   const reason = readableReason(detail)
+  if (response.status === 401) {
+    const failure = credentialError(detail)
+    if (failure) return failure
+  }
   return new AssistantApiError(response.status, withReason(`对话请求失败（HTTP ${response.status}）`, reason), detail)
 }
 
@@ -533,43 +691,80 @@ export async function* streamChat(
   if (typeof doFetch !== 'function') {
     throw new AssistantApiError(0, '当前环境不支持 fetch，无法读取流式对话')
   }
-  const response = await doFetch(ASSISTANT_ENDPOINTS.chat, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream', ...tokenHeaders(), ...operatorHeaders() },
-    body: JSON.stringify(toChatBody(request)),
-    signal: options.signal,
-  }).catch((error: unknown) => {
-    // 主动停止时 fetch 也会拒绝：它不是"请求没发出"，原样上抛让 UI 按停止来措辞
-    if (isAbortError(error)) throw error
-    throw new AssistantApiError(0, `对话请求未发出：${error instanceof Error ? error.message : String(error)}`)
-  })
-
-  if (!response.ok) throw await toApiError(response)
-  if (!response.body) throw new AssistantApiError(response.status, '响应没有可读流（浏览器未提供 response.body）')
-
-  const reader = response.body.getReader()
-  const decoder = new TextDecoder()
-  let buffer = ''
+  const stream = new AbortController()
+  const identitySignal = requests.signal
+  const cancel = () => stream.abort()
+  if (options.signal?.aborted) throw new DOMException('已停止', 'AbortError')
+  options.signal?.addEventListener('abort', cancel, { once: true })
+  identitySignal.addEventListener('abort', cancel, { once: true })
+  let reader: ReturnType<StreamBodyLike['getReader']> | undefined
+  let timedOut = false
+  // 后端每 10 秒发一次心跳。只在连续丢失三次心跳后断开，耗时长且有进度的请求继续等待。
+  let timer: ReturnType<typeof setTimeout> | undefined
+  function refreshTimeout(): void {
+    clearTimeout(timer)
+    timer = setTimeout(() => {
+      timedOut = true
+      stream.abort()
+    }, 35_000)
+  }
+  refreshTimeout()
   try {
+    const response = await doFetch(ASSISTANT_ENDPOINTS.chat, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json', Accept: 'text/event-stream',
+        ...tokenHeaders(), ...operatorHeaders(), ...personalHeaders(),
+      },
+      body: JSON.stringify(toChatBody(request)),
+      signal: stream.signal,
+      redirect: 'error',
+    })
+    stream.signal.throwIfAborted()
+    if (!response.ok) throw await toApiError(response, stream.signal)
+    if (!response.body) throw new AssistantApiError(response.status, '响应没有可读流（浏览器未提供 response.body）')
+
+    reader = response.body.getReader()
+    const contentType = response.headers?.get('content-type')?.split(';')[0].trim().toLowerCase()
+    if (contentType && contentType !== 'text/event-stream') {
+      throw new AssistantApiError(response.status, '助手未返回对话流，请检查服务连接后重试。')
+    }
+    const decoder = new TextDecoder()
+    let buffer = ''
     for (;;) {
       const { done, value } = await reader.read()
+      stream.signal.throwIfAborted()
       if (done) break
+      refreshTimeout()
       buffer += decoder.decode(value, { stream: true })
       const split = splitFrames(buffer)
       buffer = split.rest
-      for (const frame of split.frames) yield frame
+      for (const frame of split.frames) {
+        stream.signal.throwIfAborted()
+        yield frame
+        if (frame.type === 'done') return
+      }
     }
     buffer += decoder.decode()
     for (const frame of drainTrailing(buffer)) yield frame
+  } catch (error) {
+    if (timedOut) throw new AssistantApiError(0, '助手长时间没有响应，请检查连接后重试。')
+    if (isAbortError(error) || error instanceof AssistantApiError) throw error
+    throw new AssistantApiError(0, '助手连接中断，请检查网络后重试。')
   } finally {
-    await reader.cancel?.().catch(() => undefined)
+    clearTimeout(timer)
+    options.signal?.removeEventListener('abort', cancel)
+    identitySignal.removeEventListener('abort', cancel)
+    await reader?.cancel?.().catch(() => undefined)
   }
 }
 
 // ---------- 客户端工厂（生产用默认实例，测试注入桩适配器） ----------
 
 export function createAssistantApiClient(instance: AxiosInstance) {
-  const request = <T>(config: AxiosRequestConfig) => dispatch<T>(instance, config)
+  const request = <T>(config: AxiosRequestConfig) => dispatch<T>(instance, {
+    ...config, headers: personalHeaders(), signal: requests.signal,
+  })
 
   return {
     /** 装配事实：LLM 是否配了、当前席位能执行哪些动作。页面据此显示"未配置/点不动"，而不是装可用。 */
@@ -584,8 +779,12 @@ export function createAssistantApiClient(instance: AxiosInstance) {
     actionStatus: (actionId: string) => request<ActionRecordDto>({ url: ASSISTANT_ENDPOINTS.action(actionId), method: 'get' }),
 
     /** 人工确认执行：台账里 `proposed → executing`，并发下只能成功一次。 */
-    confirm: (actionId: string, body: ConfirmActionRequestDto = {}) =>
-      request<ConfirmResultDto>({ url: ASSISTANT_ENDPOINTS.confirm(actionId), method: 'post', data: body }),
+    confirm: async (actionId: string, body: ConfirmActionRequestDto = {}) => {
+      const result = await request<ConfirmResultDto>({ url: ASSISTANT_ENDPOINTS.confirm(actionId), method: 'post', data: body })
+      // 无法确定复核结果时，交由提案卡只读核对台账，不能直接允许再投一票。
+      if (!validReviews(result?.reviews)) throw new AssistantApiError(0, '复核回执不完整，请核对提案状态。')
+      return result
+    },
 
     cancelProposal: (actionId: string) =>
       request<{ action_id: string; status: 'revoked' }>({ url: ASSISTANT_ENDPOINTS.cancel(actionId), method: 'post' }),

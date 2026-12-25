@@ -1,4 +1,5 @@
 import { flushPromises, mount } from '@vue/test-utils'
+import { message } from 'ant-design-vue'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { ReportOutcomeDto } from '@/api/reports'
@@ -179,7 +180,7 @@ describe('上报表单发出去的就是后端声明过的那几个键', () => {
   })
 })
 
-describe('回执摊开三路融合的事实', () => {
+describe('上报回执与原始依据', () => {
   async function rendered(seeded: ReportOutcomeDto) {
     const wrapper = await renderForm()
     await fill(wrapper, { 'field-reporter': '村民', 'field-region': '540121', 'field-note': '沟道泥位抬升' })
@@ -188,6 +189,60 @@ describe('回执摊开三路融合的事实', () => {
     await flushPromises()
     return wrapper
   }
+
+  it('受理后只滚动弹窗，回执传递真实处置链，返回后可再次查看且不重复提交', async () => {
+    const toast = vi.spyOn(message, 'success')
+    const wrap = document.createElement('div')
+    wrap.className = 'ant-modal-wrap'
+    const body = wrap.appendChild(document.createElement('div'))
+    body.className = 'ant-modal-body'
+    document.body.appendChild(wrap)
+    const wrapper = mount(ReportForm, {
+      attachTo: body,
+      global: { stubs: STUBS },
+      slots: { 'receipt-actions': '<template #receipt-actions="{ chain }"><button data-testid="explain">{{ chain.trace_id }} {{ chain.warning_id }}</button></template>' },
+    })
+    try {
+      wrap.scrollTop = 35
+      body.scrollTop = 100
+      await fill(wrapper, { 'field-reporter': '村民', 'field-region': '540121', 'field-note': '沟道泥位抬升' })
+      mockedSubmit.mockResolvedValue(outcome())
+      await byTestid(wrapper, 'report-submit').trigger('click')
+      await flushPromises()
+      expect(toast).not.toHaveBeenCalled()
+      expect(body.scrollTop).toBe(0)
+      expect(wrap.scrollTop).toBe(0)
+      expect(document.activeElement).toBe(byTestid(wrapper, 'report-outcome').element)
+      expect(byTestid(wrapper, 'report-fields').isVisible()).toBe(false)
+      expect(byTestid(wrapper, 'explain').text()).toBe('tr_1 wrn_1')
+      expect(byTestid(wrapper, 'outcome-chain').findAll('dt').map(item => item.text())).toEqual(['链路', '预警', '任务', '感知'])
+      await byTestid(wrapper, 'report-reset').trigger('click')
+      expect(byTestid(wrapper, 'report-fields').isVisible()).toBe(true)
+      expect(byTestid(wrapper, 'report-submit').attributes('disabled')).toBeDefined()
+      await byTestid(wrapper, 'report-reopen').trigger('click')
+      expect(byTestid(wrapper, 'report-outcome').exists()).toBe(true)
+      expect(mockedSubmit).toHaveBeenCalledTimes(1)
+    } finally {
+      toast.mockRestore()
+      wrapper.unmount()
+      wrap.remove()
+    }
+  })
+
+  it('处置和定级的降级原因分开显示，原始依据默认收起，未定级不会显示成零级', async () => {
+    const seeded = outcome()
+    seeded.chain.degradations = ['研判超时，使用本地规则']
+    seeded.parse.degradations = ['缺少参考资料']
+    const wrapper = await rendered(seeded)
+    expect(byTestid(wrapper, 'chain-degradations').text()).toContain('研判超时，使用本地规则')
+    expect(byTestid(wrapper, 'outcome-degradations').text()).toContain('缺少参考资料')
+    const details = byTestid(wrapper, 'outcome-legs')
+    expect(details.attributes('open')).toBeUndefined()
+    await details.find('summary').trigger('click')
+    expect(details.attributes('open')).toBeDefined()
+    expect(byTestid(wrapper, 'leg-llm').text()).toContain('未定级')
+    expect(byTestid(wrapper, 'leg-llm').text()).not.toContain('等级 未给出等级')
+  })
 
   it('等级 + 置信 + 定级来源 + 核签徽标都在', async () => {
     const wrapper = await rendered(outcome())
@@ -264,7 +319,7 @@ describe('回执摊开三路融合的事实', () => {
     const wrapper = await rendered(seeded)
     expect(byTestid(wrapper, 'outcome-level').text()).toBe('未定级')
     expect(byTestid(wrapper, 'outcome-confidence').text()).toContain('0%')
-    expect(byTestid(wrapper, 'outcome-chain').text()).toContain('预警 未生成')
+    expect(byTestid(wrapper, 'outcome-chain').findAll('dd')[1]?.text()).toBe('未生成')
   })
 
   it('规则腿与 LLM 腿的分歧原样摊出，不替后端裁决', async () => {
@@ -296,13 +351,13 @@ describe('后端拒绝时读后端的话', () => {
     expect(byTestid(wrapper, 'report-outcome').exists()).toBe(false)
   })
 
-  it('解析腿未装配（503）明说这条腿没接上，而不是"提交失败"', async () => {
+  it('分析服务不可用时明确说明上报未提交', async () => {
     const wrapper = await renderForm()
     await fill(wrapper, { 'field-reporter': '村民', 'field-region': '540121', 'field-note': '沟道泥位抬升' })
     mockedSubmit.mockRejectedValue(new ReportApiError(503, '任务解析服务未装配', { detail: { code: 'E_PARSER_UNAVAILABLE', message: '任务解析服务未装配' } }))
     await byTestid(wrapper, 'report-submit').trigger('click')
     await flushPromises()
-    expect(byTestid(wrapper, 'report-unavailable').text()).toContain('解析腿未装配')
+    expect(byTestid(wrapper, 'report-unavailable').text()).toContain('险情分析服务暂不可用，上报未提交')
     expect(byTestid(wrapper, 'report-error').exists()).toBe(false)
   })
 
@@ -330,6 +385,23 @@ describe('后端拒绝时读后端的话', () => {
    * 同一条险情对公众发两遍预警不是"多一次保险"，是重复告警。
    * 判重按「区划 + 正文」：换个县说同一句话是另一条险情，得能报。
    */
+  it('连点只发一次，处置未完成也保留回执和草稿', async () => {
+    const wrapper = await renderForm({ initialRegionCode: '540121', initialReporter: '值班员' })
+    const note = byTestid(wrapper, 'field-note')
+    await note.setValue('沟道泥位抬升')
+    const result = outcome()
+    result.chain.ok = false
+    mockedSubmit.mockResolvedValue(result)
+    const button = byTestid(wrapper, 'report-submit')
+    await Promise.all([button.trigger('click'), button.trigger('click')])
+    await flushPromises()
+    expect(mockedSubmit).toHaveBeenCalledTimes(1)
+    expect(byTestid(wrapper, 'report-outcome').text()).toContain('已受理，处置未完成')
+    await byTestid(wrapper, 'report-reset').trigger('click')
+    expect((note.element as HTMLTextAreaElement).value).toBe('沟道泥位抬升')
+    expect(button.attributes('disabled')).toBeDefined()
+  })
+
   it('同一条区划 + 正文受理后再点不重复发，改动正文才放行', async () => {
     const wrapper = await renderForm()
     mockedSubmit.mockResolvedValue(outcome())
@@ -338,6 +410,7 @@ describe('后端拒绝时读后端的话', () => {
     await flushPromises()
     expect(mockedSubmit).toHaveBeenCalledTimes(1)
 
+    await byTestid(wrapper, 'report-reset').trigger('click')
     const submit = byTestid(wrapper, 'report-submit')
     expect(submit.attributes('disabled')).toBeDefined()
     expect(byTestid(wrapper, 'duplicate-warning').text()).toContain('重复预警')
@@ -366,7 +439,7 @@ describe('后端拒绝时读后端的话', () => {
     await byTestid(wrapper, 'report-submit').trigger('click')
     await flushPromises()
     expect(mockedSubmit).not.toHaveBeenCalled()
-    expect(byTestid(wrapper, 'report-error').text()).toContain('没有发出去')
+    expect(byTestid(wrapper, 'report-error').text()).toContain('请输入 4 至 2000 字')
   })
 
   it('区划代码写成小写时不发请求，就地按后端口径说明', async () => {
@@ -393,12 +466,13 @@ describe('后端拒绝时读后端的话', () => {
     await flushPromises()
     expect(byTestid(wrapper, 'report-outcome').exists()).toBe(true)
 
+    await byTestid(wrapper, 'report-reset').trigger('click')
     await byTestid(wrapper, 'field-region').setValue('54012a')
     await byTestid(wrapper, 'report-submit').trigger('click')
     await flushPromises()
     expect(mockedSubmit).toHaveBeenCalledTimes(1)
     expect(byTestid(wrapper, 'report-outcome').exists()).toBe(false)
-    expect(byTestid(wrapper, 'report-error').text()).toContain('这一条没有发出去')
+    expect(byTestid(wrapper, 'report-error').text()).toContain('请输入 6 至 24 位大写字母或数字')
   })
 
   /** 正文是唯一可能写很长的格子：标题里那句"4..2000 字"看不见余量，撞线要自己说。 */
@@ -409,7 +483,7 @@ describe('后端拒绝时读后端的话', () => {
     expect(byTestid(wrapper, 'note-count').text()).toContain(`6 / ${REPORT_LIMITS.note.max}`)
     await byTestid(wrapper, 'field-note').setValue('泥'.repeat(REPORT_LIMITS.note.max))
     const full = byTestid(wrapper, 'note-count')
-    expect(full.text()).toContain('（再长就不收了）')
+    expect(full.text()).toContain('已达上限')
     expect(full.classes()).toContain('report-note__count--full')
   })
 

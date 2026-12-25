@@ -1,20 +1,8 @@
 <script setup lang="ts">
-/**
- * 人工上报入口（完善计划批次 B5）：群防群治/巡查上报的表单 + 提交回执。
- *
- * 为什么放在这里而不是"顺手在监测页写一段表单"：这条腿的价值在于**上报和监测事件走同一条链路**
- * （`container.py:544-550`），回执必须一次摊开——等级从哪一路来（`decided_by`）、
- * 每一路各自说了什么（`legs`）、哪里在降级（`degradations`）。只回一个"提交成功"
- * 就等于把平台已经说清楚的事实又咽回去了。
- *
- * 校验交给后端（`api/routers/drill.py` 的 `ReportIn`）：前端不另立一套判据，只把 422 的原文摊出来。
- * 唯一在这里做的判断是"只填了一个坐标"——后端会把整段坐标当没填（`api/routers/drill.py`），
- * 不提示就是骗用户"定位已发出"。
- */
 import { message } from 'ant-design-vue'
-import { computed, reactive, ref } from 'vue'
+import { computed, nextTick, reactive, ref, useId } from 'vue'
 
-import type { LegFindingDto, ReportDraftDto, ReportOutcomeDto } from '@/api/reports'
+import type { ReportDraftDto, ReportOutcomeDto } from '@/api/reports'
 import { describeValidationError, isParserUnavailable, legSourceLabel, preflightReport, REPORT_LIMITS, reportsApi, toReportBody } from '@/api/reports'
 import { HAZARD_LABELS, RISK_LABELS } from '@/api/types'
 
@@ -34,9 +22,13 @@ const form = reactive<ReportDraftDto>({
   lon: null,
 })
 
+const formId = useId()
+const receipt = ref<HTMLElement>()
+const fields = ref<HTMLFormElement>()
+const receiptOpen = ref(false)
 const submitting = ref(false)
 const outcome = ref<ReportOutcomeDto | null>(null)
-/** 后端原文：422 的校验 detail 或 503 的装配事实，一律不改写。 */
+/** 保留后端字段校验详情，服务暂不可用时单独提示。 */
 const backendError = ref('')
 const unavailable = ref(false)
 
@@ -61,16 +53,71 @@ function keyOf(body: { region_code: string; note: string }): string {
 }
 const duplicateSubmit = computed(() => filedKey.value !== null && filedKey.value === keyOf(toReportBody(form)))
 
+const levelColors = ['default', 'red', 'orange', 'gold', 'blue', 'default']
+const chainRisk = computed(() => outcome.value?.chain.risk ?? null)
+const levelMismatch = computed(() => {
+  const initial = outcome.value?.parse.risk_level
+  return initial != null && chainRisk.value != null && initial !== chainRisk.value.risk_level
+})
+
 function levelLabel(level: number | null): string {
   if (level === null) return '未定级'
   return `${RISK_LABELS[level as keyof typeof RISK_LABELS] ?? level}（${level} 级）`
 }
 
-function legLevel(finding: LegFindingDto): string {
-  return finding.risk_level === null ? '未给出等级' : levelLabel(finding.risk_level)
+// 只定位弹窗内部。页面上层可能还停在用户正在阅读的一条消息上。
+function focusPanel(panel: HTMLElement): void {
+  const body = panel.closest<HTMLElement>('.ant-modal-body')
+  const wrap = panel.closest<HTMLElement>('.ant-modal-wrap')
+  if (body) body.scrollTop = 0
+  if (wrap) wrap.scrollTop = 0
+  panel.focus({ preventScroll: true })
 }
 
+async function showReceipt(): Promise<void> {
+  receiptOpen.value = true
+  await nextTick()
+  const panel = receipt.value
+  if (!panel || !outcome.value) return
+  // 用户可能在请求完成前关闭弹窗。仅在此时通知，避免叠在回执上。
+  const wrap = panel.closest<HTMLElement>('.ant-modal-wrap')
+  if (wrap && getComputedStyle(wrap).display === 'none') {
+    if (!outcome.value.chain.ok) message.warning('已受理，处置未完成。请查看回执。')
+    else message.success(outcome.value.human_review_required ? '上报已受理，需人工核签' : '上报已受理')
+    return
+  }
+  focusPanel(panel)
+}
+
+async function editReport(): Promise<void> {
+  receiptOpen.value = false
+  await nextTick()
+  if (fields.value) focusPanel(fields.value)
+}
+
+function deliverySummary(line: string): string {
+  const count = line.match(/^执行智能体自报 (\d+) 条通道结果未采信（无 dispatcher 凭证）/)?.[1]
+  if (count) return `智能体报告的 ${count} 条发送结果缺少凭证，送达情况以平台回执为准。`
+  if (line === '预警文案取自执行智能体（送达记录仍由平台交付腿产生）') return '智能体提供预警文案，送达情况以平台回执为准。'
+  return ''
+}
+
+const notices = computed(() => {
+  const result = outcome.value
+  if (!result) return []
+  return [
+    { title: '处置异常', id: 'chain-errors', lines: result.chain.errors },
+    { title: '定级分歧', id: 'outcome-conflicts', lines: result.parse.conflicts },
+    { title: '初判依据受限', id: 'outcome-degradations', lines: result.parse.degradations },
+    { title: '处置降级', id: 'chain-degradations', lines: result.chain.degradations },
+  ].filter(group => group.lines.length > 0).map(group => ({
+    ...group,
+    summary: deliverySummary(group.lines[0] ?? ''),
+  }))
+})
+
 async function submit(): Promise<void> {
+  if (submitting.value || duplicateSubmit.value) return
   const body = toReportBody(form)
   // 空正文、超长、区划代码写成小写——都在发出前按后端口径拦一次：
   // 省一个来回，更重要的是把原因说在这一格上，而不是等后端回一串英文。
@@ -84,19 +131,20 @@ async function submit(): Promise<void> {
     return
   }
   submitting.value = true
+  outcome.value = null
   backendError.value = ''
   unavailable.value = false
   try {
     const result = await reportsApi.submit(body)
     outcome.value = result
     filedKey.value = keyOf(body)
-    message.success(`上报已进链路：${result.chain.trace_id}`)
+    await showReceipt()
     emit('submitted', result)
   } catch (error) {
     outcome.value = null
     if (isParserUnavailable(error)) {
       unavailable.value = true
-      backendError.value = error instanceof Error ? error.message : String(error)
+      backendError.value = '请稍后重试，已填写的内容会保留在表单中。'
     } else {
       const detail = describeValidationError(error)
       // 非 422 直接用客户端构造好的那句（里面已有 HTTP 码与原因）：
@@ -117,225 +165,379 @@ function reset(): void {
 
 <template>
   <div class="report-form">
-    <a-alert
-      v-if="unavailable"
-      type="error"
-      show-icon
-      banner
-      message="解析腿未装配：上报入口当前不可用"
-      :description="backendError"
-      data-testid="report-unavailable"
-    />
-
-    <a-form layout="vertical" data-testid="report-fields">
-      <a-row :gutter="12">
-        <a-col :span="12">
-          <a-form-item label="上报人（2..64 字，后端校验）">
-            <a-input
-              v-model:value="form.reporter"
-              :maxlength="REPORT_LIMITS.reporter.max"
-              placeholder="如：巡护员扎西"
-              data-testid="field-reporter"
-            />
-          </a-form-item>
-        </a-col>
-        <a-col :span="12">
-          <a-form-item label="区划代码（6..24 位大写字母/数字）">
-            <a-input
-              v-model:value="form.region_code"
-              :maxlength="24"
-              placeholder="如：540121"
-              data-testid="field-region"
-            />
-          </a-form-item>
-        </a-col>
-      </a-row>
-      <a-form-item label="灾种提示（可空，仅辅助规则词表）">
+    <form v-show="!receiptOpen" ref="fields" tabindex="-1" class="report-grid" data-testid="report-fields" :aria-busy="submitting" @submit.prevent>
+      <div>
+        <label :for="formId + '-reporter'">上报人 <span>必填</span></label>
         <a-input
-          v-model:value="form.hazard_hint"
-          :maxlength="REPORT_LIMITS.hazard_hint.max"
-          placeholder="如：泥石流"
-          data-testid="field-hazard-hint"
+          :id="formId + '-reporter'"
+          v-model:value="form.reporter"
+          :disabled="submitting"
+          :maxlength="REPORT_LIMITS.reporter.max"
+          aria-required="true"
+          placeholder="姓名或值班名义"
+          data-testid="field-reporter"
         />
-      </a-form-item>
-      <a-form-item label="险情描述（4..2000 字，进三路融合解析）">
+      </div>
+      <div>
+        <label :for="formId + '-region'">区划代码 <span>必填</span></label>
+        <a-input
+          :id="formId + '-region'"
+          v-model:value="form.region_code"
+          :disabled="submitting"
+          :maxlength="24"
+          aria-required="true"
+          autocapitalize="characters"
+          placeholder="例如 540121"
+          data-testid="field-region"
+        />
+      </div>
+      <div class="wide">
+        <label :for="formId + '-note'">
+          险情描述 <span>必填</span>
+          <span
+            class="report-note__count"
+            :class="{ 'report-note__count--full': form.note.length >= REPORT_LIMITS.note.max }"
+            data-testid="note-count"
+          >{{ form.note.length >= REPORT_LIMITS.note.max ? '已达上限 · ' : '' }}{{ form.note.length }} / {{ REPORT_LIMITS.note.max }} 字</span>
+        </label>
         <a-textarea
+          :id="formId + '-note'"
           v-model:value="form.note"
+          :disabled="submitting"
           :rows="3"
           :maxlength="REPORT_LIMITS.note.max"
-          placeholder="如：24 小时累计降雨 95 毫米，沟道泥位抬升 1.2 米"
+          aria-required="true"
+          placeholder="请写明时间、地点和现场变化。例如，过去 24 小时降雨 95 毫米，沟道泥位抬升 1.2 米。"
           data-testid="field-note"
         />
-        <!-- 计数条自己渲染：正文是唯一可能写很长的格子，光有标题里那句"4..2000 字"看不见余量 -->
-        <p
-          class="report-note__count"
-          :class="{ 'report-note__count--full': form.note.length >= REPORT_LIMITS.note.max }"
-          data-testid="note-count"
-        >
-          {{ form.note.length }} / {{ REPORT_LIMITS.note.max }} 字{{ form.note.length >= REPORT_LIMITS.note.max ? '（再长就不收了）' : '' }}
-        </p>
-      </a-form-item>
-      <a-row :gutter="12">
-        <a-col :span="12">
-          <a-form-item label="纬度（可选，只进证据链不改判据）">
-            <a-input-number
-              v-model:value="form.lat"
-              style="width: 100%"
-              :min="REPORT_LIMITS.lat.min"
-              :max="REPORT_LIMITS.lat.max"
-              :step="0.000001"
-              data-testid="field-lat"
-            />
-          </a-form-item>
-        </a-col>
-        <a-col :span="12">
-          <a-form-item label="经度（可选）">
-            <a-input-number
-              v-model:value="form.lon"
-              style="width: 100%"
-              :min="REPORT_LIMITS.lon.min"
-              :max="REPORT_LIMITS.lon.max"
-              :step="0.000001"
-              data-testid="field-lon"
-            />
-          </a-form-item>
-        </a-col>
-      </a-row>
-      <div v-if="halfCoordinate" class="hint" data-testid="coordinate-warning">
-        只填了半边坐标：后端按「未定位」处理（`api/routers/drill.py`），这一条不会带上经纬度证据。
       </div>
-      <div v-if="duplicateSubmit" class="hint" data-testid="duplicate-warning">
-        这条区划 + 正文刚刚已经受理（回执在下面）。原样再发一次会产出第二条重复预警，
-        所以按钮先按住：要报新的情况，改动正文或区划（新的泥位、新的雨量）就能提交。
+      <div class="wide extras">
+        <div>
+          <label :for="formId + '-hazard'">灾种 <span>选填</span></label>
+          <a-input
+            :id="formId + '-hazard'"
+            v-model:value="form.hazard_hint"
+            :disabled="submitting"
+            :maxlength="REPORT_LIMITS.hazard_hint.max"
+            placeholder="例如 泥石流"
+            data-testid="field-hazard-hint"
+          />
+        </div>
+        <div>
+          <label :for="formId + '-lon'">经度 <span>选填</span></label>
+          <a-input-number
+            :id="formId + '-lon'"
+            v-model:value="form.lon"
+            :disabled="submitting"
+            :controls="false"
+            :min="REPORT_LIMITS.lon.min"
+            :max="REPORT_LIMITS.lon.max"
+            :step="0.000001"
+            placeholder="−180° 至 180°"
+            data-testid="field-lon"
+          />
+        </div>
+        <div>
+          <label :for="formId + '-lat'">纬度 <span>选填</span></label>
+          <a-input-number
+            :id="formId + '-lat'"
+            v-model:value="form.lat"
+            :disabled="submitting"
+            :controls="false"
+            :min="REPORT_LIMITS.lat.min"
+            :max="REPORT_LIMITS.lat.max"
+            :step="0.000001"
+            placeholder="−90° 至 90°"
+            data-testid="field-lat"
+          />
+        </div>
       </div>
-      <a-space>
-        <a-button type="primary" :loading="submitting" :disabled="duplicateSubmit" data-testid="report-submit" @click="submit">
-          提交上报
+      <div v-if="halfCoordinate" class="wide hint" role="status" data-testid="coordinate-warning">
+        请同时填写经度和纬度。只填一项将按「未定位」处理。
+      </div>
+      <a-alert
+        v-if="unavailable"
+        class="wide"
+        type="error"
+        show-icon
+        message="险情分析服务暂不可用，上报未提交"
+        :description="backendError"
+        data-testid="report-unavailable"
+      />
+      <div v-else-if="backendError" class="wide backend-error" role="alert" data-testid="report-error">{{ backendError }}</div>
+      <div class="wide report-actions">
+        <span v-if="duplicateSubmit" data-testid="duplicate-warning">
+          已受理。为避免重复预警，请修改险情描述或区划后再报。
+        </span>
+        <span v-else>提交后进入处置流程，可能生成预警。</span>
+        <a-button v-if="backendError" data-testid="report-reset" html-type="button" @click.prevent="reset">关闭提示</a-button>
+        <a-button v-else-if="outcome && duplicateSubmit && !receiptOpen" data-testid="report-reopen" html-type="button" @click.prevent="showReceipt">
+          查看回执
         </a-button>
-        <a-button data-testid="report-reset" @click="reset">清空回执</a-button>
-      </a-space>
-    </a-form>
+        <a-button
+          type="primary"
+          html-type="button"
+          :loading="submitting"
+          :disabled="submitting || duplicateSubmit"
+          data-testid="report-submit"
+          @click.prevent="submit"
+        >
+          {{ submitting ? '提交中' : duplicateSubmit ? '已受理' : '提交上报' }}
+        </a-button>
+      </div>
+    </form>
 
-    <p v-if="backendError && !unavailable" class="backend-error" data-testid="report-error">{{ backendError }}</p>
+    <section
+      v-if="outcome && receiptOpen"
+      ref="receipt"
+      tabindex="-1"
+      class="outcome"
+      :aria-labelledby="formId + '-result'"
+      data-testid="report-outcome"
+    >
+      <div class="receipt-heading">
+        <strong :id="formId + '-result'" :class="{ caution: !outcome.chain.ok }">
+          {{ outcome.chain.ok ? '上报已受理' : '已受理，处置未完成' }}
+        </strong>
+        <button type="button" data-testid="report-reset" @click="editReport">返回表单</button>
+      </div>
+      <div class="conclusion">
+        <div v-if="chainRisk" class="chain-verdict" data-testid="outcome-assessment">
+          <div class="verdict">
+            <span>处置链研判</span>
+            <strong>{{ HAZARD_LABELS[chainRisk.hazard_type] ?? chainRisk.hazard_type }}</strong>
+            <a-tag :color="levelColors[chainRisk.risk_level]">{{ levelLabel(chainRisk.risk_level) }}</a-tag>
+          </div>
+          <div class="facts">
+            <span v-if="chainRisk.data_provenance?.is_mock" class="caution">模拟研判</span>
+            <span>研判置信度 {{ (chainRisk.confidence * 100).toFixed(0) }}%</span>
+          </div>
+        </div>
+        <div class="verdict" :class="{ initial: chainRisk }" data-testid="outcome-initial">
+          <span>上报文本初判</span>
+          <strong data-testid="outcome-hazard">{{ HAZARD_LABELS[outcome.parse.hazard_type] ?? outcome.parse.hazard_type }}</strong>
+          <a-tag :color="levelColors[outcome.parse.risk_level ?? 0]" data-testid="outcome-level">
+            {{ levelLabel(outcome.parse.risk_level) }}
+          </a-tag>
+        </div>
+        <div class="facts">
+          <span data-testid="outcome-decided-by">{{ legSourceLabel(outcome.parse.decided_by) }}</span>
+          <span data-testid="outcome-confidence">初判置信度 {{ (outcome.parse.confidence * 100).toFixed(0) }}%</span>
+        </div>
+        <p v-if="levelMismatch" class="mismatch" data-testid="outcome-level-mismatch">
+          初判与研判等级不同，{{ outcome.chain.warning_id ? '请查看预警记录核对发布等级。' : '请核对两项判定依据。' }}
+        </p>
+        <div class="review">
+          <a-tag :color="outcome.human_review_required ? 'red' : 'green'" data-testid="outcome-review">
+            {{ outcome.human_review_required ? '需人工核签' : '无需人工核签' }}
+          </a-tag>
+          <span>{{ outcome.chain.warning_id ? '已生成预警' : '未生成预警' }} · {{ outcome.chain.task_units.length }} 个任务</span>
+        </div>
+        <div v-if="outcome.review?.instance_id" class="ticket" data-testid="outcome-review-ticket">
+          <strong>{{ outcome.review.pending_node ? '请在待核签工单中处理' : '核签工单' }}</strong>
+          <span>{{ outcome.review.instance_id }}</span>
+          <details>
+            <summary>工单详情</summary>
+            <p>待签节点 {{ outcome.review.pending_node ?? '—' }}</p>
+            <p>可选操作 {{ outcome.review.options.join(' / ') || '—' }}</p>
+            <p>核签接口 {{ outcome.review.decision_endpoint }}</p>
+          </details>
+        </div>
+        <p v-else-if="outcome.human_review_required" class="ticket caution" data-testid="outcome-review-ticket">
+          本次没有开出工单，请联系值班长核实。
+        </p>
+      </div>
 
-    <div v-if="outcome" class="outcome" data-testid="report-outcome">
-      <a-space wrap>
-        <a-tag color="red" data-testid="outcome-level">{{ levelLabel(outcome.parse.risk_level) }}</a-tag>
-        <a-tag data-testid="outcome-confidence">置信 {{ (outcome.parse.confidence * 100).toFixed(0) }}%</a-tag>
-        <a-tag color="blue" data-testid="outcome-decided-by">
-          定级来源：{{ legSourceLabel(outcome.parse.decided_by) }}
-        </a-tag>
-        <a-tag color="volcano" data-testid="outcome-hazard">{{ HAZARD_LABELS[outcome.parse.hazard_type] ?? outcome.parse.hazard_type }}</a-tag>
-        <a-tag :color="outcome.human_review_required ? 'red' : 'green'" data-testid="outcome-review">
-          {{ outcome.human_review_required ? '需人工核签' : '无需人工核签' }}
-        </a-tag>
-        <a-tag data-testid="outcome-intake">接入 {{ (outcome.intake_seconds * 1000).toFixed(0) }} ms</a-tag>
-      </a-space>
+      <slot name="receipt-actions" :chain="outcome.chain" />
+
+      <div v-if="notices.length" class="notices">
+        <div v-for="group in notices" :key="group.id" :data-testid="group.id">
+          <strong>{{ group.title }}</strong>
+          <p>{{ group.summary || group.lines[0] }}</p>
+          <details v-if="group.summary || group.lines.length > 1">
+            <summary>{{ group.summary ? '查看原始记录' : '其余 ' + (group.lines.length - 1) + ' 条' }}</summary>
+            <p v-for="(line, index) in (group.summary ? group.lines : group.lines.slice(1))" :key="index">{{ line }}</p>
+          </details>
+        </div>
+      </div>
 
       <RouterLink
         v-if="outcome.chain.risk?.region_code && /^[0-9]{6}$/.test(outcome.chain.risk.region_code)"
         :to="{ name: 'workflow', query: { mode: 'research', from: 'report', region_code: outcome.chain.risk.region_code, hazard: outcome.chain.risk.hazard_type } }"
         data-testid="research-from-report"
       >带入多智能体研究 →</RouterLink>
-      <div class="chain" data-testid="outcome-chain">
-        链路 {{ outcome.chain.trace_id }} ｜ 预警 {{ outcome.chain.warning_id ?? '未生成' }} ｜
-        任务单元 {{ outcome.chain.task_units.length }} 个 ｜
-        感知段 {{ outcome.chain.stages[0]?.note || '—' }}
-      </div>
-
-      <div v-if="outcome.review" class="chain" data-testid="outcome-review-ticket">
-        核签工单 {{ outcome.review.instance_id ?? '未开出' }} ｜ 待签节点
-        {{ outcome.review.pending_node ?? '—' }} ｜ 选项 {{ outcome.review.options.join(' / ') }} ｜
-        签核入口 {{ outcome.review.decision_endpoint }}
-      </div>
-      <div v-else-if="outcome.human_review_required" class="chain" data-testid="outcome-review-ticket">
-        需人工核签，但核签流程未注册：本次没有开出工单（后端返回 review=null）
-      </div>
-
-      <div class="legs" data-testid="outcome-legs">
+      <dl class="chain" data-testid="outcome-chain">
+        <dt>链路</dt><dd>{{ outcome.chain.trace_id }}</dd>
+        <dt>预警</dt><dd>{{ outcome.chain.warning_id ?? '未生成' }}</dd>
+        <dt>任务</dt><dd>{{ outcome.chain.task_units.length }} 个任务单元</dd>
+        <dt>感知</dt><dd>{{ outcome.chain.stages.find(stage => stage.name === 'perceive')?.note || '—' }}</dd>
+      </dl>
+      <details v-if="chainRisk" class="evidence" data-testid="outcome-risk-evidence">
+        <summary>处置链研判依据</summary>
+        <p>{{ chainRisk.rationale }}</p>
+        <p v-if="chainRisk.confidence_basis">{{ chainRisk.confidence_basis }}</p>
+        <p v-if="chainRisk.data_provenance?.disclaimer">{{ chainRisk.data_provenance.disclaimer }}</p>
+        <div class="facts">研判方 {{ chainRisk.assessed_by }}</div>
+      </details>
+      <details class="evidence" data-testid="outcome-legs">
+        <summary>上报文本初判依据（{{ outcome.parse.legs.length }} 项）</summary>
         <div v-for="finding in outcome.parse.legs" :key="finding.leg" class="leg" :data-testid="`leg-${finding.leg}`">
-          <a-tag :color="finding.used ? 'green' : 'default'">{{ finding.used ? '采纳' : '未采纳' }}</a-tag>
-          <span class="leg-name">{{ legSourceLabel(finding.leg) }}</span>
-          <span class="leg-fact">等级={{ legLevel(finding) }}</span>
-          <span class="leg-fact">置信={{ (finding.confidence * 100).toFixed(0) }}%</span>
-          <span class="leg-rationale">{{ finding.rationale }}</span>
+          <div class="verdict">
+            <a-tag :color="finding.used ? 'green' : 'default'">{{ finding.used ? '采纳' : '未采纳' }}</a-tag>
+            <strong>{{ legSourceLabel(finding.leg) }}</strong>
+          </div>
+          <div class="facts">
+            <span>{{ levelLabel(finding.risk_level) }}</span>
+            <span>置信度 {{ (finding.confidence * 100).toFixed(0) }}%</span>
+          </div>
+          <p>{{ finding.rationale }}</p>
         </div>
-      </div>
-
-      <ul v-if="outcome.parse.conflicts.length" class="verbatim" data-testid="outcome-conflicts">
-        <li v-for="line in outcome.parse.conflicts" :key="line">{{ line }}</li>
-      </ul>
-      <ul v-if="outcome.parse.degradations.length" class="verbatim" data-testid="outcome-degradations">
-        <li v-for="line in outcome.parse.degradations" :key="line">{{ line }}</li>
-      </ul>
-      <ul v-if="outcome.chain.errors.length" class="verbatim" data-testid="chain-errors">
-        <li v-for="line in outcome.chain.errors" :key="line">{{ line }}</li>
-      </ul>
-      <ul v-if="outcome.chain.degradations?.length" class="verbatim" data-testid="chain-degradations">
-        <li v-for="line in outcome.chain.degradations" :key="line">{{ line }}</li>
-      </ul>
-    </div>
+      </details>
+      <details class="evidence">
+        <summary>上报原文与位置</summary>
+        <div class="facts">
+          <span>{{ outcome.report.reporter }} · {{ outcome.report.region_code }}</span>
+          <span data-testid="outcome-intake">接入 {{ (outcome.intake_seconds * 1000).toFixed(0) }} ms</span>
+        </div>
+        <p>{{ outcome.report.location ? '经度 ' + outcome.report.location[0] + '° · 纬度 ' + outcome.report.location[1] + '°' : '未定位' }}</p>
+        <p>{{ outcome.parse.text }}</p>
+      </details>
+    </section>
   </div>
 </template>
 
 <style scoped>
-.hint {
-  color: #d46b08;
-  font-size: 12px;
-  margin-bottom: 8px;
+.report-form {
+  container-type: inline-size;
+  color: var(--aeg-color-text);
+  font-size: 14px;
+  line-height: 1.55;
 }
-.report-note__count {
-  color: var(--aeg-color-text-secondary);
-  font-size: 12px;
-  margin: 2px 0 0;
+.report-grid, .extras {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
 }
-/* 撞到上限时后面再敲的字是被丢掉的，这一格要自己说得出"满了" */
-.report-note__count--full {
-  color: #d46b08;
-}
-.backend-error {
-  color: #cf1322;
-  font-size: 13px;
-  margin-top: 8px;
-  white-space: pre-wrap;
-}
-.outcome {
-  margin-top: 12px;
-  border-top: 1px solid rgba(0, 0, 0, 0.08);
-  padding-top: 10px;
-}
-.chain {
-  color: var(--aeg-color-text-secondary);
-  font-size: 12px;
-  margin-top: 8px;
-}
-.legs {
-  margin-top: 8px;
-}
-.leg {
+.report-grid { padding-top: 10px; }
+.wide { grid-column: 1 / -1; }
+.extras { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+label {
   display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
   align-items: baseline;
-  padding: 4px 0;
-  border-bottom: 1px solid rgba(0, 0, 0, 0.06);
-  font-size: 12px;
-}
-.leg-name {
+  gap: 8px;
+  margin-bottom: 6px;
   font-weight: 600;
 }
-.leg-fact {
-  color: rgba(0, 0, 0, 0.55);
-}
-.leg-rationale {
+label span, .report-actions > span {
   color: var(--aeg-color-text-secondary);
-  flex: 1;
-  min-width: 160px;
+  font-weight: 400;
+  font-size: 13px;
 }
-.verbatim {
-  margin: 8px 0 0;
-  padding-left: 20px;
-  color: #d46b08;
-  font-size: 12px;
+.report-note__count { margin-left: auto; font-variant-numeric: tabular-nums; }
+.report-form :deep(:is(.ant-input, .ant-input-number)) {
+  width: 100%;
+  min-height: 40px;
+  color: var(--aeg-color-text);
+  border-radius: 10px;
+  background: var(--aeg-color-overview-tile);
+  border-color: var(--aeg-color-border-strong);
+}
+.report-form :deep(:is(.ant-input, .ant-input-number):focus-within) {
+  border-color: var(--aeg-color-masthead-tab);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--aeg-color-masthead-tab) 18%, transparent);
+}
+.report-form :deep(.ant-input-number-input) { height: 38px; }
+.report-form :deep(textarea.ant-input) { padding-block: 10px; resize: vertical; }
+.report-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  border-top: 1px solid var(--aeg-color-border-surface);
+  padding-top: 16px;
+}
+.report-actions > span { flex: 1 1 200px; }
+.report-actions :deep(.ant-btn) { height: 40px; padding-inline: 18px; border-radius: 10px; }
+.hint, .backend-error, .conclusion, .notices {
+  border-radius: 10px;
+  padding: 12px 14px;
+  overflow-wrap: anywhere;
+}
+.hint { background: var(--aeg-tag-orange-bg); }
+.hint, .report-note__count--full, .notices strong, .caution { color: var(--aeg-tag-orange-text); }
+.backend-error {
+  color: var(--aeg-tag-red-text);
+  background: var(--aeg-tag-red-bg);
+  white-space: pre-wrap;
+}
+.outcome { overflow-wrap: anywhere; }
+.report-grid:focus, .outcome:focus { outline: none; }
+.outcome p { margin: 0; white-space: pre-wrap; }
+.receipt-heading, .verdict, .review, .facts {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+}
+.receipt-heading { justify-content: space-between; }
+.receipt-heading strong { font-size: 16px; }
+.receipt-heading button, .outcome summary {
+  color: var(--aeg-color-masthead-tab);
+  font: inherit;
+  font-weight: 600;
+  min-height: 44px;
+  padding: 10px 0;
+  cursor: pointer;
+}
+.receipt-heading button { background: none; border: 0; }
+.receipt-heading button:hover, .outcome summary:hover { text-decoration: underline; }
+.conclusion {
+  background: var(--aeg-color-overview-tile);
+  border: 1px solid var(--aeg-color-border-surface);
+  margin-bottom: 12px;
+}
+.conclusion .verdict strong { font-size: 17px; }
+.conclusion .verdict > span:first-child { font-size: 13px; }
+.chain-verdict { border-bottom: 1px solid var(--aeg-color-border-surface); margin-bottom: 10px; padding-bottom: 6px; }
+.conclusion .initial strong { font-size: 14px; }
+.outcome .mismatch { margin-top: 8px; font-size: 13px; color: var(--aeg-tag-orange-text); }
+.outcome :deep(.ant-tag) { margin-inline-end: 0; }
+.facts, .review, .chain dt, .ticket span { color: var(--aeg-color-text-secondary); }
+.facts { margin: 4px 0; font-size: 13px; }
+.review, .ticket {
+  border-top: 1px solid var(--aeg-color-border-surface);
+  margin-top: 10px;
+  padding-top: 10px;
+}
+.review { justify-content: space-between; font-size: 13px; }
+.ticket strong { display: block; }
+.outcome p.ticket { margin-top: 10px; }
+.notices { background: var(--aeg-tag-orange-bg); margin-top: 10px; }
+.notices > div + div { margin-top: 8px; }
+.chain {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 6px 14px;
+  margin: 14px 0;
+  font-size: 13px;
+}
+.chain dd { margin: 0; }
+.chain dd:nth-of-type(-n+2), .ticket span { font-family: ui-monospace, monospace; }
+.evidence { border-top: 1px solid var(--aeg-color-border-surface); }
+.evidence[open] { padding-bottom: 10px; }
+.leg { padding-block: 8px; }
+.leg + .leg { border-top: 1px solid var(--aeg-color-border-surface); }
+.leg p { font-size: 13px; }
+@container (max-width: 540px) {
+  .report-grid, .extras { gap: 12px; }
+  .extras { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .extras > :first-child, .report-actions > span { grid-column: 1 / -1; flex-basis: 100%; }
+  .report-form :deep(:is(.ant-input, .ant-input-number-input)) { min-height: 44px; font-size: 16px; }
+  .report-form :deep(.ant-input-number-input::placeholder) { font-size: 13px; }
+  .report-actions :deep(.ant-btn) { height: 44px; flex: 1; }
+}
+@container (max-width: 294px) {
+  .report-grid, .extras { grid-template-columns: minmax(0, 1fr); }
+  label { flex-wrap: wrap; }
 }
 </style>

@@ -134,6 +134,35 @@ describe('useAlerts', () => {
     noticeMocks.read.mockReset().mockResolvedValue({ notification: {} })
   })
 
+  it('没有新消息时，稍后提醒到期也按时间逐条恢复待确认计数', async () => {
+    vi.useFakeTimers()
+    try {
+      const alerts = await fresh()
+      alerts.cards.value = [1, 2].map(n => ledgerRow('wrn_' + n, 2, {
+        snooze_until: new Date(Date.now() + 1000 * n).toISOString(),
+      }))
+      await vi.advanceTimersByTimeAsync(999)
+      expect(alerts.urgentCards.value).toHaveLength(0)
+      await vi.advanceTimersByTimeAsync(1)
+      expect(alerts.urgentCards.value.map(row => row.warning_id)).toEqual(['wrn_1'])
+      await vi.advanceTimersByTimeAsync(1000)
+      expect(alerts.urgentCards.value).toHaveLength(2)
+      expect(listMock).not.toHaveBeenCalled()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('广播卡正在查告警编号时换席位，不转由新席位接手', async () => {
+    const alerts = await fresh()
+    noticeMocks.seat.value = 'op-duty'
+    listMock.mockResolvedValue({ count: 1, items: [ledgerRow('wrn_noid', 1)] })
+    const pending = alerts.ack(ledgerRow('wrn_noid', 1, { alert_id: '' }))
+    noticeMocks.seat.value = 'op-lead'
+    expect(await pending).toContain('席位已切换')
+    expect(ackMock).not.toHaveBeenCalled()
+  })
+
   it('只把 platform.alert.* 变成卡片，同一预警重复广播只出一张', async () => {
     const alerts = await fresh()
     const events = ref<Record<string, unknown>[]>([])
@@ -225,7 +254,7 @@ describe('useAlerts', () => {
     })
     ;(ackMock as Mock).mockRejectedValue(error)
     const target = other.cards.value[0]
-    expect(await other.ack(target!)).toBe('请先在在案告警面板确认值班席位。')
+    expect(await other.ack(target!)).toBe('请先在告警面板确认值班席位。')
   })
 
   it('被稍后提醒挡住的告警不进紧急集', async () => {

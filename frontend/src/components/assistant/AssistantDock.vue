@@ -9,7 +9,9 @@
  * 纯计算（夹紧 / 点击判定）在 dock.ts，本组件只管 DOM 与事件。
  */
 
+import { CloseOutlined, ExpandOutlined } from '@ant-design/icons-vue'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { RouterLink } from 'vue-router'
 
 import AssistantPanel from '@/components/assistant/AssistantPanel.vue'
 import {
@@ -28,6 +30,7 @@ const emit = defineEmits<{ 'open-change': [open: boolean] }>()
 const STORAGE_KEY = 'aegis.assistant.dock'
 
 const dockEl = ref<HTMLButtonElement | null>(null)
+const closeButton = ref<HTMLButtonElement | null>(null)
 const panel = ref<InstanceType<typeof AssistantPanel> | null>(null)
 let alertTrigger: HTMLElement | null = null
 const open = ref(false)
@@ -168,14 +171,21 @@ function toggle(): void {
   }
   open.value = true
   saveState()
+  void nextTick(() => {
+    if (!open.value) return
+    // 窄屏只定位到收起按钮，避免键盘自动弹出遮住欢迎区。
+    if (window.innerWidth <= 720) closeButton.value?.focus({ preventScroll: true })
+    else panel.value?.focusInput?.()
+  })
 }
 
 function close(): void {
   if (!open.value) return
   open.value = false
   saveState()
-  if (alertTrigger) (alertTrigger.isConnected ? alertTrigger : dockEl.value)?.focus()
+  const target = alertTrigger?.isConnected ? alertTrigger : dockEl.value
   alertTrigger = null
+  void nextTick(() => target?.focus({ preventScroll: true }))
 }
 async function showPendingAlerts(): Promise<void> {
   const trigger = document.activeElement
@@ -221,6 +231,10 @@ function onPointerUp(event: PointerEvent): void {
   pressed = false
   dragging.value = false
   dockEl.value?.releasePointerCapture?.(event.pointerId)
+  if (event.type === 'pointercancel') {
+    top.value = startTop
+    return
+  }
   if (!moved) {
     toggle()
     return
@@ -249,13 +263,15 @@ watch(
 )
 
 function onEscape(event: KeyboardEvent): void {
-  if (event.key === 'Escape') close()
+  if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing) return
+  if (event.target instanceof Element && event.target.closest('[role="dialog"], .ant-modal-wrap')) return
+  close()
 }
 
 onMounted(() => {
   measure()
   const masthead = document.querySelector('.topbar')
-  if (masthead) {
+  if (masthead && typeof ResizeObserver !== 'undefined') {
     mastheadResize = new ResizeObserver(onResize)
     mastheadResize.observe(masthead)
   }
@@ -321,6 +337,7 @@ onBeforeUnmount(() => {
     :class="{ 'is-open': open, 'is-resizing': resizing }"
     :style="drawerTopStyle"
     :aria-hidden="!open"
+    :inert="open ? undefined : true"
     aria-label="智能助手"
     data-testid="assistant-drawer"
   >
@@ -343,11 +360,20 @@ onBeforeUnmount(() => {
       @dblclick="onResizeDoubleClick"
     />
     <header class="assistant-drawer__head">
-      <div class="assistant-drawer__identity">
-        <span class="assistant-drawer__mark" aria-hidden="true">✦</span>
-        <span class="assistant-drawer__title">智能助手</span>
-      </div>
-      <button type="button" class="assistant-drawer__close" aria-label="收起助手" @click="close">×</button>
+      <span class="assistant-drawer__title">智能助手</span>
+      <RouterLink
+        to="/assistant"
+        class="assistant-drawer__action"
+        title="在助手页继续对话"
+        aria-label="在助手页继续对话"
+        data-testid="expand-assistant"
+        @click.exact="close"
+      >
+        <ExpandOutlined aria-hidden="true" />
+      </RouterLink>
+      <button ref="closeButton" type="button" class="assistant-drawer__action" aria-label="收起助手" title="收起助手" @click="close">
+        <CloseOutlined aria-hidden="true" />
+      </button>
     </header>
     <div class="assistant-drawer__body">
       <AssistantPanel v-if="panelMounted" ref="panel" mode="dock" @research-navigate="close" />
@@ -406,10 +432,10 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   width: min(100vw, var(--assistant-drawer-w, clamp(320px, 25vw, 520px)));
-  border: 1px solid var(--aeg-color-border);
+  border: 1px solid var(--aeg-color-border-surface);
   border-right: none;
-  border-radius: var(--aeg-radius-xl) 0 0 var(--aeg-radius-xl);
-  background: var(--aeg-color-masthead-bg);
+  border-radius: var(--aeg-radius-lg) 0 0 var(--aeg-radius-lg);
+  background: var(--aeg-color-overview-panel);
   box-shadow: inset 0 1px 0 var(--aeg-color-glass-border), var(--aeg-shadow-lg);
   transform: translateX(100%);
   visibility: hidden;
@@ -427,7 +453,7 @@ onBeforeUnmount(() => {
 @supports (backdrop-filter: blur(18px)) {
   @media (prefers-reduced-transparency: no-preference) {
     .assistant-drawer {
-      background: color-mix(in srgb, var(--aeg-color-card) 90%, transparent);
+      background: color-mix(in srgb, var(--aeg-color-overview-panel) 92%, transparent);
       backdrop-filter: blur(20px) saturate(115%);
     }
   }
@@ -463,48 +489,32 @@ onBeforeUnmount(() => {
 .assistant-drawer__head {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: var(--aeg-space-s3);
-  padding: var(--aeg-space-s3) var(--aeg-space-s4);
-  border-bottom: 1px solid var(--aeg-color-border-subtle);
-}
-.assistant-drawer__identity {
-  display: flex;
-  align-items: center;
-  gap: var(--aeg-space-s2);
-}
-.assistant-drawer__mark {
-  display: grid;
-  place-items: center;
-  width: 36px;
-  height: 36px;
-  flex: none;
-  border: 1px solid var(--aeg-color-brand-line);
-  border-radius: var(--aeg-radius-md);
-  background: var(--aeg-color-brand-soft);
-  color: var(--aeg-color-overview-accent);
-  font-size: var(--aeg-font-xl);
+  gap: var(--aeg-space-s1);
+  padding: var(--aeg-space-s2) var(--aeg-space-s2) var(--aeg-space-s2) var(--aeg-space-s4);
 }
 .assistant-drawer__title {
   display: block;
-  font-size: var(--aeg-font-lg);
+  margin-right: auto;
+  font-size: var(--aeg-font-md);
   line-height: var(--aeg-lh-tight);
   font-weight: var(--aeg-weight-bold);
   color: var(--aeg-color-text);
 }
-.assistant-drawer__close {
-  flex: 0 0 36px;
-  height: 36px;
+.assistant-drawer__action {
+  display: grid;
+  place-items: center;
+  flex: 0 0 40px;
+  height: 40px;
   padding: 0;
-  border: 1px solid var(--aeg-color-border);
-  border-radius: var(--aeg-radius-pill);
+  border: 0;
+  border-radius: var(--aeg-radius-md);
   background: transparent;
   color: var(--aeg-color-text-secondary);
   font-size: var(--aeg-font-md);
   line-height: 1;
   cursor: pointer;
 }
-.assistant-drawer__close:hover {
+.assistant-drawer__action:hover {
   color: var(--aeg-color-text);
   background: var(--aeg-color-brand-soft);
 }
@@ -515,9 +525,15 @@ onBeforeUnmount(() => {
   flex-direction: column;
   /* 滚动交给 AssistantPanel 内部的会话区：抽屉本身不滚，输入区才不会被滚走 */
   overflow: hidden;
+  border-bottom-left-radius: inherit;
 }
 
 @media (max-width: 720px) {
+  .assistant-drawer {
+    width: 100%;
+    border-radius: 0;
+    border-inline: 0;
+  }
   .assistant-drawer__resize {
     display: none;
   }
