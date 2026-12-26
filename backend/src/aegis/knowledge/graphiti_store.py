@@ -21,10 +21,15 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
+from functools import lru_cache
+from pathlib import Path
+from threading import Lock
 from typing import TYPE_CHECKING, Any, ClassVar
+from urllib.parse import urlsplit
 
 from aegis.domain.messages import now_iso
 from aegis.errors import AegisError, ErrorCode
@@ -68,13 +73,14 @@ class GraphitiConfig:
 
     uri: str
     user: str = "neo4j"
-    password: str = ""
+    password: str = field(default="", repr=False)
     database: str = "neo4j"
-    llm_api_key: str = ""
+    llm_api_key: str = field(default="", repr=False)
     llm_base_url: str = ""
     llm_model: str = ""
     embedding_model: str = "text-embedding-v3"
     embedding_dim: int = 1024
+    retrieval_model_dir: str = "./data/models"
 
     @classmethod
     def from_parts(
@@ -101,6 +107,7 @@ class GraphitiConfig:
             llm_api_key=str(getattr(settings, "llm_api_key", "") or ""),
             llm_base_url=str(getattr(settings, "llm_base_url", "") or ""),
             llm_model=str(getattr(settings, "llm_model", "") or ""),
+            retrieval_model_dir=str(getattr(settings, "retrieval_model_dir", "") or "./data/models"),
             embedding_model=embedding_model or str(getattr(settings, "knowledge_embedding_model", "") or "") or "text-embedding-v3",
             embedding_dim=embedding_dim or int(getattr(settings, "knowledge_embedding_dim", 0) or 0) or 1024,
         )
@@ -247,14 +254,40 @@ def hybrid_search_config(limit: int) -> Any:
     )
 
 
-def build_batched_embedder(config: GraphitiConfig) -> Any:
-    """DashScope 等 API 单次 embed 批量 ≤10：切片后拼回（NexusMind 现场验证的约束）。
+@lru_cache(maxsize=1)
+def _local_embedder(model_dir: str, dim: int) -> Any:
+    """同一权重的读写客户端共享 ONNX 会话，推理在工作线程运行。"""
+    from graphiti_core.embedder.client import EmbedderClient
 
-    凭据门禁必须在这里也有：`build_graphiti()` 两个角色都走本函数，缺 key 时
-    `OpenAIEmbedder` 会先抛 SDK 的裸 `OpenAIError`，绕过类型化降级——装配面于是把
-    "没配凭据"报成一个无法归类的错误（真 Neo4j 上实测到）。读写一视同仁：
-    图谱检索要把查询串向量化，所以**没有凭据连读路径都建不起来**，别假装能降级成"只读"。
-    """
+    from aegis.retrieval.embedder import OnnxEmbedder
+
+    model = OnnxEmbedder.from_dir(model_dir, dim=dim, intra_op_threads=2)
+    lock = Lock()
+
+    def encode(texts: list[str]) -> list[list[float]]:
+        with lock:
+            return model.embed(texts)
+
+    class LocalEmbedder(EmbedderClient):
+        async def create(self, input_data: Any) -> list[float]:
+            text = input_data if isinstance(input_data, str) else next(iter(input_data), None)
+            if not isinstance(text, str):
+                raise ValueError("图谱嵌入需要文本")
+            return (await self.create_batch([text]))[0]
+
+        async def create_batch(self, input_data_list: list[str]) -> list[list[float]]:
+            return await asyncio.to_thread(encode, input_data_list)
+
+    return LocalEmbedder()
+
+
+def build_batched_embedder(config: GraphitiConfig) -> Any:
+    """显式选择本地 BGE 时不向聊天接口发送向量请求，在线向量仍按原有批量限制提交。"""
+    if config.embedding_model == "bge-m3-int8":
+        root = Path(config.retrieval_model_dir) / config.embedding_model
+        if not all((root / name).is_file() for name in ("model_int8.onnx", "tokenizer.json")):
+            raise GraphitiUnavailableError("本地 BGE 权重或分词器缺失，请检查 retrieval_model_dir")
+        return _local_embedder(str(root.resolve()), config.embedding_dim)
     if not config.llm_api_key:
         raise GraphitiUnavailableError("图谱检索需要向量凭据（查询向量化由 embedding 模型完成），llm_api_key 为空")
     from graphiti_core.embedder.openai import OpenAIEmbedder, OpenAIEmbedderConfig
@@ -283,14 +316,44 @@ def build_llm_client(config: GraphitiConfig) -> Any:
 
     if not config.llm_api_key:
         raise GraphitiUnavailableError("案例入库需要 LLM 凭据（图谱抽取由模型完成），llm_api_key 为空")
+    deepseek = urlsplit(config.llm_base_url).hostname == "api.deepseek.com"
     return OpenAIGenericClient(
+        structured_output_mode="json_object" if deepseek else "json_schema",
         config=LLMConfig(
             api_key=config.llm_api_key,
             base_url=config.llm_base_url or None,
             model=config.llm_model or None,
             small_model=config.llm_model or None,
-        )
+        ),
     )
+
+
+# Graphiti 提供 uuid 时会先读同名节点。通过公开操作接口把当前案例交给抽取流程，
+# 保留稳定的案例编号，避免模型失败时在数据库里留下尚未处理的空节点。
+_pending_case: ContextVar[HazardCase | None] = ContextVar("graphiti_pending_case", default=None)
+
+
+def _case_operations() -> Any:
+    from graphiti_core.driver.graph_operations.graph_operations import GraphOperationsInterface
+
+    class CaseOperations(GraphOperationsInterface):
+        async def episodic_node_get_by_uuid(self, _cls: Any, driver: Any, uuid: str) -> Any:
+            case = _pending_case.get()
+            if case is None or uuid != case_episode_uuid(case.case_id):
+                raise NotImplementedError  # 使用驱动的标准查询
+            # 仅接管本次按编号取原件。后续批量写入必须由原生 Neo4j 事务处理。
+            _pending_case.set(None)
+            return _cls(
+                uuid=uuid,
+                name=case.case_id,
+                group_id=group_id_for(case.hazard_types[0], case.region_prefixes[0] if case.region_prefixes else None),
+                source=_episode_type(),
+                content=case.to_episode_text(),
+                source_description=CASE_SOURCE_DESCRIPTION,
+                valid_at=case.valid_at,
+            )
+
+    return CaseOperations()
 
 
 def build_graphiti(role: GraphitiRole, config: GraphitiConfig, guards: ReadGuards) -> Any:
@@ -302,9 +365,34 @@ def build_graphiti(role: GraphitiRole, config: GraphitiConfig, guards: ReadGuard
     from graphiti_core import Graphiti
     from graphiti_core.driver.neo4j_driver import Neo4jDriver
 
-    driver = Neo4jDriver(uri=config.uri, user=config.user, password=config.password, database=config.database)
     llm_client: Any = guards.llm_client if role is GraphitiRole.read else build_llm_client(config)
-    return Graphiti(graph_driver=driver, llm_client=llm_client, embedder=build_batched_embedder(config), cross_encoder=guards.cross_encoder)
+    embedder = build_batched_embedder(config)
+    operations = _case_operations() if role is GraphitiRole.write else None
+
+    class CaseDriver(Neo4jDriver):
+        def __init__(self) -> None:
+            self._native_operations: Any = None
+            self._schema_lock = asyncio.Lock()
+            self._schema_ready = False
+            super().__init__(uri=config.uri, user=config.user, password=config.password, database=config.database)
+
+        @property
+        def graph_operations_interface(self) -> Any:
+            return operations if operations is not None and _pending_case.get() is not None else self._native_operations
+
+        @graph_operations_interface.setter
+        def graph_operations_interface(self, value: Any) -> None:
+            self._native_operations = value
+
+        async def build_indices_and_constraints(self, delete_existing: bool = False) -> None:
+            # SDK 初始化会自动调度建索引，平台启动也会等待建表。不能并发建两遍。
+            async with self._schema_lock:
+                if delete_existing or not self._schema_ready:
+                    await super().build_indices_and_constraints(delete_existing)
+                    self._schema_ready = True
+
+    driver = CaseDriver()
+    return Graphiti(graph_driver=driver, llm_client=llm_client, embedder=embedder, cross_encoder=guards.cross_encoder)
 
 
 class GraphitiKnowledgeProvider:
@@ -400,6 +488,7 @@ class GraphitiKnowledgeProvider:
         """唯一的写入口：一次 add_episode ≈ 4—7 次 LLM 调用，因此只允许出现在入库/复盘路径。"""
         graphiti = await self._graphiti(GraphitiRole.write)
         region = case.region_prefixes[0] if case.region_prefixes else None
+        token = _pending_case.set(case)
         try:
             await graphiti.add_episode(
                 name=case.case_id,
@@ -409,11 +498,14 @@ class GraphitiKnowledgeProvider:
                 source=_episode_type(),
                 group_id=group_id_for(case.hazard_types[0], region),
                 uuid=case_episode_uuid(case.case_id),
+                previous_episode_uuids=[],
                 update_communities=False,
                 custom_extraction_instructions=CASE_EXTRACTION_INSTRUCTIONS,
             )
         except _db_error_types() as exc:
             raise GraphitiUnavailableError(f"案例入库失败: {exc}", detail={"case_id": case.case_id}) from exc
+        finally:
+            _pending_case.reset(token)
         # 图谱回读只给得到 uuid，本地索引必须同步收下才能补全预案字段
         self._index[case.case_id] = case
 

@@ -554,3 +554,33 @@ class TestLazyImports:
         provider = GraphitiKnowledgeProvider(config=config, cases=cases, graphiti_factory=exploding_factory)
         with pytest.raises(GraphitiUnavailableError):
             await provider.recall(QUERY)
+
+
+async def test_graphiti_handles_pending_case_once_per_task(cases: list[HazardCase]) -> None:
+    pytest.importorskip("graphiti_core")
+    from graphiti_core.nodes import EpisodicNode
+
+    ops = graphiti_store._case_operations()
+
+    async def consume(case: HazardCase) -> str:
+        token = graphiti_store._pending_case.set(case)
+        try:
+            await asyncio.sleep(0)
+            with pytest.raises(NotImplementedError):
+                await ops.episodic_node_get_by_uuid(EpisodicNode, None, "other")
+            episode = await ops.episodic_node_get_by_uuid(EpisodicNode, None, case_episode_uuid(case.case_id))
+            assert graphiti_store._pending_case.get() is None
+            assert episode.content == case.to_episode_text()
+            assert episode.valid_at == case.valid_at
+            return episode.name
+        finally:
+            graphiti_store._pending_case.reset(token)
+
+    assert await asyncio.gather(*(consume(case) for case in cases[:2])) == [case.case_id for case in cases[:2]]
+    assert graphiti_store._pending_case.get() is None
+
+
+def test_graphiti_local_embedder_requires_installed_weights(tmp_path: Path) -> None:
+    config = GraphitiConfig(uri="bolt://localhost", embedding_model="bge-m3-int8", retrieval_model_dir=str(tmp_path))
+    with pytest.raises(GraphitiUnavailableError, match="权重"):
+        graphiti_store.build_batched_embedder(config)

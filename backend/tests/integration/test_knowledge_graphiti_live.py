@@ -8,10 +8,9 @@
     AEGIS_NEO4J_USER=neo4j AEGIS_NEO4J_PASSWORD=... \
     uv run pytest -q -m slow tests/integration/test_knowledge_graphiti_live.py
 
-第二档要写入路径，必须有模型凭据（图谱抽取与查询向量化都由模型完成）：
-
-    AEGIS_LLM_API_KEY=sk-... AEGIS_LLM_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1 \
-    ...（同上，再加这两个键）
+第二档只接受显式的测试凭据。设置 AEGIS_TEST_GRAPHITI_API_KEY、AEGIS_TEST_GRAPHITI_BASE_URL、
+AEGIS_TEST_GRAPHITI_MODEL。若使用本地向量，另外设置 AEGIS_KNOWLEDGE_EMBEDDING_MODEL=bge-m3-int8。
+默认测试不读取开发环境的模型密钥。
 
 用例只往 `aegis_case_pytest_live_*` 这一个隔离图里写，teardown 用 remove_episode 清理，
 反复运行不会污染真实案例图。
@@ -21,6 +20,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import AsyncIterator
+from dataclasses import replace
 
 import pytest
 
@@ -41,7 +41,10 @@ pytestmark = [
     pytest.mark.slow,
     pytest.mark.skipif(not NEO4J_URI, reason="未设置 AEGIS_TEST_NEO4J，跳过真实图谱集成"),
 ]
-needs_llm = pytest.mark.skipif(not get_settings().llm_api_key, reason="未配置 AEGIS_LLM_API_KEY，无法执行图谱抽取写入与向量检索")
+needs_llm = pytest.mark.skipif(
+    not all(os.getenv("AEGIS_TEST_GRAPHITI_" + key) for key in ("API_KEY", "BASE_URL", "MODEL")),
+    reason="未显式配置图谱测试模型及凭据，跳过付费写入",
+)
 
 
 def _live_case(case_id: str, *, title: str, observed_at: str, signal: str) -> HazardCase:
@@ -74,10 +77,18 @@ def _live_case(case_id: str, *, title: str, observed_at: str, signal: str) -> Ha
 @pytest.fixture
 async def provider() -> AsyncIterator[GraphitiKnowledgeProvider]:
     config = GraphitiConfig.from_parts(uri=NEO4J_URI, settings=get_settings())
-    instance = GraphitiKnowledgeProvider(config=config, default_budget_ms=30_000.0)
-    await instance.prepare_schema()
-    yield instance
-    await instance.close()
+    config = replace(
+        config,
+        llm_api_key=os.environ["AEGIS_TEST_GRAPHITI_API_KEY"],
+        llm_base_url=os.environ["AEGIS_TEST_GRAPHITI_BASE_URL"],
+        llm_model=os.environ["AEGIS_TEST_GRAPHITI_MODEL"],
+    )
+    instance = GraphitiKnowledgeProvider(config=config, cases=[], default_budget_ms=30_000.0)
+    try:
+        await instance.prepare_schema()
+        yield instance
+    finally:
+        await instance.close()
 
 
 async def _cleanup(instance: GraphitiKnowledgeProvider, case_ids: list[str]) -> None:
