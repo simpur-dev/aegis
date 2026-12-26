@@ -25,7 +25,11 @@ from aegis.container import PlatformContainer, create_container
 from aegis.domain.messages import utc_now
 
 DSN = os.getenv("AEGIS_TEST_PG_DSN", "")
-pytestmark = pytest.mark.skipif(not DSN, reason="未设置 AEGIS_TEST_PG_DSN，跳过真实 Postgres 测试")
+# 这组用例共享迁移和清表操作。只用测试库，并在同一个 xdist worker 内串行执行。
+pytestmark = [
+    pytest.mark.skipif(not DSN, reason="未设置 AEGIS_TEST_PG_DSN，跳过隔离 PostgreSQL 测试"),
+    pytest.mark.xdist_group("isolated_postgres"),
+]
 
 BASE = "http://testserver"
 # 约 1.9km 与约 63km：半径查询要同时看到"进来两个"与"只留最近的那个"。

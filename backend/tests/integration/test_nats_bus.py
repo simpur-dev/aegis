@@ -39,7 +39,8 @@ from aegis.errors import BusNotReadyError
 from aegis.observability.tracer import Tracer
 
 NATS_URL = os.getenv("AEGIS_TEST_NATS_URL", "")
-pytestmark = pytest.mark.nats
+# 同一测试总线上的订阅、清流和留存断言不能由多个进程并发执行。
+pytestmark = [pytest.mark.nats, pytest.mark.xdist_group("isolated_nats")]
 
 TRACE = "trc_" + "9" * 16
 

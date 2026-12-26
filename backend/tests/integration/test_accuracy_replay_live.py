@@ -24,8 +24,12 @@ from aegis.persistence.errors import AccuracyArgumentError
 from aegis.persistence.postgres import PostgresStore
 from aegis.persistence.replay import ReplayDataset, measure
 
-DSN = os.getenv("AEGIS_PG_DSN") or os.getenv("AEGIS_TEST_PG_DSN", "")
-pytestmark = pytest.mark.skipif(not DSN, reason="未设置 AEGIS_TEST_PG_DSN / AEGIS_PG_DSN，跳过真实 Postgres 测试")
+DSN = os.getenv("AEGIS_TEST_PG_DSN", "")
+# 这组用例共享迁移和清表操作。只用测试库，并在同一个 xdist worker 内串行执行。
+pytestmark = [
+    pytest.mark.skipif(not DSN, reason="未设置 AEGIS_TEST_PG_DSN，跳过隔离 PostgreSQL 测试"),
+    pytest.mark.xdist_group("isolated_postgres"),
+]
 
 REGION = "540199"  # 只用于本文件的门禁站号，避开拉萨真实编号段
 OTHER_REGION = "540198"

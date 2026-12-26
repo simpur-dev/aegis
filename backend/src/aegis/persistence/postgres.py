@@ -1300,11 +1300,11 @@ class PostgresStore:
                 log.warning("站点维表读取失败，清单退回读视图", extra={"error": f"{type(exc).__name__}: {exc}"})
             else:
                 for record in fetched:
-                    station_id = str(record["station_id"])
-                    seen.add(station_id)
+                    registered_id = str(record["station_id"])
+                    seen.add(registered_id)
                     rows.append(
                         station_ledger_row(
-                            station_id,
+                            registered_id,
                             str(record.get("region_code") or ""),
                             name_zh=str(record.get("name_zh") or ""),
                             hazard_focus=record.get("hazard_focus") or (),

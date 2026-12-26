@@ -25,8 +25,12 @@ from aegis.persistence.suggestions import SuggestionArgumentError, SuggestionCon
 from aegis.services.rules.threshold_suggestions import ThresholdSuggestionService
 from aegis.services.rules.trigger_rules import RuleEngine, rulebook_from_rows
 
-DSN = os.getenv("AEGIS_PG_DSN") or os.getenv("AEGIS_TEST_PG_DSN", "")
-pytestmark = pytest.mark.skipif(not DSN, reason="未设置 AEGIS_TEST_PG_DSN / AEGIS_PG_DSN，跳过真实 Postgres 测试")
+DSN = os.getenv("AEGIS_TEST_PG_DSN", "")
+# 这组用例共享迁移和清表操作。只用测试库，并在同一个 xdist worker 内串行执行。
+pytestmark = [
+    pytest.mark.skipif(not DSN, reason="未设置 AEGIS_TEST_PG_DSN，跳过隔离 PostgreSQL 测试"),
+    pytest.mark.xdist_group("isolated_postgres"),
+]
 
 RULE = "R-LIVEGATE-1"
 TRACE = "trc_" + "a" * 16

@@ -38,7 +38,7 @@ from aegis.domain.messages import (
 from aegis.domain.provenance import DataProvenance
 from aegis.domain.site import SiteAttribute, SiteProfile
 from aegis.persistence.errors import ConnectionFailedError, QueryFailedError, VectorEmbeddingError
-from aegis.persistence.postgres import PostgresStore
+from aegis.persistence.postgres import PostgresStore, checksum, migration_files
 from aegis.services.assistant.actions.query import ChainExplain, ChainList, TaskGet, WarningExplain, WarningList
 from aegis.services.assistant.base import ActionContext, ResolvedTargets
 from aegis.storage.store import AuditRecord
@@ -46,7 +46,11 @@ from aegis.storage.store import AuditRecord
 asyncpg = pytest.importorskip("asyncpg", reason="真库档需要 asyncpg 驱动")
 
 DSN = os.getenv("AEGIS_TEST_PG_DSN", "")
-pytestmark = pytest.mark.skipif(not DSN, reason="未设置 AEGIS_TEST_PG_DSN，跳过真实 Postgres 测试")
+# 这组用例共享迁移和清表操作。只用测试库，并在同一个 xdist worker 内串行执行。
+pytestmark = [
+    pytest.mark.skipif(not DSN, reason="未设置 AEGIS_TEST_PG_DSN，跳过隔离 PostgreSQL 测试"),
+    pytest.mark.xdist_group("isolated_postgres"),
+]
 
 # 拉萨附近三个点：约 111km 纬度差 = 1 度
 STATIONS = (
@@ -165,7 +169,7 @@ class TestMigrations:
     async def test_migrate_is_idempotent_and_checksummed(self, store: PostgresStore) -> None:
         # 夹具已应用过一轮：幂等的含义是"不重复应用"，故再跑两次都应返回空
         assert await store.migrate() == [] and await store.migrate() == []
-        ledger = await store.require_pool().fetch("SELECT name FROM public.schema_migrations ORDER BY name")
+        ledger = await store.require_pool().fetch("SELECT name, checksum FROM public.schema_migrations ORDER BY name")
         assert [r["name"] for r in ledger] == [
             "001_extensions.sql",
             "002_schema.sql",
@@ -179,7 +183,15 @@ class TestMigrations:
             "010_assistant_control.sql",
             "011_warning_revocation.sql",
             "012_audit_partitions.sql",
+            "013_operator_keys.sql",
+            "014_site_profiles.sql",
+            "015_dataset_workbench.sql",
+            "016_dataset_receipt_links.sql",
+            "017_dataset_vector_index.sql",
         ]
+        assert {r["name"]: r["checksum"] for r in ledger} == {
+            path.name: checksum(path.read_text(encoding="utf-8")) for path in migration_files()
+        }
 
 
 class TestReadModelBackfill:
@@ -639,6 +651,8 @@ class TestStationInventory:
         await store.telemetry.add([_reading("PG-S3", 5.0, region="540121")])
 
         assert [row["station_id"] for row in await store.list_stations(region_code="540121")] == ["PG-S2", "PG-S3"]
+        assert [row["station_id"] for row in await store.list_stations(station_id="PG-S3")] == ["PG-S3"]
+        assert await store.list_stations(region_code="540102", station_id="PG-S3") == []
         assert len(await store.list_stations(limit=1)) == 1
         assert [row["station_id"] for row in await store.list_stations(station_id="PG-S2", limit=1)] == ["PG-S2"]
         assert [row["station_id"] for row in await store.list_stations(station_id="PG-S3", limit=1)] == ["PG-S3"]
