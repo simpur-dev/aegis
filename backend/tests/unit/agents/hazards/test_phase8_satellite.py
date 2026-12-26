@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import pathlib
+import struct
 
 import numpy as np
 import pytest
@@ -124,6 +125,56 @@ def test_cog读取器与rasterio逐窗口一致(cog_files):
             mine = sc.read_window(reader, header, col, row, width, height)
             reference = dataset.read(1, window=Window(col, row, width, height))
             assert np.array_equal(mine, reference), (col, row)
+
+
+def test_远端瓦片索引只读当前表项(cog_files):
+    reader = LocalReader(cog_files["red"])
+    data = bytearray(reader.path.read_bytes())
+    # 将两张索引表移到首包之外，瓦片和空间元数据保持不动。
+    ifd = struct.unpack_from("<I", data, 4)[0]
+    for i in range(struct.unpack_from("<H", data, ifd)[0]):
+        pos = ifd + 2 + i * 12
+        tag, code, count, offset = struct.unpack_from("<HHII", data, pos)
+        if tag in (324, 325):
+            size = {3: 2, 4: 4}[code] * count
+            struct.pack_into("<I", data, pos + 8, len(data))
+            data.extend(data[offset : offset + size])
+    reader.path.write_bytes(data)
+    header = sc.open_header(reader, head_bytes=4096)
+    assert reader.bytes_fetched == 4096
+    pixel = sc.read_window(reader, header, 280, 280, 1, 1)
+    assert reader.requests == 4  # 文件头、偏移、长度、一个瓦片
+    with rasterio.open(reader.path) as dataset:
+        assert np.array_equal(pixel, dataset.read(1, window=Window(280, 280, 1, 1)))
+
+
+@pytest.mark.parametrize(
+    ("status", "content_range", "payload", "ok"),
+    [
+        (200, "", b"", False),
+        (206, "bytes 3-6/10", b"abcd", False),
+        (206, "bytes 2-5/10", b"abc", False),
+        (206, "bytes 2-5/10", b"abcd", True),
+        (206, "bytes 2-4/5", b"abc", True),
+    ],
+)
+def test_http_range必须校验范围并限制读取量(monkeypatch, status, content_range, payload, ok):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    def read(size):
+        assert status == 206 and size <= 5
+        return payload
+
+    response = SimpleNamespace(status=status, headers={"Content-Range": content_range}, read=read)
+    monkeypatch.setattr(sc.urllib.request, "urlopen", lambda *a, **kw: nullcontext(response))
+    reader = sc.HttpRangeReader("https://example.org/tile.tif")
+    if ok:
+        assert reader.read_range(2, 5) == payload
+        assert reader.bytes_fetched == len(payload)
+    else:
+        with pytest.raises(sc.CogError):
+            reader.read_range(2, 5)
 
 
 def test_cog读取器支持8位(cog_files):

@@ -17,9 +17,11 @@
 
 from __future__ import annotations
 
+import re
 import struct
 import urllib.request
 import zlib
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -47,6 +49,28 @@ class CogError(Exception):
     """COG 读取失败：message 直接作为对用户的失败原因。"""
 
 
+@dataclass(frozen=True)
+class _TileTable:
+    """大型 COG 的偏移或长度表。按瓦片编号读取单个表项，不整表下载。"""
+
+    read: Callable[[int, int], bytes]
+    offset: int
+    count: int
+    entry: struct.Struct
+
+    def __len__(self) -> int:
+        return self.count
+
+    def __getitem__(self, index: int) -> int:
+        if not 0 <= index < self.count:
+            raise IndexError(index)
+        start = self.offset + self.entry.size * index
+        raw = self.read(start, start + self.entry.size - 1)
+        if len(raw) != self.entry.size:
+            raise CogError("瓦片索引被截断")
+        return int(self.entry.unpack(raw)[0])
+
+
 @dataclass
 class CogHeader:
     width: int
@@ -57,8 +81,8 @@ class CogHeader:
     compression: int
     predictor: int
     samples_per_pixel: int
-    tile_offsets: list[int] = field(default_factory=list)
-    tile_byte_counts: list[int] = field(default_factory=list)
+    tile_offsets: list[int] | _TileTable = field(default_factory=list)
+    tile_byte_counts: list[int] | _TileTable = field(default_factory=list)
     pixel_scale: tuple[float, float] | None = None
     tiepoint: tuple[float, float, float, float, float, float] | None = None
     epsg: int | None = None
@@ -107,11 +131,24 @@ class HttpRangeReader:
             return b""
         request = urllib.request.Request(
             self.url,
-            headers={"User-Agent": self.user_agent, "Range": f"bytes={start}-{end}"},
+            headers={"User-Agent": self.user_agent, "Accept-Encoding": "identity", "Range": f"bytes={start}-{end}"},
         )
         try:
             with urllib.request.urlopen(request, timeout=self.timeout) as response:
-                data = response.read()
+                # 有些代理忽略 Range 返回整个对象。不得把数十 GB 的栅格当作文件头读取。
+                match = re.fullmatch(r"bytes ([0-9]+)-([0-9]+)/([0-9]+|[*])", response.headers.get("Content-Range", ""), re.I)
+                if response.status != 206 or not match:
+                    raise CogError("COG 服务未返回有效的分段响应")
+                first, last = int(match[1]), int(match[2])
+                expected_end = end if match[3] == "*" else min(end, int(match[3]) - 1)
+                if first != start or last != expected_end or last < first:
+                    raise CogError("COG 服务返回的字节范围与请求不符")
+                size = last - first + 1
+                data = response.read(size + 1)
+                if len(data) != size:
+                    raise CogError("COG 分段长度与声明不符")
+        except CogError:
+            raise
         except Exception as exc:  # 网络/协议错误一律如实抛出，不静默返回空数据
             raise CogError(f"COG 读取失败（{type(exc).__name__}: {str(exc)[:120]}）") from exc
         self.requests += 1
@@ -119,7 +156,7 @@ class HttpRangeReader:
         return data
 
 
-def parse_header(data: bytes) -> CogHeader:
+def parse_header(data: bytes, *, read_range: Callable[[int, int], bytes] | None = None) -> CogHeader:
     """解析 TIFF 头与首个 IFD（只支持本模块声明的结构）。"""
     if len(data) < 8:
         raise CogError("COG 头部数据不足")
@@ -163,6 +200,7 @@ def parse_header(data: bytes) -> CogHeader:
         raise CogError("IFD 偏移超出头部范围")
     entry_count = struct.unpack(endian + ifd_count_fmt, data[ifd_offset : ifd_offset + ifd_count_size])[0]
     values: dict[int, list] = {}
+    tables: dict[int, _TileTable] = {}
     position = ifd_offset + ifd_count_size
     # 只解析本模块用得到的标签；其余（如 Software/ImageDescription 等 ASCII 字段）直接跳过，
     # 不因为"用不到的字段类型不支持"而整体失败。
@@ -202,7 +240,10 @@ def parse_header(data: bytes) -> CogHeader:
         else:
             if count > 50_000_000:
                 raise CogError(f"标签 {tag} 的元素个数 {count} 过大，拒绝解析")
-            values[tag] = read_values(value_offset, type_code, count)
+            if tag in (_T_TILE_OFFSETS, _T_TILE_BYTE_COUNTS) and read_range is not None and value_offset + size * count > len(data):
+                tables[tag] = _TileTable(read_range, value_offset, count, struct.Struct(endian + _TYPE_FMT[type_code]))
+            else:
+                values[tag] = read_values(value_offset, type_code, count)
 
     def one(tag: int, default=None):
         got = values.get(tag)
@@ -222,8 +263,8 @@ def parse_header(data: bytes) -> CogHeader:
         compression=int(one(_T_COMPRESSION, 1)),
         predictor=int(one(_T_PREDICTOR, 1)),
         samples_per_pixel=int(one(_T_SAMPLES_PER_PIXEL, 1)),
-        tile_offsets=[int(v) for v in values.get(_T_TILE_OFFSETS, [])],
-        tile_byte_counts=[int(v) for v in values.get(_T_TILE_BYTE_COUNTS, [])],
+        tile_offsets=tables.get(_T_TILE_OFFSETS) or [int(v) for v in values.get(_T_TILE_OFFSETS, [])],
+        tile_byte_counts=tables.get(_T_TILE_BYTE_COUNTS) or [int(v) for v in values.get(_T_TILE_BYTE_COUNTS, [])],
         pixel_scale=tuple(values[_T_MODEL_PIXEL_SCALE][:2]) if _T_MODEL_PIXEL_SCALE in values else None,
         tiepoint=tuple(values[_T_MODEL_TIEPOINT][:6]) if _T_MODEL_TIEPOINT in values else None,
         endian=endian,
@@ -238,6 +279,8 @@ def parse_header(data: bytes) -> CogHeader:
         raise CogError(f"仅支持 Predictor 1/2（predictor={header.predictor}）")
     if not header.tile_offsets or len(header.tile_offsets) != header.tiles_across * header.tiles_down:
         raise CogError("瓦片偏移表缺失或长度不符")
+    if len(header.tile_byte_counts) != len(header.tile_offsets):
+        raise CogError("瓦片长度表缺失或长度不符")
     geo_keys = values.get(_T_GEO_KEY_DIRECTORY)
     if geo_keys:
         # GeoKeyDirectory: [版本, 修订, 键数, ...]；找 ProjectedCSTypeGeoKey(3072) 或 GeographicTypeGeoKey(2048)
@@ -315,13 +358,12 @@ def read_window(
 def open_header(reader, *, head_bytes: int = 1 << 17, max_head_bytes: int = 1 << 22) -> CogHeader:
     """读取并解析头部。
 
-    先取 128 KB；若瓦片偏移表等字段落在更靠后的位置（解析报"超出头部范围"），
-    逐步加倍重取，上限 4 MB——**不猜、不静默截断**。
+    先取 128 KiB。较大的瓦片索引按需取表项，其余头部字段最多扩展到 4 MiB。
     """
     size = head_bytes
     while True:
         try:
-            return parse_header(reader.read_range(0, size - 1))
+            return parse_header(reader.read_range(0, size - 1), read_range=reader.read_range)
         except CogError as exc:
             if "超出" not in str(exc) or size >= max_head_bytes:
                 raise

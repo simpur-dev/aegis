@@ -48,12 +48,15 @@ def test_土壤水力参数在缺ROSETTA时如实不可用(monkeypatch):
     import sys
 
     monkeypatch.setitem(sys.modules, "rosetta", None)  # 让 `from rosetta import rosetta` 抛 ImportError
+    monkeypatch.setattr(pp, "fetch_soil_texture", lambda *a, **kw: {"available": False, "reason": "质地缺测"})
+    monkeypatch.setattr(pp, "fetch_bulk_density", lambda *a, **kw: {"available": True, "value_scaled": 1.09})
     status = pp.soil_hydraulic_parameters(29.86, 95.77)
 
     assert status["available"] is False
     assert "ROSETTA" in status["reason"]
     # 输入侧（质地/容重）仍然如实给出，缺的是换算环节
-    assert "inputs" in status
+    assert status["inputs"]["texture"]["reason"] == "质地缺测"
+    assert status["inputs"]["bulk_density"]["value_scaled"] == 1.09
 
 
 def test_强度参数只给区间并标明非实测():

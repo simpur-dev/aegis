@@ -52,6 +52,29 @@ def test_ROSETTA输出必须标为估算且非已标定(monkeypatch):
     assert result["uncertainty"]
 
 
+def test_ROSETTA容重单位冲突时只用质地(monkeypatch):
+    _fake_inputs(monkeypatch)
+    density = {"available": True, "value_scaled": 1.09, "unit_conflict": True}
+    monkeypatch.setattr(pp, "fetch_bulk_density", lambda *a, **kw: density)
+    result = pp.soil_hydraulic_parameters(29.86, 95.77)
+    assert result["available"] and result["codes"] == ["2"]
+    assert result["used_inputs"] == ["texture"]
+    assert result["inputs"]["bulk_density"] == density
+    assert "单位" in result["input_source_note"]
+
+
+def test_ROSETTA拒绝无效输入和无效输出(monkeypatch):
+    import json
+
+    _fake_inputs(monkeypatch)
+    for clay in (None, 99):
+        values = {"sand": 45, "silt": 33, "clay": clay}
+        monkeypatch.setattr(pp, "fetch_soil_texture", lambda *a, values=values, **kw: {"available": True, "values_percent": values})
+        result = pp.soil_hydraulic_parameters(29.86, 95.77)
+        assert not result["available"]
+        json.dumps(result, allow_nan=False)
+
+
 def test_ROSETTA缺失时如实不可用(monkeypatch):
     _fake_inputs(monkeypatch)
     monkeypatch.setitem(sys.modules, "rosetta", None)

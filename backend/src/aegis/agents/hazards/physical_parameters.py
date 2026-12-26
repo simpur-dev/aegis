@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import urllib.error
 import urllib.request
 from datetime import UTC, datetime
@@ -407,7 +408,7 @@ def soil_hydraulic_parameters(latitude: float | None = None, longitude: float | 
         return {
             "parameter": "soil_hydraulic",
             "available": False,
-            "reason": "ROSETTA 土壤传递函数不可用（本环境未安装 rosetta-soil）；质地与容重已取到，但换算成 θr/θs/α/n/Ksat 需要 ROSETTA",
+            "reason": "ROSETTA 土壤传递函数不可用（本环境未安装 rosetta-soil）；未换算 θr/θs/α/n/Ksat，质地与容重的可用性见各项输入",
             "inputs": inputs,
         }
 
@@ -419,9 +420,16 @@ def soil_hydraulic_parameters(latitude: float | None = None, longitude: float | 
             "reason": "质地或容重取不到，无法运行 ROSETTA",
             "inputs": inputs,
         }
-    record = [[values.get("sand"), values.get("silt"), values.get("clay"), density.get("value_scaled")]]
+    fractions = [values.get(key) for key in ("sand", "silt", "clay")]
+    if not all(isinstance(v, (float, int)) and 0 <= v <= 100 for v in fractions) or not sum(fractions):
+        return {"parameter": "soil_hydraulic", "available": False, "reason": "砂粒、粉粒或黏粒缺测或无效", "inputs": inputs}
+    # ROSETTA v3 支持单用质地的模型 2。元数据单位冲突时保留原件，但不猜测容重单位。
+    texture_only = bool(density.get("unit_conflict"))
+    record = [fractions if texture_only else [*fractions, density.get("value_scaled")]]
     try:
         mean, stdev, codes = rosetta_predict(3, record)
+        if int(codes[0]) != (2 if texture_only else 3) or not all(math.isfinite(v) for v in (*mean[0], *stdev[0])):
+            raise ValueError("未得到与输入匹配的有效水力参数")
     except Exception as exc:  # ROSETTA 运行失败如实返回
         return {
             "parameter": "soil_hydraulic",
@@ -433,7 +441,8 @@ def soil_hydraulic_parameters(latitude: float | None = None, longitude: float | 
     return {
         "parameter": "soil_hydraulic",
         "available": True,
-        "model": "ROSETTA v3 model 3（SSC + 容重）",
+        "model": "ROSETTA v3 model 2（仅 SSC）" if texture_only else "ROSETTA v3 model 3（SSC + 容重）",
+        "used_inputs": ["texture"] if texture_only else ["texture", "bulk_density"],
         "estimation_method": "pedotransfer（土壤传递函数，神经网络统计模型）",
         "is_measured": False,
         "is_calibrated": False,
@@ -451,12 +460,12 @@ def soil_hydraulic_parameters(latitude: float | None = None, longitude: float | 
             "k0_cm_per_day": "cm/day",
             "l": "-",
         },
-        "applicability": "适用于以质地与容重为输入的矿质土壤估算；不适用于有机土、砾石含量高的土、冻土或强烈结构化土体",
-        "uncertainty": "ROSETTA 自带标准差（stdev）即为估算不确定度；输入本身还是 30 m 栅格的块预测值，误差会叠加",
+        "applicability": "适用于矿质土壤的参数估算；不适用于有机土、砾石含量高的土、冻土或强烈结构化土体",
+        "uncertainty": "ROSETTA 自带标准差（stdev）即为估算不确定度；输入为栅格的块预测值，误差会叠加",
         "inputs": inputs,
-        "input_source_note": "本机访问 ISRIC SoilGrids REST API 超时不可达，"
-        "因此输入采用同类的 OpenLandMap SoilDB（CC BY 4.0）质地与容重；"
-        "两者在抽查点上数量级一致（容重约 1.25 g/cm3）",
+        "input_source_note": (
+            "OpenLandMap SoilDB 容重单位存在冲突，仅读取质地参与估算。" if texture_only else "使用 OpenLandMap SoilDB 的质地与容重估算。"
+        ),
         "source": {
             "package": "rosetta-soil",
             "version": "0.3.2（PyPI，本项目隔离虚拟环境安装）",
@@ -485,7 +494,7 @@ def parameter_status() -> dict:
         "soil_texture": "available（OpenLandMap SoilDB 质地百分比，CC BY 4.0）",
         "manning_n": "available_as_default_table（MRRpy WorldCover 查表 + NRCS 允许区间；软件默认值，须做敏感性分析）",
         "soil_hydraulic": (
-            "available_as_pedotransfer_estimate（ROSETTA v3 model 3；**估算值，非实测、非已标定**，必须按 stdev 做敏感性分析）"
+            "available_as_pedotransfer_estimate（ROSETTA v3 model 2/3；**估算值，非实测、非已标定**，必须按 stdev 做敏感性分析）"
             if _rosetta_available()
             else "not_available（未安装 rosetta-soil；质地与容重已可取到）"
         ),
