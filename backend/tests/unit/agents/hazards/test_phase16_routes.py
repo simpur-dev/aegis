@@ -163,3 +163,35 @@ def test_基准收敛表随分辨率收敛():
         pytest.skip("基准收敛表为空")
     errors = [row["h_error_L2"] for row in rows]
     assert errors[0] > errors[-1], "误差应随粒子数增加而下降"
+
+
+def test_verify_rejects_incomplete_or_nonconverging_evidence(tmp_path):
+    from tools.avaframe_run import verification_report
+
+    def write(name, kind, **data):
+        payload = {"run_kind": kind, "route": "avalanche", **data}
+        (tmp_path / name).write_text(json.dumps(payload), encoding="utf-8")
+
+    def benchmark(errors):
+        write(
+            "dambreak_result.json",
+            "solver_benchmark",
+            sim_rows=3,
+            metrics={"nPart": [30, 10, 20], "hErrorL2": errors, "vhErrorL2": [0.2, 0.6, 0.5]},
+        )
+
+    benchmark([0.7, 0.5, 0.6])
+    write("avaArzl_result.json", "scenario_simulation", sim_rows=2, input_layout=["DEM"])
+    runs = [{"variant": key, "overrides": [key], "metrics": []} for key in ("A", "B", "C")]
+    write("avaArzl_sensitivity.json", "parameter_sensitivity", runs=runs)
+    with pytest.raises(ValueError, match="端点误差"):
+        verification_report(tmp_path)
+    benchmark([0.3, 0.7, 0.5])
+    with pytest.raises(ValueError, match="峰值栅格"):
+        verification_report(tmp_path)
+    for run in runs:
+        run["metrics"] = [{"max_peak_flow_thickness_m": 1.2}]
+    write("avaArzl_sensitivity.json", "parameter_sensitivity", runs=runs)
+    result = verification_report(tmp_path)
+    assert result["benchmark_dam_break"]["convergence"][0]["particles"] == 10
+    assert result["tibet_site_inputs"]["site_level_runnable"] is False

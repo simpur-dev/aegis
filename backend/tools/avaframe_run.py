@@ -1,8 +1,11 @@
 """AvaFrame 运行器（阶段 14：雪崩路线的方法演练）。
 
-【本脚本只做两件事】
-1. 用**已安装的 AvaFrame 包**跑一次溃坝解析解对照（求解器基准验证）；
-2. 跑一次真实事件的**情景模拟**，结果原样落盘。
+dam_break、scenario 和 sensitivity 使用独立环境中安装的 AvaFrame，分别输出
+dambreak_result.json、avaArzl_result.json 和 avaArzl_sensitivity.json。
+在 backend 目录用 AEGIS 环境核验以上三份结果并发布回执，无需重跑求解器。
+
+    python tools/avaframe_run.py --mode verify --source data/avaframe_runs \
+        --out data/avaframe_runs/avaframe_verification_report.json
 
 【红线】
 1. 本脚本是本项目自己的代码，**不执行**下载仓库里的任何代码；
@@ -112,10 +115,10 @@ def run_dam_break(case_dir: Path, out_json: Path, overrides: list[str] | None = 
     simDF = damBreak.postProcessDamBreak(str(case_dir), cfgMain, cfg, simDF, sol, out_dir)
 
     metrics = {}
-    for column in ("vhErrorL2", "vhErrorL1", "nPart", "aPPK", "nPPK0"):
+    for column in ("hErrorL2", "vhErrorL2", "hErrorLMax", "vhErrorLMax", "nPart", "aPPK", "nPPK0"):
         if column in simDF.columns:
             values = simDF[column].tolist()
-            metrics[column] = values[:20]
+            metrics[column] = values
 
     result = {
         "route": "avalanche",
@@ -167,17 +170,77 @@ def run_scenario(case_dir: Path, out_json: Path, layout_rules: list[str] | None 
     return result
 
 
+def verification_report(source: Path) -> dict:
+    """从三份求解器输出重建证据。缺结果、空峰值或未收敛时拒绝出具通过回执。"""
+    import hashlib
+    import math
+
+    from aegis.agents.hazards.route_inputs import assess_site_inputs
+
+    hashes: dict[str, str] = {}
+
+    def load(filename: str, expected: str) -> dict:
+        raw = (source / filename).read_bytes()
+        data = json.loads(raw)
+        if data.get("run_kind") != expected or data.get("route") != "avalanche":
+            raise ValueError(f"{filename} 不是本次验证所需的雪崩求解器输出")
+        hashes[filename] = hashlib.sha256(raw).hexdigest()
+        return data
+
+    dam = load("dambreak_result.json", "solver_benchmark")
+    event = load("avaArzl_result.json", "scenario_simulation")
+    sensitivity = load("avaArzl_sensitivity.json", "parameter_sensitivity")
+    columns = dam["metrics"]
+    rows = []
+    for particles, h, vh in zip(columns["nPart"], columns["hErrorL2"], columns["vhErrorL2"], strict=True):
+        if not all(math.isfinite(value) for value in (particles, h, vh)) or particles <= 0 or min(h, vh) < 0:
+            raise ValueError("溃坝基准包含无效粒子数或误差")
+        rows.append({"particles": particles, "h_error_L2": h, "vh_error_L2": vh})
+    rows.sort(key=lambda row: row["particles"])
+    if len(rows) != dam["sim_rows"] or len({row["particles"] for row in rows}) < 3:
+        raise ValueError("至少需要三档不同粒子数，且误差表必须覆盖每次求解")
+    if any(rows[-1][key] >= rows[0][key] for key in ("h_error_L2", "vh_error_L2")):
+        raise ValueError("加密粒子后端点误差未降低，不能认定基准通过")
+    if not event.get("sim_rows") or not event.get("input_layout"):
+        raise ValueError("缺失事件情景结果或原件布局")
+    runs = sensitivity["runs"]
+    variants = {tuple(sorted(run["overrides"])) for run in runs}
+    if len(variants) < 3:
+        raise ValueError("至少需要三种不同的参数组合")
+    for run in runs:
+        if not run["metrics"]:
+            raise ValueError(f"{run['variant']} 缺少峰值栅格")
+        for metrics in run["metrics"]:
+            peak = metrics["max_peak_flow_thickness_m"]
+            if not math.isfinite(peak) or peak <= 0:
+                raise ValueError(f"{run['variant']} 峰值流深无效")
+    return {
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "input_sha256": hashes,
+        "verification_levels": {
+            "installation_and_run": "已验证，完成溃坝求解和奥地利 Arzl 事件情景模拟",
+            "benchmark_validation": "已验证，最高粒子数的流深和动量 L2 误差均低于最低粒子数",
+            "tibet_site_level_validation": "未验证，未使用当地独立观测进行校核",
+        },
+        "rule": "求解器基准通过 ≠ 西藏场地级验证通过",
+        "benchmark_dam_break": {"convergence": rows, "overrides": dam.get("config_overrides", [])},
+        "scenario_avaArzl": {"runs": event["sim_rows"], "input_layout": event["input_layout"]},
+        "sensitivity_avaArzl": {"rows": runs},
+        "tibet_site_inputs": assess_site_inputs("avalanche", "tibet"),
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="AvaFrame 运行器（阶段 14）")
-    parser.add_argument("--mode", choices=("dam_break", "scenario", "sensitivity"), required=True)
+    parser.add_argument("--mode", choices=("dam_break", "scenario", "sensitivity", "verify"), required=True)
     parser.add_argument(
         "--layout",
         choices=("copy", "avaframedata"),
         default="copy",
         help="copy=原样复制；avaframedata=把扁平事件目录整理成 Inputs 结构",
     )
-    parser.add_argument("--source", required=True, help="数据目录（含 Inputs/）")
-    parser.add_argument("--work", required=True, help="工作目录（会被清空重建）")
+    parser.add_argument("--source", required=True, help="输入数据目录；verify 模式指向三份求解输出所在目录")
+    parser.add_argument("--work", help="工作目录（会被清空重建）")
     parser.add_argument("--out", required=True, help="结果 JSON 路径")
     parser.add_argument("--variants", help="敏感性变体 JSON 文件（mode=sensitivity 时必填）")
     parser.add_argument(
@@ -190,6 +253,19 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     source = Path(args.source).resolve()
+    if args.mode == "verify":
+        import tempfile
+
+        result = verification_report(source)
+        target = Path(args.out)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        data = json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False)
+        with tempfile.NamedTemporaryFile(dir=target.parent, delete=False, mode="w", encoding="utf-8") as handle:
+            handle.write(data)
+        Path(handle.name).replace(target)
+        return 0
+    if not args.work:
+        parser.error("运行求解器时请提供独立的 --work 工作目录")
     work_path = Path(args.work).resolve()
     layout_rules: list[str] = []
     if args.layout == "avaframedata":
