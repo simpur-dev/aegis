@@ -32,6 +32,7 @@ def _events(hazard: str) -> list[dict]:
 
 def test_bomi_five_hazards_are_distinct_and_traceable() -> None:
     debris = identify_danger_zones("debris_flow", REGION, _events("debris_flow"), None, None, radius=8)
+    landslide = identify_danger_zones("landslide", REGION, _events("landslide"), None, None, radius=8)
     rockfall = identify_danger_zones("rockfall", REGION, _events("rockfall"), None, None, radius=8)
     avalanche = identify_danger_zones("avalanche", REGION, _events("avalanche"), None, None, radius=8)
     lake = identify_danger_zones("lake_outburst", REGION, _events("lake_outburst"), None, None, radius=8)
@@ -42,6 +43,9 @@ def test_bomi_five_hazards_are_distinct_and_traceable() -> None:
     historical = [z for z in debris["zones"] if z["category"] == "historical"]
     assert historical and all(z["historical_event_ids"] for z in historical)
     assert any(s["name"] == "NASA SRTM" for z in debris["zones"] for s in z["evidence_sources"])
+
+    assert landslide["available"] is True
+    assert "slope_curvature_screening" in {z["identification_method"] for z in landslide["zones"]}
 
     assert rockfall["available"] is True
     assert "steep_slope_component" in {z["identification_method"] for z in rockfall["zones"]}
@@ -56,7 +60,7 @@ def test_bomi_five_hazards_are_distinct_and_traceable() -> None:
     assert lake["zones"] == []
     assert any(u["feature"] == "lake_polygon" for u in lake["unavailable"])
 
-    for result in (debris, rockfall, avalanche):
+    for result in (debris, landslide, rockfall, avalanche):
         for zone in result["zones"]:
             assert zone["geometry"]["crs"] == "EPSG:4326"
             assert zone["is_mock"] is False

@@ -20,7 +20,7 @@ import os
 import sys
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -164,16 +164,21 @@ class DemGrid:
         return self.lat_north - row * self.step_deg, self.lon_west + col * self.step_deg
 
 
-_GRID_CACHE: dict[str, tuple[float, DemGrid]] = {}
+_GRID_CACHE: dict[str, tuple[int, DemGrid]] = {}
 
 
 def load_grid(info: TileInfo) -> DemGrid:
     """解压并解析瓦片；同一进程内按 (路径, mtime) 缓存，避免重复解压。"""
-    key = str(info.path)
-    mtime = info.path.stat().st_mtime
+    key = str(info.path.resolve())
+    mtime = info.path.stat().st_mtime_ns
     cached = _GRID_CACHE.get(key)
     if cached and cached[0] == mtime:
-        return cached[1]
+        # 复用高程数组，但不能把首次下载的 cache_hit=False 带到后续请求。
+        grid = cached[1]
+        if grid.info != info:
+            grid = replace(grid, info=info)
+            _GRID_CACHE[key] = (mtime, grid)
+        return grid
     try:
         raw = gzip.decompress(info.path.read_bytes())
     except (OSError, EOFError) as exc:

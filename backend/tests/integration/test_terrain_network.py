@@ -18,6 +18,11 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+@pytest.fixture(autouse=True)
+def _enable_terrain(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AEGIS_TERRAIN_ENABLED", "1")
+
+
 def test_bomi_debris_flow_terrain_is_real() -> None:
     result = build_terrain("西藏自治区林芝市波密县", "debris_flow", {"triggers": ["rainfall"]}, radius=6)
     assert result["available"] is True, result.get("reason")

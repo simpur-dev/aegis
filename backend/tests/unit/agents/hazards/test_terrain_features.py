@@ -189,6 +189,7 @@ class TestDemCache:
         monkeypatch.setattr(td.urllib.request, "urlopen", fake_urlopen)
 
         first = td.fetch_tile(29.5, 95.5)
+        cold = td.load_grid(first)
         second = td.fetch_tile(29.5, 95.5)
         assert first.cache_hit is False
         assert second.cache_hit is True
@@ -196,6 +197,9 @@ class TestDemCache:
         assert first.name == "N29E095"
 
         grid = td.load_grid(second)
+        assert cold.info.cache_hit is False
+        assert grid.info.cache_hit is True
+        assert cold.values is grid.values
         assert grid.size == size
         assert grid.lat_north == 30.0
         assert grid.lon_west == 95.0

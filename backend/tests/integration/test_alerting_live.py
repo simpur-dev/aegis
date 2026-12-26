@@ -117,16 +117,22 @@ class TestLiveAlertingChain:
     async def test_prometheus_loads_every_rule_and_discovers_alertmanager(self) -> None:
         expected = {rule["alert"] for rule in yaml.safe_load(RULES_FILE.read_text(encoding="utf-8"))["groups"][0]["rules"]}
         async with httpx.AsyncClient(base_url=PROM_URL, timeout=10.0) as client:
-            loaded = await client.get("/api/v1/rules")
-            assert loaded.status_code == 200, "rule_files 未加载：Prometheus 里根本没有这些规则"
-            data = loaded.json()["data"]
-            groups = data["groups"] if isinstance(data, dict) else data
-            names = {rule["name"] for group in groups for rule in group["rules"]}
-            unhealthy = {rule["name"]: rule.get("health") for group in groups for rule in group["rules"] if rule.get("health") != "ok"}
-
-            assert expected <= names, f"Prometheus 缺少的规则: {sorted(expected - names)}"
-            assert not unhealthy, f"规则求值不健康（表达式或指标名有问题）: {unhealthy}"
-
-            managers = (await client.get("/api/v1/alertmanagers")).json()["data"]
-            active = [entry["url"] for entry in managers["activeAlertmanagers"]]
-            assert any("alertmanager:9093" in url for url in active), f"未发现 Alertmanager 目标: {active}"
+            # /-/ready 可能早于首轮规则求值（15 s）和服务发现。错误状态立即失败，只等待初始化。
+            deadline = time.monotonic() + 30
+            while True:
+                loaded = await client.get("/api/v1/rules")
+                loaded.raise_for_status()
+                data = loaded.json()["data"]
+                groups = data["groups"] if isinstance(data, dict) else data
+                states = {rule["name"]: rule.get("health") for group in groups for rule in group["rules"]}
+                failed = {name: health for name, health in states.items() if health not in ("ok", "unknown")}
+                assert not failed, f"规则求值失败: {failed}"
+                waiting = {name for name in expected if states.get(name) != "ok"}
+                response = await client.get("/api/v1/alertmanagers")
+                response.raise_for_status()
+                active = [entry["url"] for entry in response.json()["data"]["activeAlertmanagers"]]
+                if not waiting and any("alertmanager:9093" in url for url in active):
+                    break
+                if time.monotonic() >= deadline:
+                    raise AssertionError(f"未就绪的规则: {sorted(waiting)}，当前告警目标: {active}")
+                await asyncio.sleep(0.5)
