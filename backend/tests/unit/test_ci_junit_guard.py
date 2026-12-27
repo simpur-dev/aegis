@@ -131,9 +131,17 @@ class TestCiWiring:
         写错时 Actions 只留一条 warning annotation、缓存静默不生效——"我开了缓存"与"缓存真的在"
         差的正是这一类拼写，2026-10-15 的运行 184 里三条 job 全中。
         """
-        text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-        assert "enable-caching" not in text
-        assert text.count("enable-cache: true") == 4, "gate / coverage / integration-nats / integration-postgres 各一条"
+        configured: set[str] = set()
+        for job, spec in self._workflow()["jobs"].items():
+            for step in spec["steps"]:
+                if not step.get("uses", "").startswith("astral-sh/setup-uv@"):
+                    continue
+                options = step.get("with", {})
+                assert "enable-caching" not in options, job
+                assert options.get("enable-cache") is True, job
+                configured.add(job)
+        required = set(GUARDED_JOBS) | {"frontend-e2e"}
+        assert required <= configured, f"以下任务没有配置 setup-uv 缓存: {required - configured}"
 
 
 class TestGuardJudges:
