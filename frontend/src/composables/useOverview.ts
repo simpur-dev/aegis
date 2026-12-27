@@ -62,12 +62,14 @@ export function useOverview(scope: Readonly<Ref<OverviewScopeQuery>>, previousGl
     try {
       const [next, context] = await Promise.all([
         fetchOverview(attempt.signal, requestScope),
-        updateContext ? fetchOverview(attempt.signal).catch(() => null) : undefined,
+        updateContext ? fetchOverview(attempt.signal, {}, false).catch(() => null) : undefined,
       ])
       if (disposed || attempt.signal.aborted) return
-      if (context) globalSnapshot.value = mergeOverview(globalSnapshot.value, context)
       const previous = snapshot.value
       snapshot.value = mergeOverview(previous, next)
+      if (context) globalSnapshot.value = mergeOverview(globalSnapshot.value, {
+        ...context, alerts: snapshot.value.alerts, workflows: snapshot.value.workflows,
+      })
       if (!scoped) globalSnapshot.value = snapshot.value
       else if (!previous && globalSnapshot.value) {
         snapshot.value.alerts = retainSection(globalSnapshot.value.alerts, next.alerts)

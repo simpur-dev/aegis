@@ -1,5 +1,5 @@
 import { createApp } from 'vue'
-import Antd, { message } from 'ant-design-vue'
+import { message } from 'ant-design-vue'
 import { createPinia } from 'pinia'
 import 'ant-design-vue/dist/reset.css'
 import './styles/fonts.css'
@@ -18,7 +18,6 @@ import { initTheme } from './theme/useTheme'
 initTheme()
 
 const app = createApp(App)
-app.use(Antd)
 // pinia 必须在这里装上：`stores/workflow.ts` 被六个画布组件在 setup 顶层取用，
 // 缺这一句时 /workflow 整页渲染成空白，而控制台只有一条 Vue 的组件栈 warn——
 // 单测全都自带 `createPinia()` 挂载，所以 400+ 项全绿也照不出这个洞（真机巡检实测）。

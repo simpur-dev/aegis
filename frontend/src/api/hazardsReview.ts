@@ -99,8 +99,15 @@ export type ReviewSummary = Pick<
   'review_id' | 'region' | 'hazard_type' | 'kind' | 'status' | 'run_id' | 'created_at'
 >
 
-export function listReviews(status?: string): Promise<{ count: number; items: ReviewSummary[] }> {
-  return request({ url: HAZARD_REVIEWS_ENDPOINT, method: 'GET', params: { status, compact: true } })
+export interface ReviewPage {
+  count: number
+  total: number
+  next_after?: string | null
+  items: ReviewSummary[]
+}
+
+export function listReviews(status?: ReviewStatus, after?: string, signal?: AbortSignal): Promise<ReviewPage> {
+  return request({ url: HAZARD_REVIEWS_ENDPOINT, method: 'GET', params: { status, compact: true, limit: 20, after }, signal })
 }
 
 export function getReview(reviewId: string): Promise<ReviewItem> {

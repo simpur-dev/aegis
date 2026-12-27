@@ -17,8 +17,9 @@
     "test:e2e": "playwright test",
     "test:e2e:install": "playwright install chromium",
     "prepare:cesium": "node scripts/prepare-cesium.mjs",
-    "predev": "npm run prepare:cesium",
-    "prebuild": "npm run prepare:cesium"
+    "prepare:overlays": "node scripts/prepare-map-overlays.mjs",
+    "predev": "npm run prepare:overlays && npm run prepare:cesium",
+    "prebuild": "npm run prepare:overlays && npm run prepare:cesium"
   },
   "dependencies": {
     "@ant-design/icons-vue": "^7.0.1",

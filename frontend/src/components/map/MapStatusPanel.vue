@@ -1,4 +1,15 @@
 <script setup lang="ts">
+import {
+  Alert as AAlert,
+  Button as AButton,
+  Card as ACard,
+  Divider as ADivider,
+  Empty as AEmpty,
+  List as AList,
+  ListItem as AListItem,
+  Space as ASpace,
+  Tag as ATag,
+} from 'ant-design-vue'
 /**
  * MapStatusPanel —— 「一张图」左列：离线状态 + 未定位清单 + 未渲染的几何。
  *
@@ -125,7 +136,7 @@ const shortReason: Record<UnlocatedReason, string> = {
       <a-list v-else-if="props.unlocated.length > 0" size="small" :data-source="props.unlocated">
         <template #renderItem="{ item }">
           <a-list-item>
-            <a-space direction="vertical" size="0" style="width: 100%">
+            <a-space direction="vertical" :size="0" style="width: 100%">
               <span class="unlocated-title">{{ item.title }}</span>
               <span class="note">{{ UNLOCATED_LABELS[item.reason as UnlocatedReason] }}</span>
             </a-space>

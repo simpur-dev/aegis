@@ -1,4 +1,14 @@
 <script setup lang="ts">
+import {
+  Card as ACard,
+  Descriptions as ADescriptions,
+  DescriptionsItem as ADescriptionsItem,
+  Divider as ADivider,
+  Empty as AEmpty,
+  Space as ASpace,
+  Switch as ASwitch,
+  Tag as ATag,
+} from 'ant-design-vue'
 const qualityLabels: Record<string, string> = { ok: "有效", missing: "无有效读数", suspect: "可疑", drift: "漂移" }
 /**
  * MapLayersPanel —— 「一张图」右列：图层开关 + 风险筛选 + 要素详情。
@@ -122,7 +132,7 @@ const detailHazard = computed(() => (props.detail ? hazardLabel(props.detail.haz
           <a-switch
             :checked="props.visibility[entry.layer]"
             :aria-label="entry.label"
-            @update:checked="(value: boolean) => onToggle(entry.layer, value)"
+            @update:checked="onToggle(entry.layer, $event === true)"
           />
           <span class="label">{{ entry.label }}</span>
           <span class="count">{{ countText(entry.layer) }}</span>
@@ -131,7 +141,7 @@ const detailHazard = computed(() => (props.detail ? hazardLabel(props.detail.haz
           <a-switch
             :checked="props.visibility.clusters"
             aria-label="聚合计数"
-            @update:checked="(value: boolean) => onToggle('clusters', value)"
+            @update:checked="onToggle('clusters', $event === true)"
           />
           <span class="label">{{ LAYER_LABELS.clusters }}</span>
           <span class="count">{{ !props.visibility.clusters ? '已关闭' : props.clustered ? '生效' : '未达阈值' }}</span>

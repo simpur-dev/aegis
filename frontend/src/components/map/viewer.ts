@@ -1128,26 +1128,28 @@ export async function createMapScene(el: HTMLElement, options: MapSceneOptions =
     clearTimeout(restoreQualityTimer)
     restoreQualityTimer = setTimeout(() => {
       cameraMoving = false
-      lastMotionPose = undefined
       applyRenderQuality()
       publishReadout()
     }, 220)
   }
+  const onMoveStart = (): void => {
+    if (!cameraMoving) {
+      cameraMoving = true
+      applyRenderQuality()
+    }
+    scheduleQualityRestore()
+  }
   const trackCameraMotion = (): void => {
     tibetDisplay?.update()
-    if (!cameraMoving) return
+    // Cesium 可能将相邻两次移动合并，只发一次 moveStart。慢帧跨过恢复定时器
+    // 或刚建场就切换镜头时，仍以实际姿态变化重新启用移动画质。
+    if (!viewer.useDefaultRenderLoop) return
     const { positionWC, directionWC } = viewer.camera
     // 地形回填产生的亚厘米位移可以让 Cesium 延后发 moveEnd。
     const pose = [positionWC.x, positionWC.y, positionWC.z, directionWC.x, directionWC.y, directionWC.z]
     if (lastMotionPose && lastMotionPose.every((value, index) => Math.abs(value - pose[index]) < (index < 3 ? 0.02 : 0.000001))) return
+    if (lastMotionPose || cameraMoving) onMoveStart()
     lastMotionPose = pose
-    scheduleQualityRestore()
-  }
-  const onMoveStart = (): void => {
-    if (cameraMoving) return
-    cameraMoving = true
-    applyRenderQuality()
-    scheduleQualityRestore()
   }
   const onMoveEnd = (): void => {
     updateWorldView()
@@ -1219,6 +1221,7 @@ export async function createMapScene(el: HTMLElement, options: MapSceneOptions =
   function flyView(view: MapCameraView, duration: number): void {
     const center = terrainPosition(view.target, view.targetElevationM)
     viewer.camera.cancelFlight()
+    if (duration > 0) onMoveStart()
     viewer.camera.flyToBoundingSphere(new cesium.BoundingSphere(center, 12), {
       duration,
       offset: new cesium.HeadingPitchRange(cesium.Math.toRadians(view.heading), cesium.Math.toRadians(view.pitch), view.rangeM),
@@ -1261,6 +1264,7 @@ export async function createMapScene(el: HTMLElement, options: MapSceneOptions =
       return palette
     },
     focusAt: (point) => {
+      onMoveStart()
       viewer.camera.flyTo({ destination: cesium.Cartesian3.fromDegrees(point.lon, point.lat, 20_000), duration: 1.2 })
     },
     flyView,
@@ -1329,6 +1333,7 @@ export async function createMapScene(el: HTMLElement, options: MapSceneOptions =
     fitBBox: (box, duration = 1.2) => {
       viewer.camera.cancelFlight()
       pendingFitBounds = box
+      if (duration > 0) onMoveStart()
       viewer.camera.flyTo({
         destination: cesium.Rectangle.fromDegrees(...rectArray(box)),
         duration,

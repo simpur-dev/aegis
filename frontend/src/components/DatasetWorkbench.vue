@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { Button as AButton } from 'ant-design-vue'
 import { vGlide } from '@/utils/tabGlide'
 import {
   ApartmentOutlined, ArrowLeftOutlined, ArrowRightOutlined, CheckCircleOutlined, DatabaseOutlined,

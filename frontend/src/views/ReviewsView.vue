@@ -11,6 +11,8 @@ import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from 'vu
 import { HAZARD_LABELS, type HazardType } from '@/api/types'
 
 import PageHero from '@/components/PageHero.vue'
+import { vGlide } from '@/utils/tabGlide'
+import { formatOperatingTime } from '@/utils/clock'
 
 import {
   actOnReview,
@@ -21,6 +23,7 @@ import {
   type ReviewAction,
   ReviewApiError,
   type ReviewSummary,
+  type ReviewStatus,
   type ReviewItem,
 } from '@/api/hazardsReview'
 
@@ -42,33 +45,117 @@ const submitting = ref(false)
 const queueError = ref('')
 const loadedAt = ref('')
 const locked = computed(() => current.value?.status === 'published' || !!current.value?.published_at)
-const dirty = computed(() => !!current.value && !locked.value &&
-  (!!note.value.trim() || editableAdvice.value.some((value, i) => value !== current.value?.advice[i]?.text)))
+const dirty = computed(() => !!current.value &&
+  (!!note.value.trim() || (!locked.value && editableAdvice.value.some((value, i) => value !== current.value?.advice[i]?.text))))
+const restored = ref(false)
+function draftKey(item: ReviewItem): string {
+  return 'aegis.review.draft.' + item.review_id
+}
+function clearDraft(item: ReviewItem): void {
+  try { sessionStorage.removeItem(draftKey(item)) } catch { /* storage may be disabled */ }
+  restored.value = false
+}
+function keepDraft(): boolean {
+  const item = current.value
+  if (!item) return true
+  if (!dirty.value) { clearDraft(item); return true }
+  try {
+    // Store only editable text for this tab and revision. Never persist the operator or token.
+    sessionStorage.setItem(draftKey(item), JSON.stringify({
+      revision: item.history.length, note: note.value, advice: locked.value ? [] : editableAdvice.value,
+    }))
+    return true
+  } catch { return false }
+}
+function restoreDraft(item: ReviewItem): void {
+  try {
+    const raw = sessionStorage.getItem(draftKey(item))
+    if (!raw) return
+    const draft = JSON.parse(raw)
+    if (draft.revision !== item.history.length || typeof draft.note !== 'string' || draft.note.length > 600 ||
+        !Array.isArray(draft.advice) || (!locked.value && draft.advice.length !== editableAdvice.value.length) ||
+        !draft.advice.every((text: unknown) => typeof text === 'string' && text.length <= 800)) {
+      clearDraft(item)
+      return
+    }
+    note.value = draft.note
+    if (!locked.value) editableAdvice.value = draft.advice
+    restored.value = true
+  } catch { clearDraft(item) }
+}
+function discardDraft(item: ReviewItem): void {
+  clearDraft(item)
+  note.value = ''
+  editableAdvice.value = (item.advice ?? []).map(entry => entry.text)
+}
 function allowDiscard(): boolean {
-  return !submitting.value && (!dirty.value || window.confirm('审核意见尚未提交，确认放弃本次编辑？'))
+  if (submitting.value) return false
+  if (!dirty.value) return keepDraft()
+  return window.confirm(keepDraft()
+    ? '意见尚未提交，已在当前标签页暂存。确定离开这份审核单吗？'
+    : '当前无法暂存意见，确定放弃本次编辑吗？')
 }
 onBeforeRouteLeave(allowDiscard)
 onBeforeRouteUpdate((to, from) => to.query.review === from.query.review || allowDiscard())
 
-let queueRequest = 0
-async function load(): Promise<void> {
-  const request = ++queueRequest
+const filters = [
+  ['ai_draft', '待审核'], ['pending_more_evidence', '待补证'], ['reviewed', '待发布'],
+  ['published', '已发布'], ['rejected', '已驳回'], ['all', '全部'],
+] as const
+type Filter = ReviewStatus | 'all'
+const filter = ref<Filter>('ai_draft')
+const total = ref(0)
+const history = ref<string[]>([])
+const nextAfter = ref<string | null>(null)
+const pageLabel = computed(() => history.value.length + 1)
+const pageTop = ref<HTMLElement | null>(null)
+let queueRequest: AbortController | undefined
+let retryTarget: { filter: Filter; history: string[] } | undefined
+
+async function load(target = filter.value, pages: string[] = history.value): Promise<void> {
+  queueRequest?.abort()
+  const request = queueRequest = new AbortController()
   loading.value = true
   try {
-    const result = await listReviews()
-    if (request !== queueRequest) return
+    const result = await listReviews(target === 'all' ? undefined : target, pages.at(-1), request.signal)
+    if (request.signal.aborted) return
+    if (pages.length && !result.count) return await load(target, [])
+    const changed = target !== filter.value || pages !== history.value
+    filter.value = target
+    history.value = pages
     items.value = result.items
-    loadedAt.value = new Date().toLocaleTimeString('zh-CN', { hour12: false })
+    total.value = result.total ?? result.count
+    nextAfter.value = result.next_after ?? null
+    loadedAt.value = formatOperatingTime(new Date().toISOString()).slice(11)
     queueError.value = ''
+    retryTarget = undefined
+    if (changed) {
+      const list = pageTop.value?.querySelector('ul')
+      if (list) list.scrollTop = 0
+      if ((pageTop.value?.getBoundingClientRect().top ?? 0) < 0) pageTop.value?.scrollIntoView({ block: 'start' })
+    }
   } catch {
-    if (request === queueRequest) queueError.value = loadedAt.value
+    if (request.signal.aborted) return
+    retryTarget = { filter: target, history: pages }
+    queueError.value = loadedAt.value
       ? '队列更新暂停，保留上次成功读取的结果。'
       : '暂时无法读取审核队列，请检查连接后重试。'
   } finally {
-    if (request === queueRequest) loading.value = false
+    if (!request.signal.aborted) loading.value = false
   }
 }
-function retryQueue(): void { if (queueError.value && !loading.value) void load() }
+function retryQueue(): void {
+  if (loading.value) return
+  if (retryTarget) void load(retryTarget.filter, retryTarget.history)
+  else if (queueError.value) void load()
+}
+function refreshQueue(): void {
+  if (queueError.value) retryQueue()
+  else void load()
+}
+function nextPage(): void {
+  if (nextAfter.value) void load(filter.value, [...history.value, nextAfter.value])
+}
 function reloadItem(id: string): void { if (allowDiscard()) void open(id) }
 
 function selectReview(id: string): void {
@@ -84,6 +171,7 @@ function title(item: ReviewSummary): string {
 async function open(id: unknown): Promise<void> {
   const request = ++selection
   current.value = null
+  restored.value = false
   personalKey.value = ''
   editableAdvice.value = []
   note.value = ''
@@ -98,6 +186,7 @@ async function open(id: unknown): Promise<void> {
     if (request !== selection) return
     current.value = detail
     editableAdvice.value = (detail.advice ?? []).map((item) => item.text)
+    restoreDraft(detail)
     await nextTick()
     detailRef.value?.focus({ preventScroll: true })
     detailRef.value?.scrollIntoView?.({ block: 'start' })
@@ -147,9 +236,10 @@ async function submit(action: ReviewAction): Promise<void> {
       personalKey.value.trim(),
     )
     if (request !== selection) return
+    clearDraft(selected)
     note.value = ''
     if (action === 'revise') {
-      await load()
+      await load('ai_draft', [])
       submitting.value = false
       await router.push({ query: { ...route.query, review: updated.review_id } })
       return
@@ -210,10 +300,12 @@ function analysisOf(item: ReviewItem | null) {
 onMounted(() => {
   void load()
   window.addEventListener('online', retryQueue)
+  window.addEventListener('pagehide', keepDraft)
 })
 onBeforeUnmount(() => {
-  queueRequest++
+  queueRequest?.abort()
   window.removeEventListener('online', retryQueue)
+  window.removeEventListener('pagehide', keepDraft)
 })
 </script>
 
@@ -223,15 +315,19 @@ onBeforeUnmount(() => {
 
     <p v-if="error && !current" class="review__error" data-testid="review-error">{{ error }}</p>
 
-    <section class="review__list" :class="{ compact: current }">
+    <section ref="pageTop" class="review__list" :class="{ compact: current }" :aria-busy="loading">
       <div class="review__toolbar">
-        <h2>审核队列<span v-if="loadedAt">（{{ items.length }}）</span></h2>
-        <button type="button" data-testid="review-refresh" :disabled="loading" @click="load">
+        <h2>审核队列<span v-if="loadedAt">（{{ total }}）</span></h2>
+        <button type="button" data-testid="review-refresh" :disabled="loading" @click="refreshQueue">
           {{ loading ? '读取中…' : queueError ? '重试' : '刷新' }}
         </button>
       </div>
+      <div v-glide class="review__filters" role="group" aria-label="审核状态">
+        <button v-for="[value, label] in filters" :key="value" type="button"
+          :aria-pressed="filter === value" :disabled="submitting" @click="load(value, [])">{{ label }}</button>
+      </div>
       <p v-if="queueError" role="alert" class="review__error" data-testid="review-queue-error">{{ queueError }}</p>
-      <small v-if="loadedAt">{{ loadedAt }} 更新</small>
+      <small v-if="loadedAt" class="review__time">{{ loadedAt }} 更新 · 北京时间</small>
       <p v-if="loading && !loadedAt" role="status">正在读取审核队列…</p>
       <ul v-if="loadedAt" data-testid="review-list">
         <li v-for="item in items" :key="item.review_id">
@@ -243,13 +339,21 @@ onBeforeUnmount(() => {
             :disabled="submitting"
             @click="selectReview(item.review_id)"
           >
-            <span>{{ title(item) }}</span>
-            <span class="review__status">{{ statusLabel(item.status) }}</span>
-            <span class="review__id">{{ item.review_id }}</span>
+            <strong>{{ title(item) }}</strong>
+            <span class="review__status" :title="statusLabel(item.status)">{{ item.status === 'ai_draft' ? 'AI 草稿' : statusLabel(item.status) }}</span>
+            <time :datetime="item.created_at">{{ formatOperatingTime(item.created_at).slice(0, 16) }}</time>
+            <span class="review__id" :title="item.review_id">{{ item.review_id }}</span>
           </button>
         </li>
       </ul>
-      <p v-if="loadedAt && !loading && !queueError && items.length === 0" class="review__hint">当前没有待审核的建议草稿。</p>
+      <p v-if="loadedAt && !loading && !queueError && items.length === 0" class="review__hint">
+        {{ filter === 'ai_draft' ? '当前没有待审核的建议草稿。' : '该状态下暂无审核记录。' }}
+      </p>
+      <nav v-if="nextAfter || history.length" class="review__pages" aria-label="审核队列翻页">
+        <button type="button" :disabled="!history.length || loading" @click="load(filter, history.slice(0, -1))">上一页</button>
+        <span role="status">第 {{ pageLabel }} 页 · 共 {{ total }} 条</span>
+        <button type="button" :disabled="!nextAfter || loading" @click="nextPage">下一页</button>
+      </nav>
     </section>
 
     <section v-if="current" ref="detailRef" class="review__detail" tabindex="-1" data-testid="review-detail">
@@ -317,6 +421,9 @@ onBeforeUnmount(() => {
         </li>
       </ol>
 
+      <p v-if="restored" class="review__hint" role="status">
+        已恢复当前标签页的未提交意见。<button type="button" @click="discardDraft(current)">清除草稿</button>
+      </p>
       <p v-if="locked" class="review__hint" data-testid="review-published">已发布，原记录只读。修订将在独立草稿中进行，需重新审核。</p>
       <h3 v-else>审核意见</h3>
       <label class="review__field">
@@ -378,6 +485,41 @@ onBeforeUnmount(() => {
   gap: 18px;
 }
 
+.review__filters, .review__pages {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 10px 0;
+  flex-wrap: wrap;
+}
+.review__filters button, .review__pages button {
+  color: inherit;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  background: transparent;
+  cursor: pointer;
+  min-height: 38px;
+  padding: 6px 12px;
+}
+.review__filters button[aria-pressed='true'], .review__pages button:enabled:hover {
+  background: linear-gradient(130deg, #24c4f332, #548eff29);
+  box-shadow: inset 0 1px 10px #47cafa1a;
+  border-color: var(--aeg-color-status-info);
+}
+.review__pages { justify-content: space-between; font-size: 13px; }
+.review__pages button { border-color: var(--aeg-color-border-surface); }
+.review__pages button:disabled { opacity: 0.5; cursor: default; }
+.review .review__list ul { list-style: none; padding: 0; }
+@media (max-width: 560px) {
+  .review { padding: 10px; }
+  .review__filters { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .review__filters button, .review__pages button { padding-inline: 5px; min-height: 44px; }
+  .review__pages { font-size: 12px; }
+  .review .review__item { gap: 5px 12px; }
+  .review__item strong { width: 100%; }
+  .review__item .review__id { display: none; }
+  .review__toolbar h2 { font-size: 18px; }
+}
 .review__list.compact ul {
   max-height: 220px;
   overflow-y: auto;
@@ -385,7 +527,9 @@ onBeforeUnmount(() => {
 .review__list,
 .review__detail {
   border: 1px solid var(--aeg-color-border-surface);
-  background: var(--aeg-color-sunken);
+  background:
+    radial-gradient(ellipse 500px 180px at top left, var(--aeg-color-command-glow), transparent),
+    var(--aeg-color-command-panel);
   border-radius: 16px;
   padding: clamp(12px, 2vw, 22px);
   overflow-wrap: anywhere;
@@ -394,7 +538,15 @@ onBeforeUnmount(() => {
 .review__item[aria-current='true'],
 .review__item:hover {
   border-color: var(--aeg-color-status-info);
+  background: color-mix(in srgb, var(--aeg-color-status-info) 10%, var(--aeg-color-command-raised));
 }
+.review__item[aria-current='true'] { box-shadow: inset 3px 0 var(--aeg-color-status-info); }
+.review__time, .review__item time {
+  color: var(--aeg-color-text-muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.review__item time { margin-left: auto; }
 .review__head h1 {
   margin: 0 0 6px;
   font-size: 20px;
@@ -408,7 +560,15 @@ onBeforeUnmount(() => {
 
 .review__toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .review__toolbar h2 { margin: 0; }
-.review__toolbar button { min-height: 36px; padding: 4px 14px; color: inherit; border: 1px solid currentColor; background: transparent; border-radius: 10px; cursor: pointer; }
+.review__toolbar button {
+  min-height: 40px;
+  padding: 4px 14px;
+  color: inherit;
+  border: 1px solid var(--aeg-color-border-surface);
+  background: var(--aeg-color-command-raised);
+  border-radius: 10px;
+  cursor: pointer;
+}
 .review__error {
   color: var(--aeg-color-status-danger);
   font-size: 13px;
@@ -429,11 +589,11 @@ onBeforeUnmount(() => {
   align-items: center;
   width: 100%;
   text-align: left;
-  padding: 8px 10px;
-  margin: 4px 0;
-  border: 1px solid var(--aeg-color-border-surface);
-  border-radius: 8px;
-  background: transparent;
+  padding: 11px 12px;
+  margin: 6px 0;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  background: var(--aeg-color-command-raised);
   color: inherit;
   cursor: pointer;
 }
@@ -442,14 +602,14 @@ onBeforeUnmount(() => {
   font-size: 12px;
   padding: 1px 8px;
   border-radius: 10px;
-  background: var(--aeg-color-sunken);
+  background: color-mix(in srgb, var(--aeg-color-status-info) 13%, transparent);
 }
 
 .review__id {
   font-family: monospace;
   font-size: 12px;
-  opacity: 0.7;
-  margin-left: auto;
+  color: var(--aeg-color-text-muted);
+  margin-left: 8px;
 }
 
 .sources {

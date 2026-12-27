@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { vGlide } from '@/utils/tabGlide'
 /** 会话页与侧栏共用一份会话。所有动作只填草稿，提案的最终状态只认后台回执。 */
-import { message } from 'ant-design-vue'
+import { message, Alert as AAlert, Button as AButton, Input as AInput, Modal as AModal, Space as ASpace, Textarea as ATextarea } from 'ant-design-vue'
 import {
   ApartmentOutlined, ArrowRightOutlined, BellOutlined, CloseOutlined, CopyOutlined, HistoryOutlined,
   DownOutlined, EditOutlined, ExperimentOutlined, FullscreenExitOutlined, FullscreenOutlined, InboxOutlined, InfoCircleOutlined, LockOutlined, MessageOutlined, PlayCircleOutlined,

@@ -99,7 +99,7 @@ export interface OverviewScopeQuery {
 }
 
 type OverviewWire = Pick<OverviewSnapshot, 'scope' | 'generated_at' | 'risk'> & {
-  inbox: OverviewSection<Pick<OverviewSnapshot, 'alerts' | 'workflows'>>
+  inbox: OverviewSection<Pick<OverviewSnapshot, 'alerts' | 'workflows'>> | null
   monitoring: OverviewSnapshot['monitor']
   map: OverviewSection<{
     features: OverviewMapFeature[]
@@ -123,19 +123,22 @@ export async function fetchOverviewInbox(
 export async function fetchOverview(
   signal: AbortSignal,
   scope: OverviewScopeQuery = {},
+  includeInbox = true,
 ): Promise<OverviewSnapshot> {
-  const { data } = await http.get<OverviewWire | OverviewSnapshot>('/api/v1/overview', { signal, params: scope })
+  const { data } = await http.get<OverviewWire | OverviewSnapshot>('/api/v1/overview', {
+    signal, params: includeInbox ? scope : { ...scope, include_inbox: false },
+  })
   if (!('monitoring' in data)) return data
-  const unavailable = (section: OverviewSection<unknown>) => ({
-    status: 'unavailable' as const, as_of: null, reason: section.reason, data: null,
+  const unavailable = (section: OverviewSection<unknown> | null) => ({
+    status: 'unavailable' as const, as_of: null, reason: section?.reason ?? null, data: null,
   })
   const map = data.map.data
   return {
     scope: data.scope,
     generated_at: data.generated_at,
     risk: data.risk,
-    alerts: data.inbox.data?.alerts ?? unavailable(data.inbox),
-    workflows: data.inbox.data?.workflows ?? unavailable(data.inbox),
+    alerts: data.inbox?.data?.alerts ?? unavailable(data.inbox),
+    workflows: data.inbox?.data?.workflows ?? unavailable(data.inbox),
     monitor: data.monitoring,
     warnings: map?.warnings ?? unavailable(data.map),
     map: { ...data.map, data: map ? { features: map.features, feature_limit: map.feature_limit, truncated: map.truncated } : null },

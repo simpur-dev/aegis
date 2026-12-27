@@ -62,7 +62,6 @@ export default defineConfig({
         // 重型依赖独立分包：业务代码改动不至于让用户重新下载 UI/图表库
         manualChunks: {
           vendor: ['vue', 'vue-router', 'axios'],
-          ui: ['ant-design-vue'],
           charts: ['echarts'],
         },
       },

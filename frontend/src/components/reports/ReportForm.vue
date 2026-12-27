@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { message } from 'ant-design-vue'
+import { message, Alert as AAlert, Button as AButton, Input as AInput, InputNumber as AInputNumber, Tag as ATag, Textarea as ATextarea } from 'ant-design-vue'
 import { computed, nextTick, reactive, ref, useId } from 'vue'
 
 import type { ReportDraftDto, ReportOutcomeDto } from '@/api/reports'
@@ -216,7 +216,8 @@ function reset(): void {
           <label :for="formId + '-hazard'">灾种 <span>选填</span></label>
           <a-input
             :id="formId + '-hazard'"
-            v-model:value="form.hazard_hint"
+            :value="form.hazard_hint ?? undefined"
+            @update:value="form.hazard_hint = $event"
             :disabled="submitting"
             :maxlength="REPORT_LIMITS.hazard_hint.max"
             placeholder="例如 泥石流"
@@ -227,7 +228,8 @@ function reset(): void {
           <label :for="formId + '-lon'">经度 <span>选填</span></label>
           <a-input-number
             :id="formId + '-lon'"
-            v-model:value="form.lon"
+            :value="form.lon ?? undefined"
+            @update:value="form.lon = $event == null ? null : Number($event)"
             :disabled="submitting"
             :controls="false"
             :min="REPORT_LIMITS.lon.min"
@@ -241,7 +243,8 @@ function reset(): void {
           <label :for="formId + '-lat'">纬度 <span>选填</span></label>
           <a-input-number
             :id="formId + '-lat'"
-            v-model:value="form.lat"
+            :value="form.lat ?? undefined"
+            @update:value="form.lat = $event == null ? null : Number($event)"
             :disabled="submitting"
             :controls="false"
             :min="REPORT_LIMITS.lat.min"

@@ -11,6 +11,7 @@
  */
 
 import { describe, expect, it } from 'vitest'
+import { compileScript, compileTemplate, parse } from 'vue/compiler-sfc'
 
 import { readRepoFile } from '@/testing/repoSource'
 
@@ -41,14 +42,28 @@ describe('main.ts 的插件装配', () => {
     expect(wiring(mainSource())).toMatch(/app\.use\(\s*router\s*\)/)
   })
 
-  it('组件库里用到的 antd 由 app.use(Antd) 提供，不靠各文件自行 import 组件', () => {
-    expect(wiring(mainSource())).toMatch(/app\.use\(\s*Antd\s*\)/)
+  it('每个用到 Ant 组件的模板均有本地绑定，首屏不再依赖全量注册', () => {
+    expect(mainSource()).not.toMatch(/import\s+\w+\s*(?:,.*)?\bfrom\s+['"]ant-design-vue['"]/)
+    const views = import.meta.glob('./**/*.vue', { query: '?raw', import: 'default', eager: true })
+    let count = 0
+    for (const [filename, raw] of Object.entries(views)) {
+      if (typeof raw !== 'string' || !/<a-[a-z]/.test(raw)) continue
+      count++
+      const { descriptor } = parse(raw, { filename })
+      const { bindings } = compileScript(descriptor, { id: filename })
+      const result = compileTemplate({
+        id: filename, filename, source: descriptor.template!.content, compilerOptions: { bindingMetadata: bindings },
+      })
+      expect(result.errors, filename).toEqual([])
+      expect(result.code, filename).not.toMatch(/resolveComponent\(["']a-/)
+    }
+    expect(count).toBeGreaterThan(0)
   })
 
   it('装配顺序在 mount 之前（装完再挂，否则首帧取不到插件）', () => {
     const text = mainSource()
     const mount = text.indexOf('app.mount(')
-    for (const call of ['app.use(Antd)', 'app.use(createPinia())', 'app.use(router)']) {
+    for (const call of ['app.use(createPinia())', 'app.use(router)']) {
       expect(text.indexOf(call), `${call} 出现在 mount 之后`).toBeLessThan(mount)
       expect(text.indexOf(call)).toBeGreaterThanOrEqual(0)
     }

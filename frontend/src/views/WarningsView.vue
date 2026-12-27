@@ -1,5 +1,17 @@
 <script setup lang="ts">
 import {
+  Alert as AAlert,
+  Button as AButton,
+  Descriptions as ADescriptions,
+  DescriptionsItem as ADescriptionsItem,
+  Drawer as ADrawer,
+  Empty as AEmpty,
+  Pagination as APagination,
+  Space as ASpace,
+  Table as ATable,
+  Tag as ATag,
+} from 'ant-design-vue'
+import {
   AlertOutlined, BarChartOutlined, BellOutlined, DatabaseOutlined, FilterOutlined, InboxOutlined,
   PlayCircleOutlined, ReloadOutlined, RightOutlined, SearchOutlined, SendOutlined, UnorderedListOutlined,
 } from '@ant-design/icons-vue'
@@ -441,7 +453,7 @@ function onDrawerVisible(visible: boolean): void {
           </template>
           <template #bodyCell="{ column, record }">
             <template v-if="column.key === 'title_zh'">
-              <button class="warning-title-link" type="button" @click="inspect(record)">
+              <button class="warning-title-link" type="button" @click="inspect(record as WarningRecord)">
                 <AlertOutlined v-if="record.risk_level <= 2" class="warning-row-icon" :data-tone="record.risk_level === 1 ? 'danger' : 'warning'" aria-hidden="true" />
                 {{ record.title_zh }}
               </button>
@@ -465,9 +477,9 @@ function onDrawerVisible(visible: boolean): void {
                 <a-tag v-for="channel in record.channels" :key="channel">{{ channel }}</a-tag>
               </a-space>
             </template>
-            <template v-else-if="column.key === 'reach'">{{ reachText(record) }}</template>
+            <template v-else-if="column.key === 'reach'">{{ reachText(record as WarningRecord) }}</template>
             <template v-else-if="column.key === 'action'">
-              <a-button class="warnings-detail" type="link" size="small" @click="inspect(record)">详情 <RightOutlined aria-hidden="true" /></a-button>
+              <a-button class="warnings-detail" type="link" size="small" @click="inspect(record as WarningRecord)">详情 <RightOutlined aria-hidden="true" /></a-button>
             </template>
           </template>
         </a-table>
@@ -599,7 +611,7 @@ function onDrawerVisible(visible: boolean): void {
           <template #bodyCell="{ column, record }">
             <RouterLink v-if="column.key === 'task_unit_id'"
               :to="{ path: '/data-processing', query: { task: record.task_unit_id } }">{{ record.task_unit_id }}</RouterLink>
-            <template v-else>{{ record[column.dataIndex] }}</template>
+            <template v-else-if="typeof column.dataIndex === 'string'">{{ record[column.dataIndex] }}</template>
           </template>
         </a-table>
       </template>

@@ -21,7 +21,7 @@ Viewer 收到 `baseLayer: false`，地球用深色底色）。任何指向非同
 自烘时有两条格式约束只有真读取器会拒绝（替身测试一概发现不了），生成器里已按 `pmtiles` 源码对齐：
 根目录必须整个落在**首个 16384 字节**里（`getHeaderAndRoot` 只从这一块切根目录），
 目录用四段式 varint、tile_id 走 Hilbert 序号、偏移段里 `0` 表示"接在前一条之后"。
-`region-anchors.json` / `hazard-zones.geojson` 仍然刻意不预置——未核对的位置不能当成真值。
+仓库中的 `region-anchors.json` 和 `hazard-zones.geojson` 默认显式标记为未配置——未核对的位置不能当成真值。
 
 ### 全球视野
 
@@ -127,8 +127,9 @@ python scripts/bake_osm_basemap.py --pbf tibet-latest.osm.pbf --verify-only
 
 ## 2) `region-anchors.json` —— 区划锚点（决定预警/站点能不能落到图上）
 
-后端 `TelemetryReading` 与 `WarningRecord` **只有 `region_code`，没有经纬度**（`api/app.py` 无带坐标的路由）。
-所以面要素与预警 marker 的落点只能靠这份离线底册；缺它时相关要素全部进「未定位清单」。
+`npm run prepare:overlays -- --from <已核验目录>` 可在 frontend 下导入一份或两份 WGS84 图层。开发和构建前会校验编号、经纬度和面环，缺文件会生成标有 `status=unconfigured` 的空文件。发布环境设置 `AEGIS_REQUIRE_OVERLAYS=1` 时，两份文件均需包含有效要素。部署者应核实坐标出处、许可和业务区划映射。请勿把演示降水代理点用作现场位置。
+
+监测站点优先使用站点台账的经纬度。只有区划编号的预警需查这份底册，无坐标的记录保留在未定位清单。
 
 ```json
 {
@@ -165,7 +166,7 @@ python scripts/bake_osm_basemap.py --pbf tibet-latest.osm.pbf --verify-only
 * `properties` 可缺 `risk_level`/`hazard_type`：缺省时按 `region_code` 用链路评估（`/api/v1/events` 的 `risk`）兜底；
 * 坐标必须是 `[lon, lat]` 且**不能是 (0,0)**：坏几何不静默丢，会进面板的「未渲染的几何」列表并写明理由
   （`buildHazardZoneLayer()` 的 `rejected[]`，已在 `entities.spec.ts` 覆盖）；
-* 应用探针：`HEAD /basemaps/hazard-zones.geojson`，取不到就是空面层。
+* 使用同源 `GET /basemaps/hazard-zones.geojson`。未配置、读取失败和有效的空集合在图层状态中分别标示。
 
 ## 4) 配套：地图引擎的静态资源（一次性拷贝，不是可选项）
 

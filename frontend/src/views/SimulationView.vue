@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { message } from 'ant-design-vue'
+import { message, Alert as AAlert, Button as AButton, Card as ACard, Form as AForm, FormItem as AFormItem, InputNumber as AInputNumber, Select as ASelect, Statistic as AStatistic, Table as ATable } from 'ant-design-vue'
 import { PlayCircleOutlined } from '@ant-design/icons-vue'
 import { useMediaQuery } from '@vueuse/core'
 import { computed, ref } from 'vue'

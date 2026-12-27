@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { Button as AButton, Statistic as AStatistic, Table as ATable, Tag as ATag } from 'ant-design-vue'
 import { vGlide } from '@/utils/tabGlide'
 import {
   AppstoreOutlined, BarChartOutlined, BlockOutlined, CheckCircleFilled, DashboardOutlined, SafetyCertificateOutlined,

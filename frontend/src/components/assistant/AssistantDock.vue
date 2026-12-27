@@ -10,11 +10,10 @@
  */
 
 import { CloseOutlined, ExpandOutlined } from '@ant-design/icons-vue'
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useAssistantContext } from './assistantContext'
 import { RouterLink } from 'vue-router'
 
-import AssistantPanel from '@/components/assistant/AssistantPanel.vue'
 import {
   clampDrawerWidth,
   clampTop,
@@ -28,6 +27,14 @@ import {
 const props = defineProps<{ immersive?: boolean; avoidMapBar?: boolean; keepOverviewVisible?: boolean; bottomClearance?: number }>()
 const emit = defineEmits<{ 'open-change': [open: boolean] }>()
 
+const failed = ref(false)
+const AssistantPanel = defineAsyncComponent({
+  loader: () => import('./AssistantPanel.vue'),
+  onError(_, retry, fail, attempts) {
+    if (attempts === 1) retry()
+    else { failed.value = true; fail() }
+  },
+})
 const STORAGE_KEY = 'aegis.assistant.dock'
 
 const dockEl = ref<HTMLButtonElement | null>(null)
@@ -166,6 +173,17 @@ function onResizeDoubleClick(): void {
   saveState()
 }
 
+// 组件分包加载时保留第一次点击意图，关闭后不再向隐藏的面板派发。
+let pendingAction: 'focus' | 'alerts' | null = null
+function activatePanel(): void {
+  if (!open.value || !panel.value || !pendingAction) return
+  const action = pendingAction
+  pendingAction = null
+  if (action === 'alerts') void panel.value.showPendingAlerts()
+  else panel.value.focusInput?.()
+}
+watch(panel, activatePanel, { flush: 'post' })
+
 function toggle(): void {
   if (open.value) {
     close()
@@ -177,12 +195,13 @@ function toggle(): void {
     if (!open.value) return
     // 窄屏只定位到收起按钮，避免键盘自动弹出遮住欢迎区。
     if (window.innerWidth <= 720) closeButton.value?.focus({ preventScroll: true })
-    else panel.value?.focusInput?.()
+    else { pendingAction = 'focus'; activatePanel() }
   })
 }
 
 function close(): void {
   if (!open.value) return
+  pendingAction = null
   open.value = false
   saveState()
   const target = alertTrigger?.isConnected ? alertTrigger : dockEl.value
@@ -194,8 +213,9 @@ async function showPendingAlerts(): Promise<void> {
   if (trigger instanceof HTMLElement) alertTrigger = trigger
   open.value = true
   saveState()
+  pendingAction = 'alerts'
   await nextTick()
-  await panel.value?.showPendingAlerts()
+  activatePanel()
 }
 defineExpose({ showPendingAlerts })
 
@@ -378,12 +398,15 @@ onBeforeUnmount(() => {
       </button>
     </header>
     <div class="assistant-drawer__body">
+      <div v-if="failed" role="alert" class="drawer-loading">助手加载失败，<RouterLink :to="assistantTarget" @click="close">打开完整助手</RouterLink></div>
+      <div v-else-if="open && !panel" role="status" class="drawer-loading">正在打开助手…</div>
       <AssistantPanel v-if="panelMounted" ref="panel" mode="dock" @navigate="close" />
     </div>
   </aside>
 </template>
 
 <style scoped>
+.drawer-loading { padding: 24px; }
 .assistant-dock {
   position: fixed;
   right: 24px;

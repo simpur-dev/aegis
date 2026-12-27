@@ -12,7 +12,7 @@ import { vGlide } from '@/utils/tabGlide'
  * 地形 = 同源 quantized-mesh（探不到 `layer.json` 时用椭球面兜底）。全程只连同源资产，无任何第三方底图/地形/地理编码服务。
  */
 
-import { message } from 'ant-design-vue'
+import { message, Alert as AAlert, Button as AButton, RadioButton as ARadioButton, RadioGroup as ARadioGroup, Select as ASelect, SelectOption as ASelectOption, Switch as ASwitch } from 'ant-design-vue'
 import { AimOutlined, AppstoreOutlined, BarChartOutlined, CloseOutlined, CloudOutlined, CompassOutlined, DownOutlined, EnvironmentOutlined, InfoCircleOutlined, LinkOutlined, MinusOutlined, PauseOutlined, PlayCircleOutlined, PlusOutlined, ReloadOutlined, RightOutlined, SettingOutlined } from '@ant-design/icons-vue'
 import { useDocumentVisibility, useElementSize, useIntersectionObserver, usePreferredReducedMotion } from '@vueuse/core'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
@@ -27,6 +27,7 @@ import PageHero from '@/components/PageHero.vue'
 import {
   bboxOfPoints,
   buildLayers,
+  buildHazardZoneLayer,
   buildRenderPlan,
   DEFAULT_LAYER_VISIBILITY,
   detailOf,
@@ -38,6 +39,7 @@ import {
   plottedCount,
   riskLevelCounts,
   TIBET_RECTANGLE,
+  toLngLat,
   toUnlocatedItems,
 } from '@/components/map/entities'
 import {
@@ -576,12 +578,47 @@ function geography() {
   return [cachedAnchors, cachedZones] as const
 }
 
+const geoState = ref({ anchors: '读取中', zones: '读取中' })
+const geoHint = computed(() => {
+  const { anchors: points, zones } = geoState.value
+  if (points === '未配置' && zones === '未配置') return '定位点与分区未配置'
+  if (points === '未配置' || zones === '未配置') return points === '未配置' ? '定位点未配置' : '分区未配置'
+  return [points, zones].some(value => value.includes('异常')) ? '图层读取异常' : ''
+})
+
 function updateGeography(anchor: PromiseSettledResult<unknown>, zone: PromiseSettledResult<unknown>) {
+  function missing(result: PromiseSettledResult<unknown>): boolean {
+    if (result.status === 'rejected') return isMissingResource(result.reason)
+    return (result.value as { status?: string } | null)?.status === 'unconfigured'
+  }
   const messages: string[] = []
-  if (anchor.status === 'fulfilled') anchors.value = normalizeAnchors(anchor.value)
-  else messages.push('区域定位点未配置或读取失败。已有坐标仍可使用。')
-  if (zone.status === 'fulfilled') hazardDocument.value = zone.value
-  else messages.push('灾害分区面未配置或读取失败。')
+  const state = { anchors: '', zones: '' }
+  if (missing(anchor)) {
+    state.anchors = '未配置'
+    anchors.value = []
+  } else if (anchor.status === 'fulfilled') {
+    const raw = Array.isArray(anchor.value) ? anchor.value : (anchor.value as { items?: unknown[] })?.items
+    const points = normalizeAnchors(anchor.value).filter(point => toLngLat(point.lon, point.lat))
+    if (!Array.isArray(raw) || raw.length !== points.length || new Set(points.map(point => point.code)).size !== points.length) {
+      state.anchors = '格式异常'
+      cachedAnchors = undefined
+    } else {
+      anchors.value = points
+      state.anchors = points.length + ' 个'
+    }
+  } else state.anchors = '读取异常'
+  if (missing(zone)) {
+    state.zones = '未配置'
+    hazardDocument.value = { type: 'FeatureCollection', features: [] }
+  } else if (zone.status === 'fulfilled') {
+    const { polygons, rejected } = buildHazardZoneLayer(zone.value)
+    hazardDocument.value = zone.value
+    state.zones = polygons.length + ' 个' + (rejected.length ? '，' + rejected.length + ' 个异常' : '')
+    if (rejected.length) cachedZones = undefined
+  } else state.zones = '读取异常'
+  geoState.value = state
+  if (state.anchors === '未配置' || state.anchors.includes('异常')) messages.push('区域定位点' + state.anchors + '，已有站点坐标仍可使用。')
+  if (state.zones === '未配置' || state.zones.includes('异常')) messages.push('灾害分区' + state.zones + '，请以研判记录为准。')
   return messages
 }
 
@@ -642,8 +679,12 @@ async function loadOverviewGeography(): Promise<void> {
 }
 
 function refreshMap(): void {
-  if (overviewEmbedded.value) emit('refresh')
-  else void load()
+  cachedAnchors = undefined
+  cachedZones = undefined
+  if (overviewEmbedded.value) {
+    emit('refresh')
+    void loadOverviewGeography()
+  } else void load()
   void probeNetwork()
 }
 
@@ -1346,7 +1387,10 @@ watch(visibility, (value) => {
         caption="查看吉隆案例地形、卫星影像和全域监测图层。"
       />
       <h1 v-else-if="wideWorkspace" class="map-atlas-title">区域风险地图</h1>
-      <span v-else class="map-basemap-badge"><span aria-hidden="true" />{{ basemapSummary }}</span>
+      <span v-else class="map-basemap-badge">
+        <span aria-hidden="true" />{{ basemapSummary }}
+        <small v-if="geoHint" data-testid="map-geo-hint">{{ geoHint }}</small>
+      </span>
       <a-button
         class="map-settings-toggle"
         :aria-expanded="settingsOpen"
@@ -1404,6 +1448,10 @@ watch(visibility, (value) => {
           <strong>地图设置</strong>
           <button type="button" aria-label="关闭地图设置" @click="closeSettings(true)"><CloseOutlined /></button>
         </header>
+        <div role="status" class="map-overlay-status" data-testid="map-overlay-status">
+          <span>区域定位点 {{ geoState.anchors }}</span>
+          <span>灾害分区 {{ geoState.zones }}</span>
+        </div>
         <a-radio-group :value="basemapMode" v-glide class="map-engine-choice" size="small" button-style="solid" aria-label="底图来源" data-testid="basemap-mode" @update:value="chooseBasemap">
           <a-radio-button value="amap">高德地图</a-radio-button>
           <a-radio-button value="offline">本地地形</a-radio-button>
@@ -1795,6 +1843,22 @@ watch(visibility, (value) => {
   color: var(--aeg-color-map-floatbar-text-muted);
   font-size: var(--aeg-font-sm);
   white-space: nowrap;
+}
+.map-basemap-badge small {
+  font-size: 12px;
+  padding-inline-start: 7px;
+  border-inline-start: 1px solid var(--map-panel-line);
+}
+.map-overlay-status {
+  display: flex;
+  gap: 6px 14px;
+  flex-wrap: wrap;
+  font-size: 13px;
+  line-height: 1.5;
+}
+@container (max-width: 370px) {
+  .map-basemap-badge { flex-wrap: wrap; max-width: 160px; }
+  .map-basemap-badge small { width: 100%; padding-inline-start: 0; border: 0; }
 }
 .map-basemap-badge > span {
   width: 7px;

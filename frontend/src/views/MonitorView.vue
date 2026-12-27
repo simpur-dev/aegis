@@ -1,4 +1,15 @@
 <script setup lang="ts">
+import {
+  Alert as AAlert,
+  Button as AButton,
+  Card as ACard,
+  Modal as AModal,
+  Pagination as APagination,
+  Select as ASelect,
+  SelectOption as ASelectOption,
+  Table as ATable,
+  Tag as ATag,
+} from 'ant-design-vue'
 import { vGlide } from '@/utils/tabGlide'
 import {
   AreaChartOutlined, ArrowRightOutlined, BarChartOutlined, CheckCircleOutlined, ClockCircleOutlined,
@@ -633,14 +644,14 @@ onBeforeUnmount(() => {
             </template>
             <template #bodyCell="{ column, record }">
               <template v-if="column.key === 'value'">
-                {{ readingText(record) }}
+                {{ readingText(record as TelemetryReading) }}
               </template>
               <template v-else-if="column.key === 'quality_flag'">
                 <a-tag :color="record.quality_flag === 'ok' ? 'green' : 'orange'">{{ qualityLabels[record.quality_flag as TelemetryReading['quality_flag']] }}</a-tag>
               </template>
               <template v-else-if="column.key === 'metric'">{{ metricLabels[record.metric] ?? record.metric }}</template>
               <template v-else-if="column.key === 'latency'">
-                {{ latencyOf(record) }}
+                {{ latencyOf(record as TelemetryReading) }}
               </template>
               <template v-else-if="column.key === 'observed_at'">
                 {{ formatOperatingTime(record.observed_at) }}

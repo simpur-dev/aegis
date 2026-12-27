@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { ConfigProvider as AConfigProvider } from 'ant-design-vue'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useAssistantContext } from '@/components/assistant/assistantContext'
 import { START_LOCATION, useRoute, useRouter } from 'vue-router'
@@ -168,7 +169,7 @@ const statusTitle = computed<string>(() =>
        antd 默认英文空态 "No data"（此前是一张张截图发现再逐页补 emptyText）。
        逐页补只能盖住写过的表，语言包一次盖住整类。 -->
   <a-config-provider :theme="theme" :locale="zhCN">
-    <div class="app-shell" :class="{ 'is-immersive': immersive, 'has-map': route.name === 'map', 'is-processing': route.name === 'data-processing', 'is-command': route.name === 'dashboard' || route.name === 'warnings', 'is-dashboard': route.name === 'dashboard', 'is-warnings': route.name === 'warnings', 'is-data-workspace': dataWorkspace, 'is-assistant': route.name === 'assistant', 'is-drill': route.name === 'monitor' && route.hash === '#drill' }">
+    <div class="app-shell" :class="{ 'is-immersive': immersive, 'has-map': route.name === 'map', 'is-processing': route.name === 'data-processing', 'is-command': route.name === 'dashboard' || route.name === 'warnings', 'is-dashboard': route.name === 'dashboard', 'is-warnings': route.name === 'warnings', 'is-reviews': route.name === 'reviews', 'is-data-workspace': dataWorkspace, 'is-assistant': route.name === 'assistant', 'is-drill': route.name === 'monitor' && route.hash === '#drill' }">
       <!-- 全局雾底：所有页面共用（含一张图与流程编排）——浅色/深色各一档，地图画布自己仍是深空底 -->
       <div class="app-backdrop" aria-hidden="true">
         <div class="workspace-heading-ridge" />
@@ -354,6 +355,7 @@ const statusTitle = computed<string>(() =>
 @media (max-width: 640px) {
   .app-shell.is-immersive:not(.has-map) .assistant-dock:not(.is-open),
   .app-shell.is-warnings .assistant-dock:not(.is-open),
+  .app-shell.is-reviews .assistant-dock:not(.is-open),
   .app-shell.is-drill .assistant-dock { display: none; }
 }
 

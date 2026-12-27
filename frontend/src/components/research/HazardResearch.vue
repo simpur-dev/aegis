@@ -4,7 +4,7 @@
  *
  * 同步研判返回报告，后台任务按运行编号恢复。演练和上报只预填研究条件。
  */
-import { message } from 'ant-design-vue'
+import { message, Alert as AAlert, Button as AButton, Checkbox as ACheckbox, Input as AInput, Modal as AModal, Select as ASelect, Spin as ASpin, Textarea as ATextarea } from 'ant-design-vue'
 import { PlayCircleOutlined, PlusOutlined, DeleteOutlined, EyeOutlined } from '@ant-design/icons-vue'
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
 
