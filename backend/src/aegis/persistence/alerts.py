@@ -17,6 +17,8 @@ from collections.abc import AsyncIterator
 from datetime import datetime
 from typing import Any
 
+from aegis.domain.overview_source import overview_source
+
 _COLUMNS = "alert_id, warning_id, level, region_code, status, ack_by, ack_at, assigned_to, snooze_until, escalated_at, drill, created_at"
 _ALIASED = ", ".join(f"a.{column.strip()}" for column in _COLUMNS.split(","))
 #: 还在桌上的状态。与 `domain.alert.OPEN_STATUSES` 同一口径，SQL 里必须写死字面量。
@@ -25,6 +27,22 @@ _OPEN = "('raised', 'delivered', 'acked', 'escalated')"
 _ACTIONABLE = "('raised', 'delivered', 'escalated')"
 #: 会被升级的源状态：已接手（acked）就不该再升级；演练永不升级。
 _ESCALATABLE = "('raised', 'delivered')"
+
+
+# Join aliases a = assistant_alerts and c = chain_runs. Used before any LIMIT.
+SOURCE_SQL = """
+CASE WHEN c.stages @> '[{"note":"历史预警草稿，未发布"}]'::jsonb OR EXISTS (
+    SELECT 1 FROM jsonb_array_elements_text(
+        CASE WHEN jsonb_typeof(c.risk #> '{data_provenance,sources}') = 'array'
+             THEN c.risk #> '{data_provenance,sources}' ELSE '[]'::jsonb END
+    ) AS provenance(origin) WHERE origin LIKE 'replay:%'
+) THEN 'replay'
+WHEN a.drill OR c.risk #>> '{data_provenance,is_mock}' = 'true'
+     OR c.risk #>> '{data_provenance,data_kind}' IN ('mock','demo')
+     OR c.risk ->> 'assessed_by' LIKE 'assess.mock%' THEN 'drill'
+WHEN c.risk #>> '{data_provenance,data_kind}' IN ('observed','derived','reported') THEN 'field'
+ELSE 'unverified' END
+"""
 
 
 def _iso(value: datetime | None) -> str | None:
@@ -48,7 +66,11 @@ def alert_from_row(row: Any, *, with_warning: bool = False) -> dict[str, Any]:
     }
     if with_warning:
         # 预警行可能不在（只注入告警、或库刚建）：空串表示"未取到"，不是"没有灾害类型"。
-        keys = row.keys() if hasattr(row, "keys") else ()
+        # asyncpg.Record.keys() 是一次性迭代器，读取来源后仍要能回查前面的标题和灾种。
+        keys = set(row.keys()) if hasattr(row, "keys") else set()
+        data["source"] = overview_source(
+            row["risk"] if "risk" in keys else None, drill=bool(row["drill"]), replay="replay" in keys and row["replay"] is True
+        )
         data["title"] = str(row["title_zh"] or "") if "title_zh" in keys else ""
         data["hazard_type"] = str(row["hazard_type"] or "") if "hazard_type" in keys else ""
     return data
@@ -102,6 +124,8 @@ async def list_alerts(
     level: int | None = None,
     drill: bool | None = None,
     limit: int = 50,
+    after: str | None = None,
+    warning_id: str | None = None,
 ) -> list[dict[str, Any]]:
     capped = max(1, min(int(limit), 200))
     clauses: list[str] = []
@@ -117,20 +141,51 @@ async def list_alerts(
     if drill is not None:
         args.append(bool(drill))
         clauses.append(f"a.drill = ${len(args)}")
+    if warning_id:
+        args.append(warning_id)
+        clauses.append(f"a.warning_id = ${len(args)}")
+    if after:
+        args.append(after)
+        clauses.append(
+            f"(-a.level, a.created_at, a.alert_id) < "
+            f"(SELECT -m.level, m.created_at, m.alert_id FROM assistant_alerts m WHERE m.alert_id = ${len(args)})"
+        )
     where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
     args.append(capped)
     rows = await pool.fetch(
         f"""
-        SELECT {_ALIASED}, w.title_zh, w.hazard_type
+        SELECT {_ALIASED}, w.title_zh, w.hazard_type, c.risk,
+               c.stages @> '[{{"note":"历史预警草稿，未发布"}}]'::jsonb AS replay
         FROM assistant_alerts a
-        LEFT JOIN warnings w ON w.warning_id = a.warning_id
+        LEFT JOIN warnings w USING (warning_id)
+        LEFT JOIN chain_runs c ON c.trace_id = w.trace_id AND c.event_id = w.event_id
         {where}
-        ORDER BY a.level ASC, a.created_at DESC
+        ORDER BY a.level ASC, a.created_at DESC, a.alert_id DESC
         LIMIT ${len(args)}
         """,
         *args,
     )
     return [alert_from_row(row, with_warning=True) for row in rows]
+
+
+async def open_alert_counts(pool: Any, *, as_of: datetime) -> dict[str, dict[str, int]]:
+    rows = await pool.fetch(
+        f"""
+        SELECT ({SOURCE_SQL}) AS source, COUNT(*) AS total,
+               COUNT(*) FILTER (WHERE a.status IN {_ACTIONABLE} AND a.level <= 2
+                   AND (a.snooze_until IS NULL OR a.snooze_until <= $1)) AS urgent
+        FROM assistant_alerts a
+        LEFT JOIN warnings w USING (warning_id)
+        LEFT JOIN chain_runs c ON c.trace_id = w.trace_id AND c.event_id = w.event_id
+        WHERE a.status IN {_OPEN}
+        GROUP BY 1
+        """,
+        as_of,
+    )
+    return {
+        "open_counts": {row["source"]: row["total"] for row in rows},
+        "urgent_counts": {row["source"]: row["urgent"] for row in rows if row["urgent"]},
+    }
 
 
 async def urgent_alert_counts(pool: Any, *, as_of: datetime) -> tuple[int, int]:

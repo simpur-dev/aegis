@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from collections import deque
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import datetime
@@ -29,6 +30,7 @@ from aegis.integrations.dataset_catalog import (
     run_tool,
     selected_originals,
 )
+from aegis.integrations.receipt_queue import ReceiptQueue
 from aegis.retrieval.docs import KnowledgeDoc
 from aegis.retrieval.port import IndexedRow, IndexFilter
 
@@ -62,6 +64,8 @@ class JobConflict(DatasetError):
 class DatasetWorkbench:
     def __init__(self, store: Any = None, *, embedder: Any = None, root: Path = ROOT, research: bool = False) -> None:
         self._store = store
+        directory = Path(os.environ.get("AEGIS_RECEIPT_DIR") or root / ".aegis" / "receipts")
+        self.receipts = ReceiptQueue(store, directory)
         self.embedder = embedder
         self.root = root
         self.research = research
@@ -70,6 +74,10 @@ class DatasetWorkbench:
         self.unavailable = "内存模式：处理任务需要 PostgreSQL"
         self._memory_receipts: deque[dict[str, Any]] = deque(maxlen=300)
         self.replay: Callable[..., Awaitable[dict[str, Any]]] | None = None
+
+    @property
+    def configured(self) -> bool:
+        return self._store is not None
 
     @property
     def ready(self) -> bool:
@@ -89,16 +97,31 @@ class DatasetWorkbench:
         if self._store is None:
             return
         self.unavailable = "PostgreSQL 未连接，或数据工作台迁移尚未应用"
-        if not self._store.connected:
-            return
+        await self._check_connection()
+        await self.receipts.retry(ready=self.ready)
+
+    async def _check_connection(self) -> None:
         try:
-            async with self._store.acquire() as conn:
-                ready = await conn.fetchval("SELECT to_regclass('dataset_telemetry_rounds') IS NOT NULL")
+            async with asyncio.timeout(5):
+                if not self._store.connected:
+                    await self._store.connect()
+                async with self._store.acquire() as conn:
+                    ready = await conn.fetchval(
+                        """SELECT to_regclass('dataset_telemetry_rounds') IS NOT NULL AND EXISTS (
+                            SELECT 1 FROM pg_attribute WHERE attrelid=to_regclass('dataset_consumption')
+                            AND attname='receipt_key' AND NOT attisdropped)"""
+                    )
+                if ready:
+                    self.unavailable = ""
         except Exception:
             log.warning("数据工作台连接检查失败", exc_info=True)
-            return
-        if ready:
-            self.unavailable = ""
+
+    async def maintain(self) -> None:
+        while True:
+            await asyncio.sleep(5)
+            if not self.ready:
+                await self._check_connection()
+            await self.receipts.retry(ready=self.ready)
 
     def asset(self, dataset_id: str) -> Asset:
         return self.assets[dataset_id]
@@ -147,6 +170,7 @@ class DatasetWorkbench:
             "storage": "memory" if unavailable else "postgres",
             "unavailable": unavailable or None,
             "embedding_model": model,
+            "receipts": self.receipts.status(),
             "research": self.research,
         }
 
@@ -261,6 +285,9 @@ class DatasetWorkbench:
 
     async def serve(self) -> None:
         while True:
+            if not self.ready:
+                await asyncio.sleep(1)
+                continue
             try:
                 job = await self._claim()
                 if job:
@@ -674,21 +701,13 @@ class DatasetWorkbench:
         ]
         if not entries:
             return
-        if not self.ready:
+        if not self.configured:
             self._memory_receipts.extend(
                 dict(zip(("dataset_id", "version", "batch_id", "trace_id", "stage", "agent", "outcome", "evidence"), entry, strict=True))
                 for entry in entries
             )
             return
-        try:
-            async with self._store.acquire() as conn:
-                await conn.executemany(
-                    """INSERT INTO dataset_consumption(dataset_id,version,batch_id,trace_id,stage,agent,outcome,evidence)
-                       VALUES($1,$2,$3,$4,$5,$6,$7,$8)""",
-                    entries,
-                )
-        except Exception:
-            log.warning("数据使用回执未持久化", extra={"trace_id": trace, "stage": stage}, exc_info=True)
+        await self.receipts.deliver(entries, ready=self.ready)
 
     async def consumption(self, dataset_id: str, *, before: int | None, limit: int, trace: str | None = None) -> dict[str, Any]:
         if not self.ready:
@@ -760,6 +779,9 @@ class DatasetWorkbench:
         """Persist the same bounded samples shown by the live endpoints, including late write receipts."""
         saved: dict[str, str] = {}
         while True:
+            if not self.ready:
+                await asyncio.sleep(1)
+                continue
             rounds = get_rounds(HISTORY_LIMIT)
             identities = {item.id for item in rounds.items}
             saved = {key: value for key, value in saved.items() if key in identities}

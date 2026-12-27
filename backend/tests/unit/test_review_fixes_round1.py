@@ -170,7 +170,7 @@ class TestStoreOrphanEviction:
                 drill=False,
             )
         rows = await store.list_alerts()
-        assert [row["warning_id"] for row in rows] == ["W-1", "W-2"]
+        assert [row["warning_id"] for row in rows] == ["W-2", "W-1"]  # newest first, as in PostgreSQL
         assert await store.get_alert("AL-0") is None, "最旧一条必须彻底出账"
         assert store._by_warning.get("W-0") is None, "by_warning 反向索引必须跟着淘汰"
 

@@ -236,16 +236,24 @@ def build_router() -> APIRouter:
                 status_code=422,
                 detail={"code": "E_BAD_WINDOW", "message": "时间窗逆序或为空窗：until 必须晚于 since"},
             )
-        rows = ctn.store.telemetry.query(
+        rows = await ctn.store.telemetry.history(
             station_id=station_id,
             metric=metric,
             region_code=region_code,
             field_only=field_only,
             since=since,
             until=until,
-            limit=limit,
+            limit=limit + 1,
         )
-        return {"count": len(rows), "items": [r.model_dump() for r in rows]}
+        items = [r.model_dump() | {"value": None if r.quality_flag == "missing" else r.value} for r in rows[-limit:]]
+        if not items:
+            return {"count": 0, "items": []}
+        return {
+            "count": len(items),
+            "items": items,
+            "truncated": len(rows) > limit,
+            "window": {"first": items[0]["observed_at"], "last": items[-1]["observed_at"]},
+        }
 
     @router.get("/api/v1/assess/evidence", tags=["data"])
     async def get_assess_evidence(

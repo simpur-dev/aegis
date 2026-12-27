@@ -1485,3 +1485,13 @@ async def test_聊天单发通知先提案且确认时值班长变化不会误�
         reply = await service.confirm(action_id=proposal["action_id"], operator=DUTY)
         assert reply["status"] == expected
     notifier.notify.assert_awaited_once()
+
+
+def test_assistant_replay_precedes_drill_or_observed() -> None:
+    from aegis.domain.overview_source import chain_source
+
+    assert chain_source({"replay": True, "drill": True}) == "replay"
+    assert chain_source({"risk": {"data_provenance": {"data_kind": "observed", "sources": ["replay:archive"]}}}) == "replay"
+    assert chain_source({"stage_notes": {"data.drill": True}}) == "drill"
+    assert chain_source({"risk": {"data_provenance": {"data_kind": "reported"}}}) == "field"
+    assert chain_source({}) == "unverified"

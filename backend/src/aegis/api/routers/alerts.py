@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable
+from datetime import UTC, datetime
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
@@ -81,6 +82,8 @@ def build_router() -> APIRouter:
         status: str | None = Query(default=None, pattern="^(raised|delivered|acked|escalated|merged|closed)$"),
         level: int | None = Query(default=None, ge=1, le=4),
         drill: bool | None = Query(default=None),
+        after: str | None = Query(default=None, min_length=1, max_length=160),
+        warning_id: str | None = Query(default=None, min_length=1, max_length=160),
         limit: int = Query(default=50, ge=1, le=200),
     ) -> dict[str, Any]:
         """告警列表。默认只给"还在桌上"的（未合并、未关闭）。
@@ -88,8 +91,23 @@ def build_router() -> APIRouter:
         断线重连后前端拉这个接口对账：以库为准，不拿本地缓存当事实。
         """
         service = _service(ctn)
-        rows = await service.list_alerts(open_only=open_only, status=status, level=level, drill=drill, limit=limit)
+        rows = await service.list_alerts(
+            open_only=open_only,
+            status=status,
+            level=level,
+            drill=drill,
+            limit=limit,
+            after=after,
+            warning_id=warning_id,
+        )
+        summary: dict[str, Any] = {}
+        if open_only and not status and level is None and drill is None and not warning_id and not after:
+            summary.update(await service.open_alert_counts(as_of=datetime.now(UTC)))
+            summary["total"] = sum(summary["open_counts"].values())
+        has_more = len(rows) == limit and not warning_id and summary.get("total", limit + 1) > limit
         return {
+            **summary,
+            "next_after": rows[-1]["alert_id"] if has_more else None,
             "count": len(rows),
             "items": rows,
             "persistent": service.persistent,

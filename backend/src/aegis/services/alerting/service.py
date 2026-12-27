@@ -90,6 +90,9 @@ class AlertService:
 
     # ---------- 读 ----------
 
+    async def open_alert_counts(self, *, as_of: datetime) -> dict[str, dict[str, int]]:
+        return await self._require().open_alert_counts(as_of=as_of)
+
     async def list_alerts(
         self,
         *,
@@ -98,6 +101,8 @@ class AlertService:
         level: int | None = None,
         drill: bool | None = None,
         limit: int = 50,
+        after: str | None = None,
+        warning_id: str | None = None,
     ) -> list[dict[str, Any]]:
         return await self._require().list_alerts(
             open_only=open_only,
@@ -105,6 +110,8 @@ class AlertService:
             level=level,
             drill=drill,
             limit=limit,
+            after=after,
+            warning_id=warning_id,
         )
 
     async def urgent_counts(self, *, as_of: datetime) -> tuple[int, int]:

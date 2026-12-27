@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -83,6 +84,7 @@ class RunService:
         self._container: Any | None = None
         self._post_process: Any | None = None
         self._tasks: dict[str, asyncio.Task] = {}
+        self._next_reap = 0.0
         self._contexts: dict[str, _RunContext] = {}
         self._started = False
         self._semaphore: asyncio.Semaphore | None = None
@@ -99,6 +101,7 @@ class RunService:
         self._container = container
         self._post_process = post_process
         if not self._started:
+            self._next_reap = time.monotonic() + 30
             interrupted = self._store.mark_interrupted()
             if interrupted:
                 log.warning("[Runs] 进程重启：%d 个未完成任务已标记为中断", interrupted)
@@ -133,8 +136,34 @@ class RunService:
 
     # ------------------------------------------------------------------ 执行
     async def _execute(self, context: _RunContext, payload: dict) -> None:
-        async with self._get_semaphore():
-            await self._run(context, payload)
+        async def renew() -> None:
+            while True:
+                await asyncio.sleep(20)
+                try:
+                    if not await asyncio.to_thread(self._store.heartbeat, context.run_id):
+                        return
+                except Exception:
+                    log.warning("研究任务续约失败，将重试", exc_info=True)
+
+        heartbeat = asyncio.create_task(renew())
+        try:
+            async with self._get_semaphore():
+                if await asyncio.to_thread(self._store.heartbeat, context.run_id):
+                    await self._run(context, payload)
+        except asyncio.CancelledError:
+            self._store.set_status(context.run_id, FAILED, error="执行进程中断，任务已取消")
+            raise
+        finally:
+            heartbeat.cancel()
+            await asyncio.gather(heartbeat, return_exceptions=True)
+            self._contexts.pop(context.run_id, None)
+            self._tasks.pop(context.run_id, None)
+
+    def _reap_if_due(self) -> None:
+        now = time.monotonic()
+        if now >= self._next_reap:
+            self._next_reap = now + 30
+            self._store.mark_interrupted()
 
     async def _run(self, context: _RunContext, payload: dict) -> None:
         run_id = context.run_id
@@ -174,8 +203,6 @@ class RunService:
             self._store.set_status(run_id, FAILED, error=f"{type(exc).__name__}: {exc}"[:500])
         finally:
             unregister_progress_sink(context.event_id)
-            self._contexts.pop(run_id, None)
-            self._tasks.pop(run_id, None)
 
     def _make_sink(self, context: _RunContext):
         store = self._store
@@ -227,6 +254,7 @@ class RunService:
 
     # ------------------------------------------------------------------ 查询
     def status(self, run_id: str) -> dict | None:
+        self._reap_if_due()
         record = self._store.get(run_id)
         if record is None:
             return None
@@ -311,6 +339,7 @@ class RunService:
         return result
 
     def list(self, limit: int = 20) -> list[dict]:
+        self._reap_if_due()
         return self._store.summaries(limit)
 
 

@@ -12,6 +12,7 @@ import asyncio
 import json
 from collections.abc import AsyncIterator
 from typing import Any
+from unittest.mock import create_autospec
 
 import httpx
 import pytest
@@ -45,6 +46,7 @@ from aegis.knowledge.provider import (
 from aegis.observability.tracer import Tracer
 from aegis.pipeline.stages import HazardStages
 from aegis.pipeline.workflow_chain import WorkflowChain
+from aegis.services.llm.llm_gateway import LlmGateway
 from conftest import REGION, chain_entry, readings_rain_burst
 
 GRAPH_URI = "neo4j+ssc://aegis_reader:sup3rs3cr3t@10.0.0.9:7687?database=neo4j"
@@ -417,15 +419,26 @@ class TestKnowledgeApi:
         assert "knowledge" in names
         assert body["degraded"] == []
 
-    async def test_recall_never_enters_the_llm(self, knowledge_client: tuple[httpx.AsyncClient, PlatformContainer]) -> None:
-        """P0 硬约束：读路径结构上不含 LLM——召回一次的时间应是毫秒级，而非模型往返。"""
-        client, _ctn = knowledge_client
-        started = asyncio.get_running_loop().time()
+    async def test_recall_never_enters_the_llm(
+        self, knowledge_client: tuple[httpx.AsyncClient, PlatformContainer], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """保留实际召回，单独检查模型网关和可能调用模型的知识写入。"""
+        client, ctn = knowledge_client
+        assert ctn.knowledge is not None
+        provider = create_autospec(KnowledgeProvider, instance=True, spec_set=True)
+        provider.recall.side_effect = ctn.knowledge.recall
+        gateway = create_autospec(LlmGateway, instance=True, spec_set=True)
+        monkeypatch.setattr(ctn, "knowledge", provider)
+        monkeypatch.setattr(ctn, "llm_gateway", gateway)
+
         response = await client.get("/api/v1/cases/recall", params={"q": "雪崩 公路", "hazard_type": "avalanche", "limit": 5})
-        elapsed_ms = (asyncio.get_running_loop().time() - started) * 1000
 
         assert response.status_code == 200
-        assert elapsed_ms < 500, f"读路径耗时异常，疑似走了模型往返: {elapsed_ms:.1f}ms"
+        assert response.json()["count"] > 0
+        provider.recall.assert_awaited_once()
+        provider.learn.assert_not_called()
+        provider.learn_case.assert_not_called()
+        assert gateway.method_calls == []
 
 
 def test_chain_result_default_has_no_reference_cases() -> None:

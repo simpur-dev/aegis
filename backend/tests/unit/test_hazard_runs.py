@@ -59,6 +59,29 @@ def test_阶段交付物与事件落库(tmp_path: Path):
     assert store.events(run_id)[0]["type"] == "agent_done"
 
 
+def test_two_workers_respect_lease_and_fence_expired_owner(tmp_path: Path, monkeypatch):
+    import time
+
+    path = tmp_path / "workers.sqlite"
+    first = RunStore(path)
+    second = RunStore(path)
+    task = first.create(request={})["run_id"]
+    first.set_status(task, "running")
+    assert second.mark_interrupted() == 0
+    assert second.get(task)["status"] == "running"
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now + 75)
+    assert first.heartbeat(task)
+    monkeypatch.setattr(time, "time", lambda: now + 100)
+    assert second.mark_interrupted() == 0
+    monkeypatch.setattr(time, "time", lambda: now + 180)
+    assert second.mark_interrupted() == 1
+    first.set_status(task, "completed")
+    assert second.get(task)["status"] == FAILED
+    first.close()
+    second.close()
+
+
 def test_进程重启后未完成任务被标记为中断(tmp_path: Path):
     path = tmp_path / "runs.sqlite"
     store = RunStore(path)

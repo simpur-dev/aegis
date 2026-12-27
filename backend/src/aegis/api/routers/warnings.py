@@ -66,12 +66,16 @@ def build_router() -> APIRouter:
         risk_level: RiskLevel | None = None,
         channel: str | None = Query(default=None, min_length=1, max_length=64),
         q: str = Query(default="", max_length=120),
+        include_regions: bool = Query(default=False),
     ) -> dict[str, Any]:
-        if page is not None or hazard_type is not None or risk_level is not None or channel or q.strip():
+        if include_regions or page is not None or hazard_type is not None or risk_level is not None or channel or q.strip():
             filters = WarningFilter(region_code, hazard_type.value if hazard_type else None, risk_level, channel, q.strip())
             page = page or 1
             rows, total = await ctn.store.search_warnings(filters, limit=limit, offset=(page - 1) * limit)
-            return {"count": len(rows), "total": total, "page": page, "items": [row.model_dump() for row in rows]}
+            result = {"count": len(rows), "total": total, "page": page, "items": [row.model_dump() for row in rows]}
+            if include_regions:
+                result["regions"] = await ctn.store.warning_regions()
+            return result
         rows = ctn.store.warnings.list(limit=limit, region_code=region_code)
         return {"count": len(rows), "items": [r.model_dump() for r in rows]}
 

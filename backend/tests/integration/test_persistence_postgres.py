@@ -136,6 +136,97 @@ async def store() -> AsyncIterator[PostgresStore]:
         await pg.close(grace_ms=500)
 
 
+async def test_field_priority_paging_and_restart(store: PostgresStore) -> None:
+    from aegis.domain.provenance import DataProvenance
+    from aegis.domain.verdict import RiskVerdict
+
+    first = _warning("evt_0123456789ab", "trc_0123456789abcdef")
+    first.generated_at = first.released_at = "2024-01-01T00:00:00.000Z"
+    verdict = RiskVerdict(
+        hazard_type=HazardType.DEBRIS_FLOW,
+        region_code="540102",
+        risk_level=RiskLevel.ORANGE,
+        confidence=0.9,
+        rationale="test",
+        data_provenance=DataProvenance(data_kind="observed"),
+    )
+    await store.record_chain(ChainResult(trace_id=first.trace_id, event_id=first.event_id, verdict=verdict, warning=first))
+    await store.raise_alert(alert_id="alert_field_0001", warning_id=first.warning_id, level=2, region_code="540102", drill=False)
+    for index in range(204):
+        warning = _warning(f"evt_{1000 + index:012x}", f"trc_{1000 + index:016x}")
+        warning.released_at = warning.generated_at
+        await store.warnings.put(warning)
+        await store.raise_alert(
+            alert_id=f"alert_drill_{index:04d}", warning_id=warning.warning_id, level=1, region_code="540102", drill=True
+        )
+        if index in (198, 199, 200):
+            await store.flush()
+            assert first.warning_id in {w.warning_id for w in await store.overview_warnings(None, 9)}
+    await store.flush()
+    fresh = PostgresStore(dsn=DSN)
+    try:
+        await fresh.connect(start_buffer=False)
+        await fresh.backfill_read_model(limit=8)
+        for db in (store, fresh):
+            counts = await db.open_alert_counts(as_of=utc_now())
+            assert counts["urgent_counts"] == {"drill": 204, "field": 1}
+            page = await db.list_alerts(limit=200)
+            more = await db.list_alerts(limit=200, after=page[-1]["alert_id"])
+            assert len(page) == 200 and len(more) == 5
+            assert len({row["warning_id"] for row in page + more}) == 205
+            assert await db.list_alerts(warning_id=more[0]["warning_id"]) == more[:1]
+            assert first.warning_id in {w.warning_id for w in await db.overview_warnings(None, 9)}
+    finally:
+        await fresh.close()
+
+
+async def test_history_is_durable_and_field_heads_survive_restart(store: PostgresStore) -> None:
+    zero = _reading("PG-S1", 0, seconds_ago=100).model_copy(update={"source": "mqtt"})
+    old = zero.model_copy(update={"value": 88, "ingested_at": "2020-01-01T01:00:00Z"})
+    await store.telemetry.add([zero, old, *[_reading(f"other{i}", i) for i in range(25)]])
+    await store.flush()
+    await store.telemetry.add([old])
+    await store.flush()
+    fresh = PostgresStore(dsn=DSN)
+    try:
+        await fresh.connect(start_buffer=False)
+        await fresh.backfill_read_model(limit=1)
+        for db in (store, fresh):
+            history = await db.telemetry.history(
+                station_id=None, metric=None, region_code=None, since=None, until=None, limit=100, field_only=False
+            )
+            assert len(history) == 26 and history[0].value == 0
+            heads, _ = db.telemetry.overview_readings(region_code=None, station_id=None, metric=None, limit=20, field_only=True)
+            assert [(row.station_id, row.value) for row in heads] == [("PG-S1", 0)]
+    finally:
+        await fresh.close()
+
+
+async def test_receipt_retry_is_durable_and_idempotent(store: PostgresStore, tmp_path) -> None:
+    from aegis.integrations.receipt_queue import ReceiptQueue
+
+    class Outage:
+        dsn_target = store.dsn_target
+
+        def acquire(self):
+            raise ConnectionError("offline")
+
+    trace = "queue-pg-test"
+    async with store.acquire() as conn:
+        await conn.execute("DELETE FROM dataset_consumption WHERE trace_id=$1", trace)
+    rows = [("precip-hourly", "v1", "hourly", trace, "perceive", "test", "answered", {"value": 0})]
+    queue = ReceiptQueue(Outage(), tmp_path)
+    await queue.deliver(rows, ready=True)
+    await queue.deliver(rows, ready=False)
+    assert queue.status() == {"pending": 1, "failures": 2, "disk_error": False}
+    fresh = ReceiptQueue(store, tmp_path)
+    await fresh.retry(ready=True)
+    await fresh.deliver(rows, ready=True)
+    assert fresh.status()["pending"] == 0
+    async with store.acquire() as conn:
+        assert await conn.fetchval("SELECT count(*) FROM dataset_consumption WHERE trace_id=$1", trace) == 1
+
+
 async def _count(pg: PostgresStore, table: str) -> int:
     row = await pg.require_pool().fetchrow(f"SELECT count(*) AS n FROM {table}")
     return int(row["n"])
@@ -188,6 +279,7 @@ class TestMigrations:
             "015_dataset_workbench.sql",
             "016_dataset_receipt_links.sql",
             "017_dataset_vector_index.sql",
+            "018_receipt_recovery.sql",
         ]
         assert {r["name"]: r["checksum"] for r in ledger} == {
             path.name: checksum(path.read_text(encoding="utf-8")) for path in migration_files()

@@ -28,7 +28,7 @@ from aegis.connectors.mqtt import MqttSource
 from aegis.connectors.precip_daily import PrecipDailySource
 from aegis.connectors.precip_hourly import PrecipHourlySource
 from aegis.connectors.simulator import HazardScenarioSimulator
-from aegis.connectors.trace import AnalyticsReceipt
+from aegis.connectors.trace import AnalyticsReceipt, Issue, Sample, Stage
 from aegis.connectors.weather_api import WeatherApiSource
 from aegis.contracts import ContractRegistry
 from aegis.domain.chain import ChainResult
@@ -88,6 +88,7 @@ from aegis.services.assistant.actions.query import (
     ChainList,
     HistoryQuery,
     MetricReport,
+    PendingWarnings,
     PlanAsk,
     StationList,
     TaskGet,
@@ -497,7 +498,8 @@ class PlatformContainer:
         # 标准五段模板：D7 退役 chain 的对照物。预算取配置里的 LLM 段事务预算，
         # 两边同源——节点超时若小于段预算，就会出现在链路还在等智能体时节点先被判死。
         await register_standard_chain_template(self.workflow, agent_txn_ms=int(self.settings.sla_agent_txn_ms))
-        if self.datasets.ready:
+        if self.datasets.configured:
+            self._tasks.append(asyncio.create_task(self.datasets.maintain(), name="dataset-receipts"))
             self._tasks.append(asyncio.create_task(self.datasets.serve(), name="dataset-workbench"))
             self._tasks.append(asyncio.create_task(self.datasets.serve(), name="dataset-workbench-2"))
             self._tasks.append(
@@ -978,7 +980,7 @@ def create_container(
             return await analytics.record_readings(readings)
         return None
 
-    async def process_live_round(readings: Sequence[TelemetryReading], batch_id: str) -> None:
+    async def process_live_round(readings: Sequence[TelemetryReading], batch_id: str) -> Stage:
         # Live automation is an explicit deployment setting. Historical connectors and
         # simulator readings never enter the live decision path.
         grouped: dict[str, list[TelemetryReading]] = {}
@@ -989,8 +991,34 @@ def create_container(
             age = (moment - parse_iso(reading.observed_at)).total_seconds()
             if -60 <= age <= cfg.assess_window_minutes * 60:
                 grouped.setdefault(reading.region_code, []).append(reading)
-        if grouped:
-            await chain.process_many(grouped, batch_id=batch_id)
+        stage = Stage(key="live_chain", inputs={"readings": len(readings), "regions": len(grouped)})
+        if not grouped:
+            stage.results = {"skipped_readings": len(readings)}
+            return stage
+        outcomes = await chain.process_many(grouped, batch_id=batch_id)
+        failed = 0
+        for region, outcome in zip(grouped, outcomes, strict=True):
+            if isinstance(outcome, asyncio.CancelledError):
+                raise outcome
+            ok = isinstance(outcome, ChainResult) and outcome.ok
+            sample: Sample = {
+                "region_code": region,
+                "readings": len(grouped[region]),
+                "ok": ok,
+                "trace_id": outcome.trace_id if isinstance(outcome, ChainResult) else None,
+            }
+            if not ok:
+                failed += 1
+                reason = type(outcome).__name__ if isinstance(outcome, BaseException) else outcome.instance_status or "failed"
+                stage.issues.append(Issue(code="live_chain_failed", message=f"{region} 处置未完成（{reason}）", samples=[sample]))
+            stage.result_samples.append(sample)
+        stage.results = {
+            "succeeded": len(grouped) - failed,
+            "failed": failed,
+            "skipped_readings": len(readings) - sum(map(len, grouped.values())),
+        }
+        stage.status = "ok" if not failed else "failed" if failed == len(grouped) else "partial"
+        return stage
 
     ingest = IngestService(
         gateway=gateway,
@@ -1212,6 +1240,7 @@ def _build_assistant_registry(
 
     actions: list[Action] = [
         WarningList(store.warnings, store),
+        *([PendingWarnings(store)] if container.alerts is not None else []),
         WarningExplain(store.warnings, store),
         HistoryQuery(store),
         ChainList(store.chains, store),

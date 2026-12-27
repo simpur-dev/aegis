@@ -307,5 +307,16 @@ async def test_review_requires_authenticated_actor_and_rejects_stale_revision(mo
             assert store.get(row["review_id"]) == result.json()
             summary = (await client.get("/api/v1/hazards/reviews?compact=true")).json()["items"][0]
             assert summary["status"] == "reviewed" and "ai_advice" not in summary
+            approved = {**payload, "action": "publish", "expected_revision": 2}
+            published = (await client.post(path, json=approved, headers=headers)).raise_for_status().json()
+            assert published["published_at"]
+            for action in ("reject", "publish"):
+                blocked = await client.post(path, json={**payload, "action": action, "expected_revision": 3}, headers=headers)
+                assert blocked.status_code == 409 and blocked.json()["detail"]["code"] == "E_REVIEW_PUBLISHED"
+            revision = {**payload, "action": "revise", "expected_revision": 3}
+            draft = (await client.post(path, json=revision, headers=headers)).raise_for_status().json()
+            assert draft["revision_of"] == row["review_id"] and draft["status"] == "ai_draft"
+            assert draft["history"][0]["actor"] == "duty-01"
+            assert store.get(row["review_id"]) == published
     finally:
         await ctn.shutdown()

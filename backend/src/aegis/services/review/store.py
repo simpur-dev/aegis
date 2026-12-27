@@ -28,11 +28,15 @@ PUBLISHED = "published"
 REJECTED = "rejected"
 PENDING = "pending_more_evidence"
 
-_VALID_ACTIONS = {"approve", "modify", "reject", "regenerate", "publish", "request_more_evidence"}
+_VALID_ACTIONS = {"approve", "modify", "reject", "regenerate", "publish", "request_more_evidence", "revise"}
 
 
 def _now() -> str:
     return datetime.now(UTC).isoformat()
+
+
+class ReviewPublished(Exception):
+    """发布快照不可在原审核单上改写。"""
 
 
 class ReviewConflict(Exception):
@@ -157,6 +161,34 @@ class ReviewStore:
                 return None
             if expected_revision is not None and len(item["history"]) != expected_revision:
                 raise ReviewConflict
+            published = item["status"] == PUBLISHED or bool(item.get("published_at"))
+            if action == "revise":
+                if not published:
+                    raise ReviewConflict
+                # One direct successor per published snapshot, even across workers/retries.
+                successor = "rev_" + uuid.uuid5(uuid.NAMESPACE_URL, "aegis-review:" + review_id).hex[:16]
+                existing = self.get(successor)
+                if existing:
+                    return existing
+                now = _now()
+                draft = {
+                    **item,
+                    "review_id": successor,
+                    "revision_of": review_id,
+                    "status": DRAFT,
+                    "created_at": now,
+                    "reviewed_at": "",
+                    "published_at": "",
+                    "reviewer": "",
+                    "reviewer_note": "",
+                    "history": [
+                        {"at": now, "action": "revise", "actor": reviewer, "note": note, "status": DRAFT, "revision_of": review_id}
+                    ],
+                }
+                self._save(draft)
+                return draft
+            if published:
+                raise ReviewPublished
             self._apply(item, action, reviewer, advice, note)
             self._save(item)
             return item

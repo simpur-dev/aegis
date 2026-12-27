@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Response
@@ -53,8 +54,17 @@ def build_router() -> APIRouter:
         if not ready:
             raise HTTPException(status_code=503, detail="总线未连接")
         online = ctn.registry.online_count
+        # The browser fixture writer must prove it is talking to its own disposable test process.
+        fixture = os.getenv("AEGIS_UI_FIXTURE_ID")
+        isolated = (
+            ctn.settings.env == "test"
+            and ctn.settings.store_backend == "memory"
+            and ctn.settings.bus_backend == "memory"
+            and ctn.settings.delivery_mode == "mock"
+        )
         return {
             "status": "ready",
+            **({"ui_fixture": fixture} if fixture and isolated else {}),
             "bus": ctn.transport.name,
             # 生产环境默认不拉本进程内的智能体（mock 只在非 prod 启动，真智能体可能外部部署）。
             # 0 在线不代表总线不健康，但所有协同事务都会以 no_agent 降级——这两个事实必须一起读到，

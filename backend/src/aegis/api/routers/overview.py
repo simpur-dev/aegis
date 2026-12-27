@@ -9,7 +9,7 @@ import re
 from collections.abc import Awaitable, Callable
 from contextlib import aclosing
 from datetime import UTC, datetime
-from typing import Any, Generic, Literal, TypeVar
+from typing import Generic, Literal, TypeVar
 
 from fastapi import APIRouter, Depends, Query, Response
 from pydantic import BaseModel, Field
@@ -18,7 +18,7 @@ from aegis.api.deps import get_container
 from aegis.container import PlatformContainer
 from aegis.domain.enums import HazardType, RiskLevel
 from aegis.domain.messages import DELIVERED_STATUSES, DeliveryAttempt, TelemetryReading, WarningRecord, parse_iso, utc_now
-from aegis.domain.overview_source import OVERVIEW_SOURCES, OverviewSource, overview_source
+from aegis.domain.overview_source import OVERVIEW_SOURCES, OverviewSource, chain_source
 from aegis.services.alerting.service import AlertUnavailableError
 
 _RISK_WINDOW = 20
@@ -268,16 +268,6 @@ def _source_counts() -> dict[OverviewSource, int]:
     return dict.fromkeys(OVERVIEW_SOURCES, 0)
 
 
-def _chain_source(chain: dict[str, Any] | None, *, drill: bool = False, replay: bool = False) -> OverviewSource:
-    chain = chain or {}
-    notes = chain.get("stage_notes") or {}
-    return overview_source(
-        chain.get("risk"),
-        drill=drill or bool(chain.get("drill") or notes.get("data.drill")),
-        replay=replay or bool(chain.get("replay") or notes.get("data.replay")),
-    )
-
-
 async def _alert_inbox(
     ctn: PlatformContainer,
     as_of: datetime,
@@ -330,7 +320,7 @@ async def _workflow_inbox(
         payload = row["payload"]
         # 工单同时匹配追踪和事件编号，避免关联到复用了追踪编号的旧事件。
         chain = chains.get((row["trace_id"], str(payload.get("event_id") or "")))
-        item_source = _chain_source(chain, drill=payload.get("is_drill") is True, replay=payload.get("historical_replay") is True)
+        item_source = chain_source(chain, drill=payload.get("is_drill") is True, replay=payload.get("historical_replay") is True)
         counts[item_source] += 1
         if source != item_source or len(items) >= _INBOX_PREVIEW_LIMIT:
             continue
@@ -516,7 +506,7 @@ def _warning_preview(record: WarningRecord, region_codes: list[str], source: Ove
 
 async def _warnings(ctn: PlatformContainer, region_code: str | None, warning_id: str | None) -> tuple[WarningSummary, bool]:
     # 先按来源筛选再截取预览，避免最近一场演练挤掉窗口中的现场预警。
-    rows = ctn.store.warnings.list(limit=_FEATURE_LIMIT, region_code=region_code)[::-1]
+    rows = await ctn.store.overview_warnings(region_code, _WARNING_LIMIT + 1)
     truncated = len(rows) > _WARNING_LIMIT
     selected_status: Literal["outside_scope", "not_found", "selected"] | None = None
     if warning_id:
@@ -529,7 +519,7 @@ async def _warnings(ctn: PlatformContainer, region_code: str | None, warning_id:
             truncated |= len(rows) > _WARNING_LIMIT
     items: list[WarningPreview] = []
     chains = await ctn.store.overview_chains(list(dict.fromkeys(row.trace_id for row in rows)))
-    sources = {row.warning_id: _chain_source(chains.get((row.trace_id, row.event_id))) for row in rows}
+    sources = {row.warning_id: chain_source(chains.get((row.trace_id, row.event_id))) for row in rows}
 
     def priority(row: WarningRecord) -> int:
         if row.warning_id == warning_id:

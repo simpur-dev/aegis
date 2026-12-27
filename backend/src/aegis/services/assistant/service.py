@@ -122,7 +122,9 @@ class AssistantSession:
     def remember(self, intent: Intent, data: dict[str, Any]) -> None:
         self.last_action = intent.action or ""
         self.last_region = str(data.get("region_code") or intent.args.get("region_code") or "")
-        self.query_filters = {key: value for key, value in intent.args.items() if key in {"limit", "released", "status", "risk_level"}}
+        self.query_filters = {
+            key: value for key, value in intent.args.items() if key in {"limit", "released", "status", "risk_level", "source"}
+        }
         hinted = data.get("hazard_type") or (data.get("history") or {}).get("history_dominant_hazard")
         if self.last_action == "task.get" and data.get("task"):
             hinted = data["task"].get("hazard_type")
@@ -130,7 +132,7 @@ class AssistantSession:
             hazard = _HAZARD_CN_TO_VALUE.get(hinted, hinted)
             self.last_hazard = hazard if hazard in HAZARD_CN and hazard != "unknown" else ""
         rows: list[dict[str, Any]] = []
-        if self.last_action in {"warning.list", "chain.list", "task.list"}:
+        if self.last_action in {"warning.list", "warning.pending", "chain.list", "task.list"}:
             rows = [row if isinstance(row, dict) else {} for row in data.get("items") or []]
         elif self.last_action in {"warning.explain", "chain.explain"} and data.get("found"):
             rows = [data]
@@ -147,7 +149,7 @@ class AssistantSession:
                 "task": tuple(str(row.get("task_unit_id") or "") for row in rows),
             }
             self.refs = self.related[self.last_action.partition(".")[0]]
-            if self.last_action.endswith(".list"):
+            if self.last_action.endswith(".list") or self.last_action == "warning.pending":
                 self.listing = {**self.related, "primary": self.refs}
 
 
@@ -366,7 +368,14 @@ class AssistantService:
             related=session.related,
             listing={} if changed_region else session.listing,
         )
-        if reply_code and session.last_action in {"history.query", "warning.list", "task.list", "chain.list", "station.list"}:
+        if reply_code and session.last_action in {
+            "history.query",
+            "warning.list",
+            "warning.pending",
+            "task.list",
+            "chain.list",
+            "station.list",
+        }:
             intent = Intent(
                 action=session.last_action,
                 args={**session.query_filters, "region_code": reply_code},

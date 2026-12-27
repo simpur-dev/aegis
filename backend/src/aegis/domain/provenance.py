@@ -22,9 +22,13 @@ MethodKind = Literal[
 ]
 
 
+# Only connectors that stamp their own origin may contribute to the field view.
+# Imported archives, reports and unrecognised legacy values remain queryable separately.
+FIELD_OBSERVATION_SOURCES = ("mqtt", "mqtt_edge", "weather_api")
+
+
 def is_field_observation_source(source: str) -> bool:
-    """Only field observations participate in the live telemetry window."""
-    return source not in {"demo", "mock", "precip_daily", "precip_hourly"} and not source.startswith(("simulator", "replay:"))
+    return source in FIELD_OBSERVATION_SOURCES
 
 
 class DataProvenance(BaseModel):

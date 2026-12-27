@@ -30,6 +30,7 @@ from aegis.config import Settings, get_settings
 from aegis.domain.messages import StandardizedTaskUnit, TelemetryReading, WarningRecord, utc_now
 from aegis.domain.operator import Operator
 from aegis.domain.overview_source import overview_source
+from aegis.domain.provenance import FIELD_OBSERVATION_SOURCES
 from aegis.domain.site import SiteProfile
 from aegis.persistence import (
     accuracy,
@@ -167,8 +168,12 @@ SQL_TASK_EMBEDDING = "UPDATE standardized_task_units SET embedding = $1::vector,
 # 同一语句内也吸收批内重复。低频实体仍用 executemany：行数小，多一次解析比建暂存表更便宜。
 SQL_TELEMETRY_STAGED = (
     f"INSERT INTO {TELEMETRY_TABLE} ({_columns(rows.TELEMETRY_COLUMNS)})\n"
-    f"SELECT {_columns(rows.TELEMETRY_COLUMNS)} FROM _stg_telemetry\n"
-    "ON CONFLICT (station_id, metric, observed_at) DO NOTHING"
+    f"SELECT DISTINCT ON (station_id, metric, observed_at) {_columns(rows.TELEMETRY_COLUMNS)} FROM _stg_telemetry\n"
+    "ORDER BY station_id, metric, observed_at, ingested_at DESC, ctid DESC "
+    "ON CONFLICT (station_id, metric, observed_at) DO UPDATE SET "
+    "value=excluded.value, unit=excluded.unit, region_code=excluded.region_code, source=excluded.source, "
+    "quality_flag=excluded.quality_flag, ingested_at=excluded.ingested_at "
+    "WHERE excluded.ingested_at > telemetry_readings.ingested_at"
 )
 # LIKE 只带走 id 的 NOT NULL，不带走它的 IDENTITY 生成子句：COPY 不供 id，
 # 因此暂存侧必须放开该约束，真实 id 仍由目标表 GENERATED ALWAYS AS IDENTITY 产生。
@@ -229,6 +234,49 @@ class _TelemetryFacade:
             limit=limit,
             field_only=field_only,
         )
+
+    async def history(
+        self,
+        *,
+        station_id: str | None,
+        metric: str | None,
+        region_code: str | None,
+        since: datetime | None,
+        until: datetime | None,
+        limit: int,
+        field_only: bool,
+    ) -> list[TelemetryReading]:
+        """Merge durable history with the unflushed tail on the database natural key."""
+        args: list[Any] = [limit]
+        filters = []
+        for expr, value in (
+            ("station_id =", station_id),
+            ("metric =", metric),
+            ("region_code =", region_code),
+            ("observed_at >=", since),
+            ("observed_at <=", until),
+        ):
+            if value is not None:
+                args.append(value)
+                filters.append(f"{expr} ${len(args)}")
+        if field_only:
+            args.append(list(FIELD_OBSERVATION_SOURCES))
+            filters.append(f"source <> 'simulator' AND source = ANY(${len(args)}::text[])")
+        where = " AND ".join(filters) or "TRUE"
+        async with self._store.acquire() as conn:
+            durable = await conn.fetch(
+                f"SELECT * FROM telemetry_readings WHERE {where} ORDER BY observed_at DESC, ingested_at DESC, id DESC LIMIT $1", *args
+            )
+        tail = self.query(
+            station_id=station_id, metric=metric, region_code=region_code, since=since, until=until, limit=limit, field_only=field_only
+        )
+        merged: dict[tuple[str, str, datetime], TelemetryReading] = {}
+        for reading in [*(rows.telemetry_from_row(row) for row in reversed(durable)), *tail]:
+            key = (reading.station_id, reading.metric, rows.to_moment(reading.observed_at))
+            previous = merged.get(key)
+            if previous is None or rows.to_moment(reading.ingested_at) > rows.to_moment(previous.ingested_at):
+                merged[key] = reading
+        return sorted(merged.values(), key=lambda item: (rows.to_moment(item.observed_at), rows.to_moment(item.ingested_at)))[-limit:]
 
     def overview_readings(
         self,
@@ -620,6 +668,8 @@ class PostgresStore:
         level: int | None = None,
         drill: bool | None = None,
         limit: int = 50,
+        after: str | None = None,
+        warning_id: str | None = None,
     ) -> list[dict[str, Any]]:
         return await alerts.list_alerts(
             await self.connect(),
@@ -628,7 +678,12 @@ class PostgresStore:
             level=level,
             drill=drill,
             limit=limit,
+            after=after,
+            warning_id=warning_id,
         )
+
+    async def open_alert_counts(self, *, as_of: datetime) -> dict[str, dict[str, int]]:
+        return await alerts.open_alert_counts(await self.connect(), as_of=as_of)
 
     async def urgent_alert_counts(self, *, as_of: datetime) -> tuple[int, int]:
         return await alerts.urgent_alert_counts(await self.connect(), as_of=as_of)
@@ -663,12 +718,7 @@ class PostgresStore:
 
     # ---------- 启动回填（读视图） ----------
     async def backfill_read_model(self, *, limit: int = 500) -> dict[str, int]:
-        """启动时把最近 N 条 warnings/tasks 灌进内存读视图。
-
-        只回填这两类：`ChainResult` 没有行反序列化函数（`rows.py` 明确"不回读重建"），
-        强转会复制一套重建逻辑；`chain.list` 改为按需查库。
-        回填不是启动硬依赖：失败由调用方兜住，读写路径仍可走库查询。
-        """
+        """预热近期台账和每个现场观测流的最新值，历史明细始终按窗口查库。"""
         capped = max(0, min(int(limit), 5000))
         if capped == 0:
             return {"warnings": 0, "tasks": 0}
@@ -679,7 +729,19 @@ class PostgresStore:
             await self._read.warnings.put(warning)
         task_rows = await pool.fetch("SELECT * FROM standardized_task_units ORDER BY created_at DESC, task_unit_id DESC LIMIT $1", capped)
         await self._read.tasks.put_many([rows.task_from_row(row) for row in reversed(task_rows)])
-        return {"warnings": len(warning_rows), "tasks": len(task_rows)}
+        recent = await pool.fetch("SELECT * FROM telemetry_readings ORDER BY observed_at DESC, ingested_at DESC, id DESC LIMIT $1", capped)
+        heads = await pool.fetch(
+            """SELECT * FROM (SELECT DISTINCT ON (station_id, metric) * FROM telemetry_readings
+               WHERE source <> 'simulator' AND source = ANY($1::text[])
+               ORDER BY station_id, metric, observed_at DESC, ingested_at DESC, id DESC) head
+               ORDER BY observed_at DESC, ingested_at DESC, id DESC LIMIT 50000""",
+            list(FIELD_OBSERVATION_SOURCES),
+        )
+        unique = {r["id"]: r for r in [*recent, *heads]}
+        await self._read.telemetry.add(
+            rows.telemetry_from_row(row) for row in sorted(unique.values(), key=lambda r: (r["observed_at"], r["ingested_at"], r["id"]))
+        )
+        return {"warnings": len(warning_rows), "tasks": len(task_rows), "telemetry": len(unique)}
 
     @property
     def dsn_target(self) -> str:
@@ -881,6 +943,11 @@ class PostgresStore:
             receipts = await conn.fetch(f"SELECT * FROM {RECEIPTS_TABLE} WHERE warning_id = $1 ORDER BY attempted_at", warning_id)
             return rows.warning_from_row(row, list(receipts))
 
+    async def warning_regions(self) -> list[str]:
+        async with self.acquire() as conn:
+            records = await conn.fetch("SELECT DISTINCT unnest(region_codes) AS code FROM warnings ORDER BY code")
+        return [record["code"] for record in records if record["code"]]
+
     async def search_warnings(self, filters: WarningFilter, *, limit: int, offset: int) -> tuple[list[WarningRecord], int]:
         clauses = """FROM warnings
             WHERE ($1::text IS NULL OR $1 = ANY(region_codes))
@@ -922,10 +989,41 @@ class PostgresStore:
             by_warning.setdefault(attempt["warning_id"], []).append(attempt)
         return [rows.warning_from_row(row, by_warning.get(row["warning_id"], [])) for row in page], int(total)
 
+    async def overview_warnings(self, region_code: str | None, limit: int) -> list[WarningRecord]:
+        # Prioritize active field warnings in the full ledger, including cold rows
+        # outside the startup cache. Keep unflushed local revisions visible too.
+        async with self.acquire() as conn:
+            page = await conn.fetch(
+                f"""SELECT w.* FROM warnings w
+                    LEFT JOIN assistant_alerts a ON a.warning_id=w.warning_id
+                    LEFT JOIN chain_runs c ON c.trace_id=w.trace_id AND c.event_id=w.event_id
+                    WHERE ($1::text IS NULL OR $1 = ANY(w.region_codes))
+                    ORDER BY (w.released_at IS NOT NULL AND w.revoked_at IS NULL
+                              AND ({alerts.SOURCE_SQL})='field') DESC,
+                             coalesce(w.released_at,w.generated_at) DESC, w.warning_id DESC LIMIT $2""",
+                region_code,
+                limit,
+            )
+            attempts = (
+                await conn.fetch(
+                    "SELECT * FROM warning_receipts WHERE warning_id = ANY($1::text[]) ORDER BY attempted_at",
+                    [item["warning_id"] for item in page],
+                )
+                if page
+                else []
+            )
+        grouped: dict[str, list[Any]] = {}
+        for attempt in attempts:
+            grouped.setdefault(attempt["warning_id"], []).append(attempt)
+        candidates = {item["warning_id"]: rows.warning_from_row(item, grouped.get(item["warning_id"], [])) for item in page}
+        for record in await self._read.overview_warnings(region_code, limit):
+            candidates[record.warning_id] = record
+        return sorted(candidates.values(), key=lambda r: (rows.to_moment(r.released_at or r.generated_at), r.warning_id), reverse=True)
+
     async def recent_risks(self, *, region_code: str | None, limit: int) -> list[dict[str, Any]]:
         async with self.acquire() as conn:
             records = await conn.fetch(
-                """
+                f"""
                 SELECT runs.*, kinds.scope
                 FROM (VALUES ('field'), ('drill'), ('unverified')) AS kinds(scope)
                 CROSS JOIN LATERAL (
@@ -934,20 +1032,7 @@ class PostgresStore:
                     LEFT JOIN assistant_alerts a USING (warning_id)
                     WHERE c.risk IS NOT NULL
                       AND ($1::text IS NULL OR c.risk ->> 'region_code' = $1)
-                      AND NOT c.stages @> '[{"note":"历史预警草稿，未发布"}]'::jsonb
-                      AND NOT EXISTS (
-                          SELECT 1 FROM jsonb_array_elements_text(
-                              CASE WHEN jsonb_typeof(c.risk #> '{data_provenance,sources}') = 'array'
-                                  THEN c.risk #> '{data_provenance,sources}' ELSE '[]'::jsonb END
-                          ) AS provenance(source) WHERE source LIKE 'replay:%'
-                      )
-                      AND CASE
-                          WHEN a.drill OR c.risk #>> '{data_provenance,is_mock}' = 'true'
-                              OR c.risk #>> '{data_provenance,data_kind}' IN ('mock', 'demo')
-                              OR c.risk ->> 'assessed_by' LIKE 'assess.mock%' THEN 'drill'
-                          WHEN c.risk #>> '{data_provenance,data_kind}' IN ('observed', 'derived', 'reported') THEN 'field'
-                          ELSE 'unverified'
-                      END = kinds.scope
+                      AND ({alerts.SOURCE_SQL}) = kinds.scope
                     ORDER BY c.finished_at DESC, c.trace_id DESC
                     LIMIT $2
                 ) AS runs

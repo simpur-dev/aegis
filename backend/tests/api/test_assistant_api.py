@@ -398,7 +398,7 @@ async def test_assistant_research_requires_confirmation_and_links_run(container,
         assert row["hazard_type"] == "debris_flow"
         await client.post(path, headers=DUTY_HEADERS, json={})
         assert len(service.list()) == 1
-        for message in ("最近的多智能体研究任务", "查询研究进度 " + row["run_id"]):
+        for message in ("最近的多智能体研究任务", "查询研究进度 " + row["run_id"], "查询研究任务 " + row["run_id"]):
             frames = await chat(message)
             result = next(f for f in frames if f["type"] == "result")
             assert result["action"] == "research.query"
@@ -406,3 +406,52 @@ async def test_assistant_research_requires_confirmation_and_links_run(container,
         assert result["research_runs"][0]["outcome"] == "待补证据"
         assert "user_request" not in result["research_runs"][0]
         assert (await client.get("/api/v1/hazards/runs/" + row["run_id"])).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_pending_warnings_share_overview_ledger_and_continue_by_index(container: PlatformContainer) -> None:
+    for i in range(9):
+        await container.store.raise_alert(
+            alert_id=f"alt_{i:016x}",
+            warning_id=f"wrn_{i:020x}",
+            region_code="540121",
+            drill=i != 6,
+            level=3 if i == 5 else 1,
+        )
+    await container.store.ack_alert("alt_0000000000000000", "duty-01")
+    await container.store.snooze_alert("alt_0000000000000001", 15)
+    async with _client(container) as client:
+
+        async def ask(message: str, **extra: str) -> list[dict[str, Any]]:
+            response = await client.post("/api/v1/assistant/chat", json={"message": message, **extra})
+            assert response.status_code == 200
+            frames = _frames(response.text)
+            assert not any(row["type"] == "proposal" for row in frames)
+            return frames
+
+        counts = (await client.get("/api/v1/overview")).json()["inbox"]["data"]["alerts"]["data"]
+        reply = await ask("有哪些待确认的红橙告警")
+        result = next(row for row in reply if row["type"] == "result")
+        assert result["source_counts"] == counts["source_counts"] == {"field": 0, "drill": 5, "replay": 0, "unverified": 1}
+        assert result["total"] == counts["urgent_count"] == 6
+        assert result["count"] == len(result["items"]) == 5
+        assert result["items"][0]["scope"] == "drill"
+        sources = {row["warning_id"]: row["source"] for row in (await client.get("/api/v1/alerts")).json()["items"]}
+        assert all(sources[row["warning_id"]] == row["scope"] for row in result["items"])
+        follow = await ask("解读第二条", session_id=reply[0]["session_id"])
+        assert follow[1]["action"] == "warning.explain"
+        assert follow[1]["args"]["warning_id"] == result["items"][1]["warning_id"]
+        for message, total in (("演练告警还有几条待确认", 5), ("现场待确认预警", 0), ("待确认的橙色告警", 0), ("540221 待确认告警", 0)):
+            follow = await ask(message)
+            assert next(row for row in follow if row["type"] == "result")["total"] == total, message
+        expanded = await ask("最近 6 条 待确认红橙告警")
+        assert next(row for row in expanded if row["type"] == "result")["count"] == 6
+        filtered = await ask("540121 最近 50 条 演练待确认红色告警", region_code="540221")
+        assert next(row for row in filtered if row["type"] == "intent")["args"] == {
+            "region_code": "540121",
+            "source": "drill",
+            "risk_level": 1,
+            "limit": 50,
+        }
+        assert next(row for row in filtered if row["type"] == "result")["total"] == 5
+        assert not any(row["type"] == "result" for row in await ask("待确认的黄色告警"))

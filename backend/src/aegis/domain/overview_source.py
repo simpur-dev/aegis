@@ -24,3 +24,13 @@ def overview_source(
     if str(risk.get("assessed_by") or "").startswith("assess.mock"):
         return "drill"
     return "field" if kind in ("observed", "derived", "reported") else "unverified"
+
+
+def chain_source(chain: dict[str, Any] | None, *, drill: bool = False, replay: bool = False) -> OverviewSource:
+    chain = chain or {}
+    notes = chain.get("stage_notes") or {}
+    return overview_source(
+        chain.get("risk"),
+        drill=drill or bool(chain.get("drill") or notes.get("data.drill")),
+        replay=replay or bool(chain.get("replay") or notes.get("data.replay")),
+    )

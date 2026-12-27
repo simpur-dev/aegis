@@ -87,7 +87,7 @@ class IngestService:
         per_source_timeout_ms: int = 5_000,
         sla_ingest_seconds: float | None = None,
         on_readings: Callable[[Sequence[TelemetryReading]], Awaitable[AnalyticsReceipt | None]] | None = None,
-        on_round: Callable[[Sequence[TelemetryReading], str], Awaitable[None]] | None = None,
+        on_round: Callable[[Sequence[TelemetryReading], str], Awaitable[Stage | None]] | None = None,
     ) -> None:
         self._gateway = gateway
         self._store = store
@@ -176,7 +176,31 @@ class IngestService:
             self._history.append(record)
 
         if self._on_round is not None:
-            await self._on_round(readings, detail.id)
+            chain_started = perf_counter()
+            live = Stage(key="live_chain", status="pending")
+            detail.stages.append(live)
+            if detail.status == "ok":
+                detail.status = "pending"
+            try:
+                result = await self._on_round(readings, detail.id)
+                if result is not None:
+                    detail.stages[-1] = live = result
+                else:
+                    live.status = "ok"
+            except asyncio.CancelledError:
+                live.status = "failed"
+                live.issues = [Issue(code="interrupted", message="处置执行中断")]
+                raise
+            except Exception as exc:
+                live.status = "failed"
+                live.issues = [exception_issue(exc, "触发实时处置失败")]
+            finally:
+                live.duration_ms = _elapsed(chain_started)
+                detail.duration_ms = _elapsed(started)
+                if live.status in ("partial", "failed"):
+                    detail.status = "partial"
+                elif detail.status == "pending":
+                    detail.status = "ok"
         return report
 
     async def _collect_round(

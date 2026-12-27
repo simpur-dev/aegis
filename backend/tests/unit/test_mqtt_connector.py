@@ -102,7 +102,22 @@ class TestTopicAndPayload:
 
         assert readings[0].unit == "unknown"
 
-    def test_naive_observed_at_is_treated_as_utc(self) -> None:
+    @pytest.mark.parametrize("timestamp", [None, "", "2026-10-01T08:00:00"])
+    def test_uncertain_time_is_never_a_live_reading(self, timestamp: str | None) -> None:
+        from aegis.domain.provenance import is_field_observation_source
+
+        payload = json.dumps({"region_code": "540121", "observed_at": timestamp, "metric": "rain_10min", "value": 1})
+        row = readings_from_mqtt(TOPIC, payload)[0]
+        assert row.quality_flag == "suspect"
+        assert not is_field_observation_source(row.source)
+
+    @pytest.mark.parametrize("timestamp", [1704067200, 1704067200000, "1704067200000", "2024-01-01T08:00:00+08:00"])
+    def test_explicit_time_is_utc(self, timestamp: str | int) -> None:
+        payload = json.dumps({"region_code": "540121", "observed_at": timestamp, "metric": "rain_10min", "value": 1})
+        row = readings_from_mqtt(TOPIC, payload)[0]
+        assert row.source == "mqtt" and row.observed_at == "2024-01-01T00:00:00Z"
+
+    def test_naive_time_keeps_wall_clock_only_for_diagnostics(self) -> None:
         payload = json.dumps({"region_code": "540121", "observed_at": "2026-10-01T08:00:00", "metric": "rain_10min", "value": 1}).encode()
 
         assert readings_from_mqtt(TOPIC, payload)[0].observed_at == "2026-10-01T08:00:00Z"
@@ -136,7 +151,7 @@ class TestTopicAndPayload:
         assert [r.metric for r in readings] == ["wind_speed_ms"], "NaN/Inf 进不了阈值判断，也绝不能变成 0 或 1e999 参与判断"
 
     def test_negative_readings_are_flagged_except_temperature(self) -> None:
-        body = {"region_code": "540121", "metrics": {"rain_10min": -3.0, "air_temperature_c": -12.5}}
+        body = {"region_code": "540121", "observed_at": "2026-10-01T08:00:00Z", "metrics": {"rain_10min": -3.0, "air_temperature_c": -12.5}}
 
         readings = readings_from_mqtt(TOPIC, json.dumps(body).encode())
 

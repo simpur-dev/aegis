@@ -30,7 +30,7 @@ import math
 from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from datetime import UTC
+from datetime import UTC, datetime
 from typing import Any, Protocol
 
 from aegis.connectors.base import DataSource
@@ -83,17 +83,29 @@ def station_from_topic(topic: str, prefix: str = DEFAULT_TOPIC_PREFIX) -> str:
     return parts[0] if parts else ""
 
 
-def _observed_at(body: dict[str, Any]) -> str:
+def _observed_at(body: dict[str, Any]) -> tuple[str, str]:
+    """Accept explicit ISO offsets or unambiguous 10/13 digit Unix times.
+    Untimed legacy messages stay visible for diagnostics, outside live decisions.
+    """
     raw = body.get("observed_at")
-    if isinstance(raw, str) and raw:
-        try:
-            moment = parse_iso(raw)
-        except ValueError:
-            raise MqttPayloadError("observed_at 不是合法 ISO8601") from None
-        if moment.tzinfo is None:
-            moment = moment.replace(tzinfo=UTC)
-        return moment.astimezone(UTC).isoformat().replace("+00:00", "Z")
-    return utc_now().isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return utc_now().isoformat(timespec="milliseconds").replace("+00:00", "Z"), "time-missing"
+    try:
+        if (isinstance(raw, int) and not isinstance(raw, bool)) or (isinstance(raw, str) and raw.isdecimal()):
+            digits = str(raw)
+            if len(digits) not in (10, 13) or not digits.isascii() or not digits.isdecimal():
+                raise ValueError
+            seconds, ms = divmod(int(digits), 1000) if len(digits) == 13 else (int(digits), 0)
+            moment = datetime.fromtimestamp(seconds, tz=UTC).replace(microsecond=ms * 1000)
+        elif isinstance(raw, str):
+            moment = parse_iso(raw.strip())
+        else:
+            raise ValueError
+    except (OSError, OverflowError, ValueError):
+        raise MqttPayloadError("observed_at 需要 ISO8601 或 10/13 位 Unix 秒或毫秒时间戳") from None
+    if moment.tzinfo is None:
+        return moment.replace(tzinfo=UTC).isoformat().replace("+00:00", "Z"), "timezone-unknown"
+    return moment.astimezone(UTC).isoformat().replace("+00:00", "Z"), ""
 
 
 def _pairs_from(body: dict[str, Any]) -> list[tuple[str, Any]]:
@@ -132,7 +144,9 @@ def readings_from_mqtt(
     region_code = str(body.get("region_code") or "").strip().upper()[:24]
     if not valid_region(region_code):
         raise MqttPayloadError("region_code 缺失或不是有效行政区划码")
-    observed = _observed_at(body)
+    observed, time_issue = _observed_at(body)
+    if time_issue:
+        source = f"{source}:{time_issue}"
 
     readings: list[TelemetryReading] = []
     for metric, raw_value in _pairs_from(body):
@@ -144,6 +158,8 @@ def readings_from_mqtt(
                 metric=metric,
                 value=raw_number(raw_value),
                 observed_at=observed,
+                raw_observed_at=str(body.get("observed_at", ""))[:64],
+                time_quality=time_issue or "ok",
             )
         try:
             value = None if isinstance(raw_value, bool) else float(raw_value)
@@ -163,7 +179,7 @@ def readings_from_mqtt(
                 observed_at=observed,
                 ingested_at=now_iso(),
                 source=source,
-                quality_flag="ok" if value >= 0 or metric in _NEGATIVE_OK else "suspect",
+                quality_flag="ok" if not time_issue and (value >= 0 or metric in _NEGATIVE_OK) else "suspect",
             )
         )
     if not readings:

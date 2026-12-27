@@ -19,7 +19,7 @@ from aegis.domain.alert import ACTIONABLE_STATUSES, OPEN_STATUSES
 from aegis.domain.chain import ChainResult
 from aegis.domain.messages import StandardizedTaskUnit, TelemetryReading, WarningRecord, parse_iso
 from aegis.domain.operator import Operator
-from aegis.domain.overview_source import overview_source
+from aegis.domain.overview_source import OverviewSource, chain_source, overview_source
 from aegis.domain.provenance import is_field_observation_source
 from aegis.domain.site import SiteProfile
 from aegis.domain.task import ACKABLE_STATUSES, CLAIMABLE_STATUSES, OPEN_TASK_STATUSES
@@ -107,12 +107,24 @@ class TelemetryStore:
         self._by_region: dict[str, deque[TelemetryReading]] = {}
         self._collection: BoundedCollection[TelemetryReading] = BoundedCollection(maxlen, on_evict=self._evict, on_add=self._index_add)
         self._moment_cache: dict[str, datetime] = {}
+        # Monotone queues retain the next-best sample when a late report outlives
+        # the latest reading. Their combined size never exceeds the read window.
+        self._latest: dict[tuple[str, str, str, bool], deque[tuple[datetime, datetime, int, TelemetryReading]]] = {}
+        self._serial = 0
+        self._evictions = 0
         # 站点存在性台账：station_id -> region_code（首次见到该站读数时登记）。
         # 读数被有界淘汰时这条登记**不撤回**——"这个站报过数"是发生过的事实，不该随窗口滑动消失。
         self._stations: dict[str, str] = {}
 
     def _evict(self, reading: TelemetryReading) -> None:
         """读数被挤出上限时，从它所属的 region 桶里同步移除（deque 最左端）。"""
+        self._evictions += 1
+        scope = self._scope(reading)
+        latest = self._latest.get(scope)
+        if latest and latest[0][2] == self._evictions:
+            latest.popleft()
+            if not latest:
+                del self._latest[scope]
         key = reading.region_code or ""
         bucket = self._by_region.get(key)
         if bucket is None:
@@ -132,7 +144,19 @@ class TelemetryStore:
         # 保证"桶序 = 全局序"——并发 add 也不再分叉。
         return await self._collection.add_many(readings)
 
+    @staticmethod
+    def _scope(reading: TelemetryReading) -> tuple[str, str, str, bool]:
+        return reading.region_code, reading.station_id, reading.metric, is_field_observation_source(reading.source)
+
     def _index_add(self, reading: TelemetryReading) -> None:
+        self._serial += 1
+        observed = self._moment_of(reading.observed_at)
+        if observed != self._UNPARSEABLE and (reading.quality_flag == "missing" or math.isfinite(reading.value)):
+            sample = (observed, self._moment_of(reading.ingested_at), self._serial, reading)
+            latest = self._latest.setdefault(self._scope(reading), deque())
+            while latest and latest[-1][:3] <= sample[:3]:
+                latest.pop()
+            latest.append(sample)
         if reading.station_id:
             self._stations.setdefault(reading.station_id, reading.region_code or "")
         self._by_region.setdefault(reading.region_code or "", deque()).append(reading)
@@ -179,7 +203,24 @@ class TelemetryStore:
             if until_moment is not None and moment > until_moment:
                 continue
             rows.append(reading)
+        # Stable ordering keeps the last received revision on exact ties.
+        rows.sort(key=lambda r: (self._moment_of(r.observed_at), self._moment_of(r.ingested_at)))
         return rows[-limit:]
+
+    async def history(
+        self,
+        *,
+        station_id: str | None,
+        metric: str | None,
+        region_code: str | None,
+        since: datetime | None,
+        until: datetime | None,
+        limit: int,
+        field_only: bool,
+    ) -> list[TelemetryReading]:
+        return self.query(
+            station_id=station_id, metric=metric, region_code=region_code, since=since, until=until, limit=limit, field_only=field_only
+        )
 
     def overview_readings(
         self,
@@ -190,36 +231,23 @@ class TelemetryStore:
         limit: int,
         field_only: bool = False,
     ) -> tuple[list[TelemetryReading], list[str]]:
-        """Latest observation per station for one metric in the retained read view."""
-        candidates = self._by_region.get(region_code, ()) if region_code else self._collection.snapshot()
-        latest: dict[tuple[str, str], tuple[tuple[datetime, datetime], TelemetryReading]] = {}
+        """Select from per-stream heads, not the entire retained telemetry window."""
+        latest: dict[tuple[str, str], tuple[datetime, datetime, int, TelemetryReading]] = {}
         metrics: set[str] = set()
-        for reading in candidates:
-            if station_id and reading.station_id != station_id:
+        for (region, station, kind, is_field), samples in self._latest.items():
+            if (station_id and station_id != station) or (region_code and region_code != region) or (field_only and not is_field):
                 continue
-            if field_only and not is_field_observation_source(reading.source):
+            metrics.add(kind)
+            if metric and kind != metric:
                 continue
-            if reading.quality_flag != "missing" and not math.isfinite(reading.value):
-                continue
-            observed = self._moment_of(reading.observed_at)
-            if observed == self._UNPARSEABLE:
-                continue
-            metrics.add(reading.metric)
-            if metric is not None and reading.metric != metric:
-                continue
-            key = (reading.metric, reading.station_id)
-            order = (observed, self._moment_of(reading.ingested_at))
-            previous = latest.get(key)
-            if previous is None or order >= previous[0]:
-                latest[key] = (order, reading)
+            previous = latest.get((kind, station))
+            if previous is None or previous[:3] < samples[0][:3]:
+                latest[kind, station] = samples[0]
         if metric is None and latest:
-            metric = "rain_10min" if "rain_10min" in metrics else max(latest.values(), key=lambda item: item[0])[1].metric
-
-        ranked = sorted(
-            (item for (reading_metric, _), item in latest.items() if reading_metric == metric), key=lambda item: item[1].station_id
-        )
-        ranked.sort(key=lambda item: item[0], reverse=True)
-        return [reading for _, reading in ranked[:limit]], sorted(metrics)
+            metric = "rain_10min" if "rain_10min" in metrics else max(latest.values(), key=lambda item: item[:3])[3].metric
+        ranked = sorted((v for (kind, _), v in latest.items() if kind == metric), key=lambda v: v[3].station_id)
+        ranked.sort(key=lambda v: v[:2], reverse=True)
+        return [sample[3] for sample in ranked[:limit]], sorted(metrics)
 
     _UNPARSEABLE = datetime.min.replace(tzinfo=UTC)
 
@@ -695,6 +723,8 @@ class AlertStore:
         level: int | None = None,
         drill: bool | None = None,
         limit: int = 50,
+        after: str | None = None,
+        warning_id: str | None = None,
     ) -> list[dict[str, Any]]:
         capped = max(1, min(int(limit), 200))
         rows = [self._rows[aid] for aid in self._order if aid in self._rows]
@@ -706,8 +736,22 @@ class AlertStore:
             rows = [row for row in rows if row["level"] == int(level)]
         if drill is not None:
             rows = [row for row in rows if row["drill"] is bool(drill)]
-        rows.sort(key=lambda row: (row["level"], row["created_at"]), reverse=False)
+        if warning_id:
+            rows = [row for row in rows if row["warning_id"] == warning_id]
+
+        def cursor(row: dict[str, Any]) -> tuple[int, datetime, str]:
+            return -row["level"], row["created_at"], row["alert_id"]
+
+        if after:
+            anchor = self._rows.get(after)
+            if not anchor:
+                return []
+            rows = [row for row in rows if cursor(row) < cursor(anchor)]
+        rows.sort(key=cursor, reverse=True)
         return [self._public(row) for row in rows[:capped]]
+
+    def open_rows(self) -> list[dict[str, Any]]:
+        return [row for row in self._rows.values() if row["status"] in OPEN_STATUSES]
 
     async def urgent_alert_counts(self, *, as_of: datetime) -> tuple[int, int]:
         rows = self.urgent_rows(as_of)
@@ -1232,14 +1276,32 @@ class PlatformStore:
     async def get_alert(self, alert_id: str) -> dict[str, Any] | None:
         return await self.alerts.get_alert(alert_id)
 
+    def _alert_source(self, row: dict[str, Any], warning: WarningRecord | None) -> OverviewSource:
+        chain = self.get_chain(warning.trace_id) if warning else None
+        if chain and warning and chain.get("event_id") != warning.event_id:
+            chain = None
+        return chain_source(chain, drill=row["drill"])
+
     async def list_alerts(self, **kwargs: Any) -> list[dict[str, Any]]:
         # 与持久化模式的 LEFT JOIN 一致。广播到达时可能还没有预警，查询时再取最新标题。
         rows = await self.alerts.list_alerts(**kwargs)
         for row in rows:
             warning = self.warnings.get(row["warning_id"])
+            row["source"] = self._alert_source(row, warning)
             row["title"] = warning.title_zh if warning else ""
             row["hazard_type"] = warning.hazard_type if warning else ""
         return rows
+
+    async def open_alert_counts(self, *, as_of: datetime) -> dict[str, dict[str, int]]:
+        result: dict[str, dict[str, int]] = {"open_counts": {}, "urgent_counts": {}}
+        for row in self.alerts.open_rows():
+            source = self._alert_source(row, self.warnings.get(row["warning_id"]))
+            counts = result["open_counts"]
+            counts[source] = counts.get(source, 0) + 1
+            if row["status"] in ACTIONABLE_STATUSES and row["level"] <= 2 and (row["snooze_until"] is None or row["snooze_until"] <= as_of):
+                counts = result["urgent_counts"]
+                counts[source] = counts.get(source, 0) + 1
+        return result
 
     async def urgent_alert_counts(self, *, as_of: datetime) -> tuple[int, int]:
         return await self.alerts.urgent_alert_counts(as_of=as_of)
@@ -1248,10 +1310,6 @@ class PlatformStore:
         ordered = sorted(self.alerts.urgent_rows(as_of), key=lambda row: (row["created_at"], row["alert_id"]), reverse=True)
         for row in ordered:
             warning = self.warnings.get(row["warning_id"])
-            chain = self.get_chain(warning.trace_id) if warning else None
-            if chain and warning and chain.get("event_id") != warning.event_id:
-                chain = None
-            notes = (chain or {}).get("stage_notes") or {}
             yield {
                 "warning_id": row["warning_id"],
                 "title": warning.title_zh if warning else "",
@@ -1259,11 +1317,7 @@ class PlatformStore:
                 "level": row["level"],
                 "status": row["status"],
                 "created_at": row["created_at"],
-                "source": overview_source(
-                    (chain or {}).get("risk"),
-                    drill=row["drill"] or bool(notes.get("data.drill")),
-                    replay=bool(notes.get("data.replay")),
-                ),
+                "source": self._alert_source(row, warning),
             }
 
     async def overview_chains(self, traces: list[str]) -> dict[tuple[str, str], dict[str, Any]]:
@@ -1351,6 +1405,19 @@ class PlatformStore:
         if result.warning is not None:
             await self.warnings.put(result.warning)
 
+    async def overview_warnings(self, region_code: str | None, limit: int) -> list[WarningRecord]:
+        def priority(record: WarningRecord) -> tuple[bool, datetime, str]:
+            chain = self._chain_index.get(record.trace_id)
+            risk = chain.verdict.as_payload() if chain and chain.event_id == record.event_id and chain.verdict else None
+            source = chain_source(
+                {"risk": risk, "stage_notes": chain.stage_notes if chain else {}}, drill=self.alerts.is_drill(record.warning_id)
+            )
+            active = source == "field" and bool(record.released_at) and not record.revoked_at
+            return active, _to_utc_moment(record.released_at or record.generated_at) or datetime.min.replace(tzinfo=UTC), record.warning_id
+
+        records = self.warnings.list(limit=self.warnings.size, region_code=region_code)
+        return sorted(records, key=priority, reverse=True)[:limit]
+
     async def recent_risks(self, *, region_code: str | None, limit: int) -> list[dict[str, Any]]:
         scopes: dict[str, list[dict[str, Any]]] = {"field": [], "drill": [], "unverified": []}
         for chain in reversed(self.chains.snapshot()):
@@ -1375,6 +1442,9 @@ class PlatformStore:
             if all(len(scope) == limit for scope in scopes.values()):
                 break
         return [row for scope in scopes.values() for row in scope]
+
+    async def warning_regions(self) -> list[str]:
+        return sorted({code for warning in self.warnings.list(limit=self.warnings.size) for code in warning.region_codes})
 
     async def search_warnings(self, filters: WarningFilter, *, limit: int, offset: int) -> tuple[list[WarningRecord], int]:
         term = filters.search.lower()
@@ -1415,6 +1485,18 @@ class PlatformStore:
 
 
 class TelemetryPort(Protocol):
+    async def history(
+        self,
+        *,
+        station_id: str | None,
+        metric: str | None,
+        region_code: str | None,
+        since: datetime | None,
+        until: datetime | None,
+        limit: int,
+        field_only: bool,
+    ) -> list[TelemetryReading]: ...
+
     async def add(self, readings: Iterable[TelemetryReading]) -> int: ...
 
     def query(
@@ -1496,11 +1578,15 @@ class StoreProtocol(Protocol):
 
     async def record_chain(self, result: ChainResult) -> None: ...
 
+    async def overview_warnings(self, region_code: str | None, limit: int) -> list[WarningRecord]: ...
+
     async def recent_risks(self, *, region_code: str | None, limit: int) -> list[dict[str, Any]]: ...
 
     def overview_urgent_alerts(self, as_of: datetime) -> AsyncGenerator[dict[str, Any], None]: ...
 
     async def overview_chains(self, traces: list[str]) -> dict[tuple[str, str], dict[str, Any]]: ...
+
+    async def warning_regions(self) -> list[str]: ...
 
     async def search_warnings(self, filters: WarningFilter, *, limit: int, offset: int) -> tuple[list[WarningRecord], int]: ...
 
@@ -1879,7 +1965,11 @@ class SupportsAlerts(Protocol):
         level: int | None = None,
         drill: bool | None = None,
         limit: int = 50,
+        after: str | None = None,
+        warning_id: str | None = None,
     ) -> list[dict[str, Any]]: ...
+
+    async def open_alert_counts(self, *, as_of: datetime) -> dict[str, dict[str, int]]: ...
 
     async def urgent_alert_counts(self, *, as_of: datetime) -> tuple[int, int]: ...
 

@@ -17,6 +17,7 @@ import json
 import os
 import sqlite3
 import threading
+import time
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
@@ -53,6 +54,7 @@ class RunStore:
     def __init__(self, path: Path | None = None) -> None:
         self._path = Path(path) if path else default_path()
         self._path.parent.mkdir(parents=True, exist_ok=True)
+        self._owner = uuid.uuid4().hex
         self._lock = threading.Lock()
         self._conn = sqlite3.connect(str(self._path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
@@ -82,6 +84,11 @@ class RunStore:
                     at TEXT NOT NULL,
                     event_json TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS run_leases (
+                    run_id TEXT PRIMARY KEY REFERENCES runs(run_id),
+                    owner TEXT NOT NULL,
+                    expires_at REAL NOT NULL
+                );
                 CREATE INDEX IF NOT EXISTS idx_run_events_run ON run_events(run_id, id);
                 """
             )
@@ -91,7 +98,7 @@ class RunStore:
     def create(self, *, request: dict, hazard_type: str = "", region: str = "", user_request: str = "", run_id: str | None = None) -> dict:
         run_id = run_id or f"run_{uuid.uuid4().hex[:16]}"
         now = _now()
-        with self._lock:
+        with self._lock, self._conn:
             self._conn.execute(
                 """
                 INSERT INTO runs (run_id, status, hazard_type, region, user_request, request_json, created_at, updated_at)
@@ -99,18 +106,29 @@ class RunStore:
                 """,
                 (run_id, PENDING, hazard_type, region, user_request, json.dumps(request, ensure_ascii=False), now, now),
             )
-            self._conn.commit()
+            self._conn.execute("INSERT INTO run_leases VALUES (?, ?, ?)", (run_id, self._owner, time.time() + 90))
         return self.get(run_id) or {}
+
+    def heartbeat(self, run_id: str) -> bool:
+        with self._lock, self._conn:
+            updated = self._conn.execute(
+                "UPDATE run_leases SET expires_at=? WHERE run_id=? AND owner=?",
+                (time.time() + 90, run_id, self._owner),
+            )
+            return updated.rowcount == 1
 
     def _update(self, run_id: str, **fields: Any) -> None:
         if not fields:
             return
         fields["updated_at"] = _now()
         assignments = ", ".join(f"{key} = ?" for key in fields)
-        values = [*fields.values(), run_id]
-        with self._lock:
-            self._conn.execute(f"UPDATE runs SET {assignments} WHERE run_id = ?", values)
-            self._conn.commit()
+        with self._lock, self._conn:
+            updated = self._conn.execute(
+                f"UPDATE runs SET {assignments} WHERE run_id=? AND EXISTS (SELECT 1 FROM run_leases WHERE run_id=runs.run_id AND owner=?)",
+                [*fields.values(), run_id, self._owner],
+            )
+            if updated.rowcount and fields.get("status") in _TERMINAL:
+                self._conn.execute("DELETE FROM run_leases WHERE run_id=?", (run_id,))
 
     def set_status(self, run_id: str, status: str, *, task_status: str | None = None, error: str | None = None) -> None:
         fields: dict[str, Any] = {"status": status}
@@ -131,8 +149,9 @@ class RunStore:
             partial = json.loads(row["partial_json"]) if row and row["partial_json"] else {}
             partial[agent] = deliverable
             self._conn.execute(
-                "UPDATE runs SET partial_json = ?, updated_at = ? WHERE run_id = ?",
-                (json.dumps(partial, ensure_ascii=False), _now(), run_id),
+                "UPDATE runs SET partial_json = ?, updated_at = ? WHERE run_id = ? AND EXISTS "
+                "(SELECT 1 FROM run_leases WHERE run_id=runs.run_id AND owner=?)",
+                (json.dumps(partial, ensure_ascii=False), _now(), run_id, self._owner),
             )
             self._conn.commit()
 
@@ -147,8 +166,9 @@ class RunStore:
     def append_event(self, run_id: str, event: dict) -> None:
         with self._lock:
             self._conn.execute(
-                "INSERT INTO run_events (run_id, at, event_json) VALUES (?, ?, ?)",
-                (run_id, _now(), json.dumps(event, ensure_ascii=False)),
+                "INSERT INTO run_events (run_id, at, event_json) SELECT ?,?,? WHERE EXISTS "
+                "(SELECT 1 FROM run_leases WHERE run_id=? AND owner=?)",
+                (run_id, _now(), json.dumps(event, ensure_ascii=False), run_id, self._owner),
             )
             self._conn.commit()
 
@@ -189,14 +209,15 @@ class RunStore:
         return out
 
     def mark_interrupted(self) -> int:
-        """进程重启后，仍处于 pending/running 的任务如实标记为失败（中断）。"""
+        """Only reap missing/expired owners. Fence late writes in the same transaction."""
         now = _now()
-        with self._lock:
+        with self._lock, self._conn:
             cursor = self._conn.execute(
-                "UPDATE runs SET status = ?, error = ?, finished_at = ?, updated_at = ? WHERE status IN (?, ?)",
-                (FAILED, "任务在进程重启时中断；已完成 Agent 的交付物仍保留在 deliverables 里", now, now, PENDING, RUNNING),
+                "UPDATE runs SET status=?, error=?, finished_at=?, updated_at=? WHERE status IN (?, ?) "
+                "AND NOT EXISTS (SELECT 1 FROM run_leases WHERE run_id=runs.run_id AND expires_at>?)",
+                (FAILED, "执行进程中断，已完成的交付物仍保留", now, now, PENDING, RUNNING, time.time()),
             )
-            self._conn.commit()
+            self._conn.execute("DELETE FROM run_leases WHERE run_id IN (SELECT run_id FROM runs WHERE status=?)", (FAILED,))
             return cursor.rowcount or 0
 
     @staticmethod
@@ -230,6 +251,8 @@ class RunStore:
 
     def close(self) -> None:
         with self._lock:
+            self._conn.execute("DELETE FROM run_leases WHERE owner=?", (self._owner,))
+            self._conn.commit()
             self._conn.close()
 
 

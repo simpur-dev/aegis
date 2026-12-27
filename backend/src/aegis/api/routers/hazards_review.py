@@ -20,7 +20,7 @@ from aegis.api.assistant_api import OperatorHeader, _identity, _require_strong_i
 from aegis.api.deps import OperatorKeyHeader, get_container
 from aegis.container import PlatformContainer
 from aegis.services.review import get_review_store
-from aegis.services.review.store import ReviewConflict
+from aegis.services.review.store import ReviewConflict, ReviewPublished
 
 
 class AdviceItemIn(BaseModel):
@@ -31,7 +31,7 @@ class AdviceItemIn(BaseModel):
 
 
 class ReviewActionIn(BaseModel):
-    action: str = Field(pattern="^(approve|modify|reject|regenerate|publish|request_more_evidence)$")
+    action: str = Field(pattern="^(approve|modify|reject|regenerate|publish|request_more_evidence|revise)$")
     reviewer: str = Field(min_length=1, max_length=64)
     advice: list[AdviceItemIn] | None = None
     note: str = Field(default="", max_length=600)
@@ -90,6 +90,10 @@ def build_router() -> APIRouter:
                 note=payload.note,
                 expected_revision=payload.expected_revision,
             )
+        except ReviewPublished as exc:
+            raise HTTPException(
+                status_code=409, detail={"code": "E_REVIEW_PUBLISHED", "message": "此审核单已发布，原始记录只读。请新建修订稿后送审。"}
+            ) from exc
         except ReviewConflict as exc:
             raise HTTPException(status_code=409, detail={"code": "E_REVIEW_CHANGED", "message": "审核单已更新，请重新打开核对。"}) from exc
         if item and payload.action == "publish" and item["history"][-1]["action"] == "publish_rejected":

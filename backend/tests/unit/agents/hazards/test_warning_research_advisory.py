@@ -7,7 +7,7 @@ import pytest
 from aegis.agents.hazards.response_kb import search_knowledge
 from aegis.agents.hazards.warning_agent.main import run_warning_agent
 from aegis.agents.hazards.warning_agent.research_advisory import build_research_advisory
-from aegis.services.review.store import DRAFT, PENDING, PUBLISHED, REVIEWED, ReviewStore
+from aegis.services.review.store import DRAFT, PENDING, PUBLISHED, REVIEWED, ReviewConflict, ReviewPublished, ReviewStore
 
 HAZARDS = ("landslide", "rockfall", "debris_flow", "avalanche", "lake_outburst")
 
@@ -289,6 +289,16 @@ class TestReviewStore:
         assert reviewed["status"] == REVIEWED
         published = store.act(item["review_id"], action="publish", reviewer="reviewer-a")
         assert published["status"] == PUBLISHED
+        for action in ("reject", "regenerate", "approve", "publish", "request_more_evidence", "modify"):
+            with pytest.raises(ReviewPublished):
+                store.act(item["review_id"], action=action, reviewer="reviewer-b")
+        with pytest.raises(ReviewConflict):
+            store.act(item["review_id"], action="reject", reviewer="reviewer-b", expected_revision=1)
+        revision = store.act(item["review_id"], action="revise", reviewer="reviewer-b")
+        assert revision["revision_of"] == item["review_id"]
+        assert revision["status"] == DRAFT and not revision["published_at"] and not revision["reviewed_at"]
+        assert store.act(item["review_id"], action="revise", reviewer="reviewer-b") == revision
+        assert store.get(item["review_id"]) == published
 
     def test_draft_cannot_publish(self) -> None:
         store = ReviewStore()

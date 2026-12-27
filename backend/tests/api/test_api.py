@@ -303,7 +303,7 @@ class TestDrillEndpoint:
 
     async def test_normal_drill_does_not_alert(self, client: httpx.AsyncClient, container: PlatformContainer) -> None:
         container.simulator.scenario = "normal"
-        field_readings = [row.model_copy(update={"source": "test-observed"}) for row in surge_readings()]
+        field_readings = [row.model_copy(update={"source": "mqtt"}) for row in surge_readings()]
         await container.store.telemetry.add(field_readings)
         response = await client.post("/api/v1/drill/run", json={"scenario": "normal", "ticks": 1})
         assert response.status_code == 200
@@ -337,6 +337,8 @@ class TestWarningAndTaskEndpoints:
         assert detail.status_code == 200
         assert detail.json()["warning_id"] == warning_id
         assert detail.json()["channels"]
+        first = (await client.get("/api/v1/warnings?limit=1&include_regions=true")).raise_for_status().json()
+        assert first["regions"] == sorted({code for row in listing["items"] for code in row["region_codes"]})
 
     async def test_warning_filter_by_region(self, client: httpx.AsyncClient, container: PlatformContainer) -> None:
         """过滤要有正反两判：旧写法只有一句 `all(...)`，端点返回空列表时照样绿。"""

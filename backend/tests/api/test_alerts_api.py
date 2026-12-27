@@ -181,3 +181,32 @@ async def test_不存在的告警_404_终态_409(container: PlatformContainer) -
     assert closed.status_code == 409
     assert closed.json()["detail"]["code"] == "E_ALERT_STATE_CONFLICT"
     assert closed.json()["detail"]["status"] == "closed"
+
+
+def test_alert_title_survives_one_shot_record_keys() -> None:
+    from aegis.persistence.alerts import alert_from_row
+
+    class Record(dict):
+        def keys(self):
+            return iter(self)
+
+    row = Record(
+        alert_id="alt_123",
+        warning_id="wrn_123",
+        level=1,
+        region_code="540121",
+        status="raised",
+        ack_by=None,
+        ack_at=None,
+        assigned_to=None,
+        snooze_until=None,
+        escalated_at=None,
+        drill=True,
+        created_at=None,
+        title_zh="演练告警",
+        hazard_type="debris_flow",
+        risk=None,
+        replay=False,
+    )
+    result = alert_from_row(row, with_warning=True)
+    assert (result["source"], result["title"], result["hazard_type"]) == ("drill", "演练告警", "debris_flow")

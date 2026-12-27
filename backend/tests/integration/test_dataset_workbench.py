@@ -29,7 +29,7 @@ pytestmark = pytest.mark.skipif(not DSN, reason="AEGIS_TEST_DATASET_PG_DSN requi
 
 
 class LiveReadings(DataSource):
-    name = "verified_live_source"
+    name = "mqtt"  # exercise the registered MQTT path with the isolated test fixture
 
     async def collect(self) -> list[TelemetryReading]:
         simulator = HazardScenarioSimulator(scenario="surge", seed=42)
@@ -182,6 +182,9 @@ async def test_real_storage_tasks_and_five_stage_evidence(tmp_path, monkeypatch)
             links = (await client.get(f"{prefix}/lineage", params={"warning_id": warning})).raise_for_status().json()["items"]
             assert links and all(item["trace_id"] == trace for item in links)
             batch_id = live[0]["batch_id"]
+            stage = ctn.ingest.round_detail(batch_id).stages[-1]
+            assert stage.key == "live_chain" and stage.status == "ok"
+            assert stage.result_samples[0]["trace_id"] == trace
             for _ in range(25):
                 if await ctn.datasets.telemetry_history(1, batch_id=batch_id):
                     break

@@ -51,7 +51,7 @@ def _reading(
         observed_at=observed_at,
         ingested_at=ingested_at,
         quality_flag=quality_flag,
-        source="test-observed",
+        source="mqtt",
     )
 
 
@@ -89,6 +89,25 @@ async def test_monitor_history_applies_field_scope_before_limit(client: httpx.As
     assert [item["value"] for item in live["items"]] == [0]
     all_sources = (await client.get("/api/v1/telemetry")).raise_for_status().json()
     assert all_sources["count"] == 3
+
+
+async def test_field_history_ignores_unknowns_and_orders_before_slicing(client: httpx.AsyncClient, container: PlatformContainer) -> None:
+    latest = _reading("sensor", "2026-01-01T03:00:00Z", 999, quality_flag="missing")
+    rows = [
+        latest,
+        _reading("sensor", "2026-01-01T10:00:00+08:00", 0),
+        _reading("sensor", "2026-01-01T01:00:00Z", 7, quality_flag="suspect"),
+        _reading("sensor", "2026-01-01T00:00:00Z", 8, quality_flag="drift"),
+        *[latest.model_copy(update={"source": name}) for name in ("", "unknown", "mqtt-test", "demo", "mock", "replay:precip")],
+    ]
+    await container.store.telemetry.add(rows)
+    endpoint = "/api/v1/telemetry?field_only=true&limit="
+    page = (await client.get(endpoint + "2")).raise_for_status().json()
+    assert page["truncated"] and [row["value"] for row in page["items"]] == [0, None]
+    full = (await client.get(endpoint + "50")).raise_for_status().json()
+    assert [row["quality_flag"] for row in full["items"]] == ["drift", "suspect", "ok", "missing"]
+    assert [row["value"] for row in full["items"]] == [8, 7, 0, None]
+    assert latest.value == 999
 
 
 async def test_overview_uses_observed_and_ingested_order_and_keeps_station_catalog(
@@ -162,6 +181,14 @@ async def test_overview_counts_uncapped_actionable_alerts(client: httpx.AsyncCli
         )
     rows = await container.alerts.list_alerts(limit=200)
     assert len(rows) == 200
+    first = (await client.get("/api/v1/alerts?limit=200")).raise_for_status().json()
+    assert first["total"] == 205
+    assert first["urgent_counts"] == {"drill": 103, "unverified": 102}
+    second = (await client.get("/api/v1/alerts", params={"limit": 200, "after": first["next_after"]})).raise_for_status().json()
+    assert second["count"] == 5 and not second["next_after"]
+    assert len({row["alert_id"] for row in [*first["items"], *second["items"]]}) == 205
+    exact = (await client.get("/api/v1/alerts", params={"warning_id": second["items"][0]["warning_id"]})).raise_for_status().json()
+    assert exact["items"] == second["items"][:1]
     ack_row, snooze_row = rows[0], rows[1]
     await container.alerts.ack(ack_row["alert_id"], "duty")
     await container.alerts.snooze(snooze_row["alert_id"], 15)
@@ -249,8 +276,13 @@ async def test_overview_mixed_sources_and_exact_warning(
             assert [item["source"] for item in group_data["items"]] == [group]
     field_id = "wrn_0000000000000000"
     assert [row["id"] for row in snapshot["map"]["data"]["features"] if row["kind"] == "warning"] == [field_id]
-    for n in range(12):
-        await container.store.warnings.put(warning.model_copy(update={"warning_id": f"other-{n}"}))
+    for n in range(201):
+        other = f"other-{n:04d}"
+        await container.store.warnings.put(warning.model_copy(update={"warning_id": other}))
+        await container.alerts.raise_from_broadcast({"warning_id": other, "drill": True, "risk_level": 1, "regions": ["540121"]})
+        if n >= 198:
+            boundary = (await client.get("/api/v1/overview")).raise_for_status().json()
+            assert boundary["map"]["data"]["warnings"]["data"]["items"][0]["warning_id"] == field_id
     default = (await client.get("/api/v1/overview")).raise_for_status().json()
     assert default["map"]["data"]["warnings"]["data"]["items"][0]["warning_id"] == field_id
     old_id = "wrn_0000000000000001"
@@ -356,7 +388,7 @@ async def test_overview_caps_large_rows_and_preserves_exact_delivery_totals(
         await container.store.telemetry.add(
             [
                 _reading(station_id, "2026-01-02T01:01:00Z", 7, region_code=region_code, metric="m" * 64).model_copy(
-                    update={"source": long_text, "unit": long_text}
+                    update={"source": "weather_api", "unit": long_text}
                 )
             ]
         )

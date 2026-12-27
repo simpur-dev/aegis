@@ -69,7 +69,7 @@ _TARGET_ID_RE = re.compile(
 )
 _ID_PREFIX_RE = re.compile(r"\b(?:wrn|trc|evt|stu|act|wfi|sug)_", re.ASCII | re.IGNORECASE)
 _HELP_RE = re.compile(r"(?:你好[呀啊]?|您好|嗨|hi|hello|帮助|(?:你|助手)?(?:能|可以|会)(?:做|干|帮我做)什么|你是谁)[？?!！。~～\s]*", re.I)
-_LIST_DEFAULTS = {"warning.list": 10, "task.list": 20, "station.list": 20, "chain.list": 8}
+_LIST_DEFAULTS = {"warning.pending": 5, "warning.list": 10, "task.list": 20, "station.list": 20, "chain.list": 8}
 _LIMIT_RE = re.compile(rf"(?<![\d第])({_NUMBER})\s*[个条座项份]")
 _ORDINAL_RE = re.compile(rf"第\s*({_NUMBER})\s*[个条项份]")
 _REGION_ANSWER_RE = re.compile(r"(?:那|再查|换成|换到|看看)?\s*(?:区划码?|区域码)?\s*[:：]?\s*(\d{6})\s*(?:呢|的呢|怎么样)?[？?。]?")
@@ -369,7 +369,7 @@ def resolve_followup(
         related = listing
         refs = listing["primary"]
     if not refs:
-        if ordinal and previous_action in ("warning.list", "chain.list", "task.list"):
+        if ordinal and previous_action in ("warning.list", "warning.pending", "chain.list", "task.list"):
             return text, "当前范围没有可引用的记录，请重新查询或直接发送编号。"
         return (text, "请先查询预警、链路或任务列表，再指定序号。") if ordinal else (text, "")
     if not ordinal and not _COREF_RE.search(text):
@@ -436,7 +436,7 @@ class IntentClassifier:
         if _NEGATED_RE.search(body) and not (_READ_PREFIX_RE.search(body) or _QUESTION_RE.search(body)):
             return Intent(action=None, note="没有执行操作。如需取消已有提案，请在对应卡片选择「取消提案」。")
         matched = self._match(body)
-        if matched == "warning.list" and re.search(r"待确认|未确认|待接手", body):
+        if matched == "warning.pending" and self._registry.get(matched) is None:
             return Intent(action=None, note="请打开「在案告警」查看待确认告警，或从态势总览的「红橙告警待确认」进入处置。")
         if matched is None:
             return Intent(action=None, confidence=0.0, decided_by="none", note="未能识别意图")
@@ -507,6 +507,8 @@ class IntentClassifier:
             }.get(match.group())
             if action:
                 return action
+        if re.search(r"待确认|未确认|待接手|未接手", text) and re.search(r"告警|预警", text):
+            return "warning.pending"
         if any(keyword in text for keyword in _PLAN_KEYWORDS) and re.search(r"这条|这个|该预警|该告警|这起", text):
             return "plan.ask"
         if re.search(r"(?:解释|解读|分析|依据|为什么|原因|怎么定的)", text):
@@ -662,6 +664,18 @@ class IntentClassifier:
             args, problem = research_args(action, text)
             if problem:
                 return Intent(action=None, note=problem)
+        if action == "warning.pending":
+            sources = {"现场": "field", "演练": "drill", "回放": "replay", "来源待核实": "unverified"}
+            requested = {key for name, key in sources.items() if name in text}
+            if len(requested) > 1 or re.search(r"(排除|不含|去掉|不要|非)(?:现场|演练|回放)", text):
+                return Intent(action=None, note="请查询单一来源，例如「现场待确认告警」，或直接查询全部待确认告警。")
+            if requested:
+                args["source"] = requested.pop()
+            levels = _levels(re.sub(r"红橙色?", "", text))
+            if levels - {1, 2}:
+                return Intent(action=None, note="待确认台账仅统计红色和橙色告警。其他等级可用「查询预警」查看。")
+            if len(levels) == 1:
+                args["risk_level"] = levels.pop()
         if action == "warning.list":
             levels = _levels(text)
             if len(levels) > 1 or re.search(r"[红橙黄蓝][红橙黄蓝]", text):

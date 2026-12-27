@@ -7,13 +7,15 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Mapping
+from contextlib import aclosing
 from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from aegis.domain.enums import HAZARD_CN, HazardType
-from aegis.domain.messages import StandardizedTaskUnit, WarningRecord
+from aegis.domain.messages import StandardizedTaskUnit, WarningRecord, utc_now
 from aegis.domain.operator import OperatorRole
+from aegis.domain.overview_source import OVERVIEW_SOURCES, OverviewSource, chain_source
 from aegis.services.assistant.base import (
     Action,
     ActionContext,
@@ -26,7 +28,7 @@ from aegis.services.assistant.base import (
 )
 from aegis.services.assistant.narrate import evidence_brief, narrate_chain, narrate_plan, narrate_warning, trim_metrics
 from aegis.services.response.task_parser import PLAYBOOKS
-from aegis.storage.store import WarningFilter
+from aegis.storage.store import StoreProtocol, WarningFilter
 
 _WARNING_ID = r"^wrn_[0-9a-f]{6,24}$"
 _TRACE_ID = r"^trc_[0-9a-f]{16}$"
@@ -131,28 +133,8 @@ class PlanAskParams(BaseModel):
     region_code: str | None = Field(default=None, pattern=_REGION)
 
 
-def _scope(chain: dict[str, Any] | None) -> str:
-    """与总览一致，不能把缺少来源的历史预警或演练当作正在发生的现场事件。"""
-    if not chain:
-        return "unverified"
-    risk = chain.get("risk") or {}
-    provenance = risk.get("data_provenance") or {}
-    notes = chain.get("stage_notes") or {}
-    if notes.get("data.replay"):
-        return "replay"
-    if (
-        chain.get("drill")
-        or notes.get("data.drill")
-        or provenance.get("is_mock")
-        or provenance.get("data_kind") in {"mock", "demo"}
-        or str(risk.get("assessed_by", "")).startswith("assess.mock")
-    ):
-        return "drill"
-    return "field" if provenance.get("data_kind") in {"observed", "derived", "reported"} else "unverified"
-
-
 def _context_label(chain: dict[str, Any] | None) -> str:
-    return {"drill": "演练记录", "field": "现场记录", "replay": "历史回放", "unverified": "来源待核实"}[_scope(chain)]
+    return {"drill": "演练记录", "field": "现场记录", "replay": "历史回放", "unverified": "来源待核实"}[chain_source(chain)]
 
 
 async def _attach_scope(store: Any, items: list[dict[str, Any]]) -> None:
@@ -172,7 +154,7 @@ async def _attach_scope(store: Any, items: list[dict[str, Any]]) -> None:
             chain = store.get_chain(event_id)
         if chain and item.get("trace_id") and chain.get("trace_id") != item["trace_id"]:
             chain = None
-        item["scope"] = _scope(chain)
+        item["scope"] = chain_source(chain)
 
 
 def _listed(items: list[dict[str, Any]], name: str, total: int | None = None) -> ActionResult:
@@ -187,6 +169,74 @@ def _listed(items: list[dict[str, Any]], name: str, total: int | None = None) ->
     if drills:
         title += f"，其中 {drills} {name[0]}为演练记录"
     return ActionResult(data=data, summary=title + "。")
+
+
+class PendingParams(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    limit: int = Field(default=5, ge=1, le=50)
+    region_code: str | None = Field(default=None, pattern=_REGION)
+    source: OverviewSource | None = None
+    risk_level: Literal[1, 2] | None = None
+
+
+class PendingWarnings(Action):
+    """复用总览的有序台账流。全量统计，只把匹配的前 N 条带入会话。"""
+
+    spec = ActionSpec(
+        name="warning.pending",
+        title="待确认告警",
+        domain=ActionDomain.WARNING,
+        required_role=OperatorRole.DUTY,
+        params=PendingParams,
+        example="有哪些待确认的红橙告警",
+    )
+
+    def __init__(self, store: StoreProtocol) -> None:
+        self._store = store
+
+    async def execute(self, targets: ResolvedTargets, params: BaseModel, ctx: ActionContext) -> ActionResult:
+        assert isinstance(params, PendingParams)
+        as_of = utc_now()
+        counts = dict.fromkeys(OVERVIEW_SOURCES, 0)
+        items: list[dict[str, Any]] = []
+        async with aclosing(self._store.overview_urgent_alerts(as_of)) as rows:
+            async for row in rows:
+                if params.region_code and row["region_code"] != params.region_code:
+                    continue
+                if params.risk_level and row["level"] != params.risk_level:
+                    continue
+                source = row["source"]
+                if params.source and source != params.source:
+                    continue
+                counts[source] += 1
+                if len(items) < params.limit:
+                    items.append(
+                        {
+                            "warning_id": row["warning_id"],
+                            "title_zh": (row["title"] or "区域预警")[:144],
+                            "region_code": row["region_code"],
+                            "risk_level": row["level"],
+                            "created_at": row["created_at"].isoformat(),
+                            "status": row["status"],
+                            "scope": source,
+                        }
+                    )
+        total = sum(counts.values())
+        labels = {"field": "现场", "drill": "演练", "replay": "回放", "unverified": "来源待核实"}
+        breakdown = "、".join(
+            f"{labels[key]} {count} 条"
+            for key, count in counts.items()
+            if (key == params.source if params.source else count or key in ("field", "drill"))
+        )
+        levels = {1: "红色", 2: "橙色"}.get(params.risk_level or 0, "红橙")
+        summary = f"{params.region_code or '全平台'}待确认{levels}告警共 {total} 条，{breakdown}。"
+        if len(items) < total:
+            summary += f"下方显示最近 {len(items)} 条。"
+        return ActionResult(
+            data={"as_of": as_of.isoformat(), "items": items, "count": len(items), "total": total, "source_counts": counts},
+            summary=summary,
+        )
 
 
 class WarningList(Action):
@@ -312,7 +362,7 @@ class WarningExplain(Action):
                 "warning_id": params.warning_id,
                 **evidence_brief(_context_label(chain), chain, dumped),
                 "trace_id": trace_id,
-                "scope": _scope(chain),
+                "scope": chain_source(chain),
                 "found": True,
                 "hazard_type": str(dumped.get("hazard_type") or ""),
                 "region_codes": regions,
@@ -414,7 +464,7 @@ class ChainList(Action):
         summary = [
             {
                 **{key: row.get(key) for key in ("trace_id", "event_id", "ok", "acted", "warning_id", "finished_at", "degradations")},
-                "scope": _scope(row),
+                "scope": chain_source(row),
                 "risk": {key: (row.get("risk") or {}).get(key) for key in ("hazard_type", "region_code", "risk_level")},
             }
             for row in items
@@ -453,7 +503,7 @@ class ChainExplain(Action):
                 "trace_id": chain.get("trace_id") or wanted,
                 "event_id": chain.get("event_id"),
                 "warning_id": chain.get("warning_id"),
-                "scope": _scope(chain),
+                "scope": chain_source(chain),
                 "hazard_type": risk.get("hazard_type"),
                 "region_code": risk.get("region_code"),
                 "found": True,
