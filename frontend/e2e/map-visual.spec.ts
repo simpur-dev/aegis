@@ -438,8 +438,23 @@ test('飞行途中降低渲染分辨率，停稳后恢复地形精度', async ({
   })
   await expect.poll(async () => (await quality()).error).toBe(2)
   const resting = await quality()
+  // 低帧率软件渲染下，click 的等待可能跨过整段飞行。记录真正画出的帧，
+  // 避免 Node 侧两次轮询都落在静止状态，也避免把丢失 viewer 当成缩小到 0。
+  await page.evaluate((scale) => {
+    const state = window as unknown as {
+      __aegisMap: { viewer: import('cesium').Viewer }
+      __aegisMovingFrame?: number
+    }
+    const viewer = state.__aegisMap.viewer
+    const stop = viewer.scene.postRender.addEventListener(() => {
+      if (viewer.resolutionScale > 0 && viewer.resolutionScale < scale && viewer.scene.globe.maximumScreenSpaceError > 2) {
+        state.__aegisMovingFrame = viewer.resolutionScale
+        stop()
+      }
+    })
+  }, resting.scale)
   await page.getByRole('button', { name: '吉隆案例', exact: true }).click()
-  await expect.poll(async () => (await quality()).scale).toBeLessThan(resting.scale)
+  await page.waitForFunction(() => Boolean((window as { __aegisMovingFrame?: number }).__aegisMovingFrame), undefined, { timeout: 12_000 })
   await expect.poll(quality, { timeout: 12_000 }).toEqual(resting)
 })
 

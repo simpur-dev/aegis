@@ -182,6 +182,7 @@ jobs:
           cache: npm
           cache-dependency-path: frontend/package-lock.json
       - run: npm ci
+      - run: node --test scripts/prepare-map-overlays.test.mjs
       # workflow 新目录的规范与格式只覆盖新目录与 WorkflowView.vue：全仓一次性格式化会把重构混进无关 diff。
       - run: npm run lint:workflow
       - run: npm run format:check:workflow
@@ -211,12 +212,32 @@ jobs:
       - run: npm ci
       # --with-deps 装的是 headless shell 需要的系统库；runner 上没有真 GPU，配置里刻意走 SwiftShader。
       - run: npx playwright install --with-deps chromium
+      # 吉隆同期与对照用例读取仓库的 ERA5、CHM_PRE 及 Python 处理回执。
+      # 使用本次任务的内存后端，禁止连到业务库、实时天气和外部投递。
+      - uses: astral-sh/setup-uv@v4
+        with:
+          enable-cache: true
+      - name: 安装案例接口依赖
+        working-directory: backend
+        run: uv sync --frozen --extra agents
       - name: 地图与关键交互
-        run: >-
-          npx playwright test
-          e2e/map-visual.spec.ts
-          e2e/receipt-review.spec.ts
-          e2e/navigation-motion.spec.ts
+        env:
+          AEGIS_ENV: test
+          AEGIS_API_TARGET: http://127.0.0.1:8137
+          AEGIS_STORE_BACKEND: memory
+          AEGIS_BUS_BACKEND: memory
+          AEGIS_SIMULATOR_ENABLED: "false"
+          AEGIS_AGENT_RUNTIME: mock
+          AEGIS_DELIVERY_MODE: mock
+          AEGIS_WEATHER_MAP_ENABLED: "false"
+        run: |
+          set -euo pipefail
+          (cd ../backend && exec .venv/bin/python -m uvicorn aegis.api.app:create_app --factory --host 127.0.0.1 --port 8137 --no-access-log) &
+          api_pid=$!
+          trap 'kill "$api_pid" 2>/dev/null || true' EXIT
+          curl -fsS --retry 30 --retry-connrefused --retry-delay 1 "$AEGIS_API_TARGET/healthz"
+          kill -0 "$api_pid"
+          npx playwright test e2e/map-visual.spec.ts e2e/receipt-review.spec.ts e2e/navigation-motion.spec.ts
       - name: 失败时留现场
         if: failure()
         uses: actions/upload-artifact@v4
