@@ -146,7 +146,8 @@ router.beforeEach((to) => {
   return true
 })
 
-router.afterEach((to) => {
+router.afterEach((to, _from, failure) => {
+  if (failure) return
   const title = to.name === 'monitor' && to.hash === '#drill' ? '处置演练' : (to.meta.title as string) ?? 'AEGIS'
   document.title = `${title} · AEGIS 山地灾害协同调控平台`
 })

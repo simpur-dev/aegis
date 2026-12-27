@@ -45,19 +45,34 @@ const runs = computed(() => Array.isArray(rows.value) ? rows.value.filter(isItem
         {{ review.label }} · {{ review.status }} ↗
       </RouterLink>
     </div>
-    <RouterLink v-if="!runs.length" :to="{ name: 'workflow', query: { mode: 'research' } }"
+    <RouterLink v-if="!runs.length" class="research-link" :to="{ name: 'workflow', query: { mode: 'research' } }"
       @click.exact="emit('navigate')">打开多智能体研究 →</RouterLink>
   </div>
 </template>
 
 <style scoped>
 .research-receipt, .run { display: grid; gap: 8px; min-width: 0; }
+.research-link {
+  display: inline-flex;
+  align-items: center;
+  justify-self: start;
+  min-height: 40px;
+  padding: 0 14px;
+  border-radius: var(--aeg-radius-md);
+  border: 1px solid var(--aeg-color-brand-line);
+  background: var(--aeg-color-brand-soft);
+}
+.research-receipt a {
+  text-decoration: none;
+  color: var(--aeg-color-overview-accent);
+}
+.research-receipt a:hover { text-decoration: underline; }
 .run {
   padding: 10px 12px;
   border: 1px solid var(--aeg-color-border-surface);
   border-radius: 12px;
-  background: var(--aeg-color-sunken);
+  background: var(--assistant-card-fill, var(--aeg-color-card));
 }
 .run a { display: flex; flex-wrap: wrap; gap: 4px 10px; justify-content: space-between; overflow-wrap: anywhere; }
-.run small { flex-basis: 100%; color: var(--aeg-color-text-muted); font-family: monospace; }
+.run small { flex-basis: 100%; color: var(--assistant-copy, var(--aeg-color-text-secondary)); font-family: monospace; }
 </style>

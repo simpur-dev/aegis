@@ -102,8 +102,8 @@ export function createRunStore(gateway: WorkflowGateway = workflowApi) {
       if (editorStore.mode.kind === 'version') return row?.version ?? null
       return row?.version ?? documentStore.publishedVersion
     })
-    const systemChain = computed(() =>
-      documentStore.document?.nodes.some((node) => node.type === 'chain_stage') ?? false,
+    const systemChain = computed(
+      () => documentStore.document?.nodes.some((node) => node.type === 'chain_stage') ?? false,
     )
 
     const previewStatus = computed<InstanceStatus | null>(() => {
@@ -254,7 +254,10 @@ export function createRunStore(gateway: WorkflowGateway = workflowApi) {
       return target
     }
 
-    async function startInstance(payload: Record<string, JsonValue> = {}, workflowId = startWorkflowId.value): Promise<boolean> {
+    async function startInstance(
+      payload: Record<string, JsonValue> = {},
+      workflowId = startWorkflowId.value,
+    ): Promise<boolean> {
       if (systemChain.value) {
         editorStore.setError(INTERNAL_CHAIN_MESSAGE)
         return false

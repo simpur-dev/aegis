@@ -134,6 +134,41 @@ describe('useAlerts', () => {
     noticeMocks.read.mockReset().mockResolvedValue({ notification: {} })
   })
 
+  it('首屏只加载 200 条，完整计数、编号直达与继续翻页互不重复', async () => {
+    const rows = Array.from({ length: 205 }, (_, i) => ledgerRow('wrn_' + i, 2, { source: 'field' }))
+    listMock.mockResolvedValueOnce({
+      items: rows.slice(0, 200), count: 200, total: 205, open_counts: { field: 205 },
+      urgent_counts: { field: 205 }, next_after: rows[199].alert_id,
+    }).mockResolvedValueOnce({ items: [rows[200]] })
+      .mockResolvedValueOnce({ items: rows.slice(200), next_after: null })
+    const alerts = await fresh()
+    alerts.refresh()
+    await vi.waitFor(() => expect(alerts.urgentCount.value).toBe(205))
+    expect(alerts.openCards.value).toHaveLength(200)
+    await alerts.ensureWarning('wrn_200')
+    expect(alerts.openCards.value).toHaveLength(201)
+    expect(alerts.urgentCount.value).toBe(205)
+    await alerts.loadMore()
+    expect(alerts.atListLimit.value).toBe(false)
+    expect(alerts.openCards.value).toHaveLength(205)
+    expect(alerts.badgeCount.value).toBe(205)
+    expect(alerts.urgentCounts.value.field).toBe(205)
+  })
+
+  it('本地标记失败恢复通知，其他终端已读后清除', async () => {
+    noticeMocks.seat.value = 'op-duty'
+    noticeMocks.list.mockResolvedValueOnce({ count: 1, items: [noticeRow(8)] })
+    noticeMocks.read.mockRejectedValueOnce(new Error('offline'))
+    const alerts = await fresh()
+    alerts.refresh()
+    await vi.waitFor(() => expect(alerts.notices.value).toHaveLength(1))
+    alerts.dismissNotice(8)
+    await vi.waitFor(() => expect(alerts.noticeError.value).toContain('失败'))
+    expect(alerts.notices.value).toHaveLength(1)
+    alerts.refresh()
+    await vi.waitFor(() => expect(alerts.notices.value).toHaveLength(0))
+  })
+
   it('没有新消息时，稍后提醒到期也按时间逐条恢复待确认计数', async () => {
     vi.useFakeTimers()
     try {

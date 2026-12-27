@@ -11,6 +11,7 @@ let lastOverviewNavigation: {
 </script>
 
 <script setup lang="ts">
+import { vGlide } from '@/utils/tabGlide'
 import {
   AimOutlined, AreaChartOutlined, ArrowRightOutlined, ClockCircleOutlined, DownOutlined,
   EnvironmentOutlined, ExpandOutlined, ReloadOutlined, UnorderedListOutlined,
@@ -447,7 +448,7 @@ onBeforeUnmount(() => {
             <DownOutlined class="overview-objects__toggle" aria-hidden="true" />
           </summary>
           <div class="overview-objects__bar">
-            <div class="overview-tabs" role="group" aria-label="地图对象类型">
+            <div v-glide class="overview-tabs" role="group" aria-label="地图对象类型">
               <button v-for="item in PANELS" :key="item.id" type="button" :aria-pressed="panel === item.id" @click="panel = item.id">
                 {{ item.label }}
               </button>

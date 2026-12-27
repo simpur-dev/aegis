@@ -54,6 +54,8 @@ let profileMarker: AMapCircleMarker | null = null
 let renderedRain: WeatherMapLayer['rain']
 let unmounted = false
 let paintTimer = 0
+let satelliteTimer = 0
+let paintFrame = 0
 let wheelFrame = 0
 let wheelDelta = 0
 
@@ -111,7 +113,8 @@ function scaleAtViewCenter(): MapScale | null {
 }
 
 function reportView(): void {
-  if (!map || unmounted) return
+  // 总览收到第一个有效视野就会撤下地形预览。初始化的 resize / moveend 可能比底图先到。
+  if (!map || unmounted || !painted.value) return
   const bounds = map.getBounds()
   const sw = bounds?.getSouthWest?.()
   const ne = bounds?.getNorthEast?.()
@@ -148,6 +151,7 @@ async function ensureMap(pose?: CameraPose): Promise<boolean> {
     const satellite = props.basemapStyle === 'satellite'
     const { Satellite, RoadNet } = amap.TileLayer ?? {}
     if (satellite && !Satellite) throw new Error('高德卫星图层不可用')
+    const imagery = satellite && Satellite ? new Satellite() : null
     map = new amap.Map(target, {
       ...(pose ?? { zoom: props.camera.zoom, center: cameraCenter(), pitch: props.camera.pitch, rotation: props.camera.heading }),
       viewMode: '3D',
@@ -155,14 +159,37 @@ async function ensureMap(pose?: CameraPose): Promise<boolean> {
       rotateEnable: true,
       pitchEnable: true,
       scrollWheel: false,
-      ...(satellite && Satellite ? { layers: RoadNet ? [new Satellite(), new RoadNet()] : [new Satellite()] } : {}),
+      ...(imagery ? { layers: RoadNet ? [imagery, new RoadNet()] : [imagery] } : {}),
       resizeEnable: true,
     })
+    const current = map
     paintTimer = window.setTimeout(() => emit('failure'), 15_000)
-    map.on('complete', () => {
+    let mapComplete = false
+    let imageryComplete = !imagery
+    function reveal() {
+      if (unmounted || map !== current || painted.value || paintFrame) return
       window.clearTimeout(paintTimer)
-      painted.value = true
-      reportView()
+      window.clearTimeout(satelliteTimer)
+      // 先让高德提交首帧，再交给总览显示。切换底图时取消旧实例的回调。
+      paintFrame = window.requestAnimationFrame(() => {
+        paintFrame = window.requestAnimationFrame(() => {
+          paintFrame = 0
+          if (unmounted || map !== current) return
+          painted.value = true
+          reportView()
+        })
+      })
+    }
+    imagery?.on?.('complete', () => {
+      imageryComplete = true
+      if (mapComplete) reveal()
+    })
+    map.on('complete', () => {
+      if (map !== current || unmounted || mapComplete) return
+      mapComplete = true
+      // 路网可能早于卫星影像就绪。部分 SDK 不单独通知图层完成，给首帧留出有界等待。
+      if (imageryComplete) reveal()
+      else satelliteTimer = window.setTimeout(reveal, 1200)
     })
     map.on('moveend', reportView)
     map.on('zoomend', reportView)
@@ -366,6 +393,9 @@ watch(resolved, draw)
 
 function destroyMap(): void {
   window.clearTimeout(paintTimer)
+  window.clearTimeout(satelliteTimer)
+  if (paintFrame) window.cancelAnimationFrame(paintFrame)
+  paintFrame = 0
   painted.value = false
   if (wheelFrame) window.cancelAnimationFrame(wheelFrame)
   wheelFrame = 0

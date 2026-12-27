@@ -234,7 +234,7 @@ export interface PointFeature extends BaseFeature {
 
 export interface TelemetrySample {
   metric: string
-  value: number
+  value: number | null
   unit: string
   observedAt: string
   qualityFlag: string
@@ -463,13 +463,15 @@ export function riskByRegion(
 // ---------- 图层 1：监测站点 ----------
 
 /** 同一站点多条读数：按 metric 只留最新一条（图上一个点无法表达时序）。 */
-type StationLayerReading = Pick<TelemetryReading, 'station_id' | 'region_code' | 'metric' | 'value' | 'unit' | 'observed_at' | 'quality_flag'>
+type StationLayerReading = Pick<TelemetryReading, 'station_id' | 'region_code' | 'metric' | 'value' | 'unit' | 'observed_at' | 'quality_flag'> & { ingested_at?: string | null }
 
 export function latestSamples(readings: readonly StationLayerReading[]): { samples: TelemetrySample[]; suspectCount: number } {
   const newest: Record<string, StationLayerReading> = {}
   for (const reading of readings) {
     const holder = newest[reading.metric]
-    if (!holder || isoAt(reading.observed_at) >= isoAt(holder.observed_at)) newest[reading.metric] = reading
+    if (!holder || isoAt(reading.observed_at) > isoAt(holder.observed_at)
+        || (isoAt(reading.observed_at) === isoAt(holder.observed_at)
+          && isoAt(reading.ingested_at) >= isoAt(holder.ingested_at))) newest[reading.metric] = reading
   }
   let suspectCount = 0
   const samples: TelemetrySample[] = []
@@ -478,7 +480,7 @@ export function latestSamples(readings: readonly StationLayerReading[]): { sampl
     if (reading.quality_flag !== 'ok') suspectCount += 1
     samples.push({
       metric: reading.metric,
-      value: reading.value,
+      value: reading.quality_flag === 'missing' ? null : reading.value,
       unit: reading.unit,
       observedAt: reading.observed_at,
       qualityFlag: reading.quality_flag,

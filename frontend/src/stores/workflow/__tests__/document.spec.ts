@@ -493,10 +493,14 @@ describe('文档层：发布与版本恢复', () => {
   })
 
   it('服务端确认发布后，即使版本列表刷新失败仍显示新版本', async () => {
-    const versions = vi.fn<WorkflowGateway['listVersions']>()
+    const versions = vi
+      .fn<WorkflowGateway['listVersions']>()
       .mockResolvedValueOnce([versionSummary()])
       .mockRejectedValueOnce(new WorkflowError('network_error', 0, '暂时断线'))
-    bootstrap({ listVersions: versions, publish: vi.fn(async () => versionSummary({ workflow_id: OTHER_WORKFLOW, version: 2 })) })
+    bootstrap({
+      listVersions: versions,
+      publish: vi.fn(async () => versionSummary({ workflow_id: OTHER_WORKFLOW, version: 2 })),
+    })
     await current().openLineage(LINEAGE)
     expect(await current().publish()).toBe(true)
     expect(current().publishedVersion).toBe(2)
@@ -787,14 +791,18 @@ describe('文档层：保存的边界与并发', () => {
   it('保存途中撤销到原样时，已落盘的新内容仍会被正确撤销', async () => {
     vi.useFakeTimers()
     const pending = deferred<WorkflowDraft>()
-    const putDraft = vi.fn<WorkflowGateway['putDraft']>(async (lineage, payload) =>
-      draftOf(payload.document, { lineage_id: lineage, revision: payload.base_revision + 1 }),
-    ).mockImplementationOnce(() => pending.promise)
+    const putDraft = vi
+      .fn<WorkflowGateway['putDraft']>(async (lineage, payload) =>
+        draftOf(payload.document, { lineage_id: lineage, revision: payload.base_revision + 1 }),
+      )
+      .mockImplementationOnce(() => pending.promise)
     bootstrap({ putDraft })
     await current().openLineage(LINEAGE)
     current().setMeta({ name: '保存途中撤销' })
     const sending = current().flush()
-    const sent = putDraft.mock.calls[0]![1].document
+    const call = putDraft.mock.calls[0]
+    if (!call) throw new Error('保存草稿未发出请求')
+    const sent = call[1].document
     expect(current().undo()).toBe(true)
     pending.resolve(draftOf(sent, { revision: 3 }))
     await sending

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { vGlide } from '@/utils/tabGlide'
 /**
  * 覆盖式右栏（对齐 Dify `absolute top-14 right-0 bottom-1 z-10`）：
  * 400px 宽、从头部下沿起盖住画布，不再挤压画布宽度。
@@ -49,7 +50,7 @@ function navigateTabs(event: KeyboardEvent): void {
 <template>
   <aside class="ed-panel" data-testid="editor-panel" aria-label="编排面板" @keydown.esc.stop="emit('close')">
     <header class="ed-panel__head">
-      <div ref="tabList" class="ed-panel__tabs" role="tablist" aria-label="编排面板" @keydown="navigateTabs">
+      <div ref="tabList" v-glide class="ed-panel__tabs" role="tablist" aria-label="编排面板" @keydown="navigateTabs">
         <button
           type="button"
           role="tab"

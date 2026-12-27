@@ -65,7 +65,15 @@ function remove(): void {
     <header class="ed-note__head" title="拖动备注">
       <span class="ed-note__grip" aria-hidden="true">⋮⋮</span>
       <span class="ed-note__id">{{ note.note_id }}</span>
-      <button v-if="documentStore.canEdit" type="button" class="ed-note__delete nodrag nopan" aria-label="删除备注" @click.stop="remove">×</button>
+      <button
+        v-if="documentStore.canEdit"
+        type="button"
+        class="ed-note__delete nodrag nopan"
+        aria-label="删除备注"
+        @click.stop="remove"
+      >
+        ×
+      </button>
     </header>
     <textarea
       class="ed-note__text nodrag nopan nowheel"

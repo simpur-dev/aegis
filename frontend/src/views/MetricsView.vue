@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { vGlide } from '@/utils/tabGlide'
 import {
   AppstoreOutlined, BarChartOutlined, BlockOutlined, CheckCircleFilled, DashboardOutlined, SafetyCertificateOutlined,
   DatabaseTwoTone, LineChartOutlined, MinusCircleFilled,
@@ -280,7 +281,7 @@ onBeforeUnmount(() => {
     <section class="data-workspace-panel metrics-detail" aria-labelledby="metrics-detail-title">
       <header class="metrics-panel__head">
         <h2 id="metrics-detail-title"><AppstoreOutlined aria-hidden="true" />指标明细</h2>
-        <div class="metrics-filters" role="group" aria-label="指标筛选">
+        <div v-glide class="metrics-filters" role="group" aria-label="指标筛选">
           <button type="button" :aria-pressed="tableFilter === 'all'" @click="tableFilter = 'all'">全部</button>
           <button type="button" :aria-pressed="tableFilter === 'breached'" @click="tableFilter = 'breached'">超限</button>
           <button type="button" :aria-pressed="tableFilter === 'no-budget'" @click="tableFilter = 'no-budget'">未设阈值</button>
@@ -555,6 +556,7 @@ onBeforeUnmount(() => {
   overflow-wrap: anywhere;
 }
 .metrics-table :deep(.ant-table-thead .ant-table-cell) {
+  white-space: nowrap;
   color: var(--aeg-color-text);
   background: var(--aeg-color-overview-tile);
 }

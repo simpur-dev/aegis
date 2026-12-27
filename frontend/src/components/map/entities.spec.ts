@@ -814,7 +814,7 @@ describe('一张图 load() 的迟到响应守卫', () => {
   it('比对必须排在第一次写画面之前', () => {
     const source = text()
     const guard = source.indexOf('if (seq !== loadSeq) return')
-    const firstWrite = source.indexOf('readings.value = settled(telemetry)')
+    const firstWrite = source.search(/readings\.value\s*=(?!=)/)
     expect(guard, '守卫不在就等于没有守卫').toBeGreaterThanOrEqual(0)
     expect(firstWrite).toBeGreaterThan(guard)
   })

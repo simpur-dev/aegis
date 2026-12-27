@@ -926,8 +926,12 @@ export function createDocumentStore(gateway: WorkflowGateway = workflowApi) {
         if (token !== loadToken) return false
         revision.value += 1
         baseWorkflowId.value = published.workflow_id
-        versions.value = [published, ...versions.value.filter((row) => row.workflow_id !== published.workflow_id)
-          .map((row) => ({ ...row, is_current: false }))]
+        versions.value = [
+          published,
+          ...versions.value
+            .filter((row) => row.workflow_id !== published.workflow_id)
+            .map((row) => ({ ...row, is_current: false })),
+        ]
         const [draft, rows] = await Promise.allSettled([gateway.getDraft(lineage), readVersions(lineage)])
         if (token !== loadToken) return false
         if (draft.status === 'fulfilled') applyServerDraft(draft.value, true)

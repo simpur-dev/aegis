@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { vGlide } from '@/utils/tabGlide'
 /**
  * 区域风险地图（MapView）—— 自托管离线三维底图上的山地灾害态势。
  *
@@ -19,7 +20,7 @@ import { useRoute, useRouter, type LocationQueryRaw } from 'vue-router'
 
 import mapApi, { isMissingResource, MAP_ASSET_PATHS, normalizeAnchors } from '@/api/map'
 import type { RegionAnchorDto, StationDto } from '@/api/map'
-import { overviewSelection, selectionQuery, type OverviewReading, type OverviewSelection, type OverviewSnapshot } from '@/api/overview'
+import { overviewSelection, selectionQuery, type OverviewSelection, type OverviewSnapshot } from '@/api/overview'
 import type { ChainSummary, RiskLevel, TelemetryReading, WarningRecord } from '@/api/types'
 import type { BBox, LayerVisibility, MapLayers, PlanLayer, RegionRisk } from '@/components/map/entities'
 import PageHero from '@/components/PageHero.vue'
@@ -101,7 +102,7 @@ const businessSelection = computed(() => overviewEmbedded.value ? props.selectio
 const hasAmap = amapConfigured()
 const resolveBasemap = () => preferredBasemapMode(
   hasAmap && globalThis.navigator?.onLine !== false,
-  route.query.basemap ?? (wideWorkspace.value ? 'offline' : undefined),
+  route.query.basemap ?? (route.query.style === 'satellite' ? 'offline' : undefined),
 )
 const basemapMode = ref<BasemapMode>(resolveBasemap())
 const amapStyle = ref<AmapStyle>(route.query.style === 'road' ? 'road' : 'satellite')
@@ -109,7 +110,7 @@ const basemapWarning = ref('')
 const globeView: MapCameraView = { target: { lon: 88, lat: 31 }, heading: 0, pitch: -90, rangeM: 21_000_000 }
 let pendingGlobe = false
 let returningFromAmapGlobe = false
-const canReconnect = () => hasAmap && route.query.basemap !== 'offline' && (!wideWorkspace.value || route.query.basemap === 'amap')
+const canReconnect = () => hasAmap && route.query.basemap !== 'offline' && (route.query.style !== 'satellite' || route.query.basemap === 'amap')
 let reconnectBasemap = canReconnect() && navigator.onLine === false
 
 const readings = ref<TelemetryReading[]>([])
@@ -461,7 +462,7 @@ const overviewRisks = computed<Record<string, RegionRisk>>(() =>
 const layers = computed<MapLayers>(() =>
   buildLayers({
     readings: overviewEmbedded.value
-      ? overviewMonitor.value?.readings.filter((row): row is OverviewReading & { value: number } => typeof row.value === 'number' && Number.isFinite(row.value)) ?? []
+      ? overviewMonitor.value?.readings ?? []
       : readings.value,
     stations: overviewEmbedded.value ? overviewMonitor.value?.stations ?? [] : stations.value,
     warnings: overviewEmbedded.value ? overviewWarningRows.value ?? [] : warnings.value,
@@ -558,12 +559,30 @@ function probeNetwork(): Promise<void> {
   return networkProbe
 }
 
-function settled<T>(result: PromiseSettledResult<T>): T | null {
-  return result.status === 'fulfilled' ? result.value : null
+const lastLoaded = new Map<string, string>()
+const refreshErrors = ref<string[]>([])
+let loadedRegion: string | undefined
+let cachedAnchors: ReturnType<typeof mapApi.regionAnchors> | undefined
+let cachedZones: ReturnType<typeof mapApi.hazardZones> | undefined
+function geography() {
+  cachedAnchors ??= mapApi.regionAnchors().then(data => {
+    if (typeof data !== 'object' || !data) throw new Error('区域定位点未配置')
+    return data
+  }).catch(error => { cachedAnchors = undefined; throw error })
+  cachedZones ??= mapApi.hazardZones().then(data => {
+    if (typeof data !== 'object' || !data) throw new Error('灾害分区面未配置')
+    return data
+  }).catch(error => { cachedZones = undefined; throw error })
+  return [cachedAnchors, cachedZones] as const
 }
 
-function rejectedReason(result: PromiseSettledResult<unknown>): unknown {
-  return result.status === 'rejected' ? result.reason : null
+function updateGeography(anchor: PromiseSettledResult<unknown>, zone: PromiseSettledResult<unknown>) {
+  const messages: string[] = []
+  if (anchor.status === 'fulfilled') anchors.value = normalizeAnchors(anchor.value)
+  else messages.push('区域定位点未配置或读取失败。已有坐标仍可使用。')
+  if (zone.status === 'fulfilled') hazardDocument.value = zone.value
+  else messages.push('灾害分区面未配置或读取失败。')
+  return messages
 }
 
 /** 区域过滤走后端真实查询参数（`api/routers/` 的 telemetry/warnings 都收 region_code），不在前端假过滤。 */
@@ -576,8 +595,7 @@ async function load(): Promise<void> {
     mapApi.warnings({ ...filter, limit: 100 }),
     mapApi.events(100),
     mapApi.stations({ ...filter, limit: 500 }),
-    mapApi.regionAnchors(),
-    mapApi.hazardZones(),
+    ...geography(),
   ])
   /**
    * 这一趟在路上时，人可能已经换了区域（或 30 秒自动刷新与手动刷新撞在一起）。
@@ -586,42 +604,41 @@ async function load(): Promise<void> {
    */
   if (seq !== loadSeq) return
 
-  readings.value = settled(telemetry)?.items ?? []
-  warnings.value = settled(warningList)?.items ?? []
-  chains.value = settled(eventList)?.items ?? []
-  stations.value = settled(stationList)?.items ?? []
+  const sameRegion = loadedRegion === regionCode.value
+  if (!sameRegion) lastLoaded.clear()
+  loadedRegion = regionCode.value
+  const errors: string[] = []
+  const now = new Date().toLocaleTimeString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false })
+  function apply<T>(name: string, result: PromiseSettledResult<{ items: T[] }>, previous: T[]): T[] {
+    if (result.status === 'fulfilled' && Array.isArray(result.value?.items)) {
+      lastLoaded.set(name, now)
+      return result.value.items
+    }
+    const at = lastLoaded.get(name)
+    const reason = result.status === 'rejected' && isMissingResource(result.reason) ? '未配置' : '暂不可用'
+    errors.push(at ? `${name}更新暂停，保留 ${at}（北京时间）的数据。` : `${name}${reason}。`)
+    return at && sameRegion ? previous : []
+  }
+  readings.value = apply('监测读数', telemetry, readings.value)
+  warnings.value = apply('预警', warningList, warnings.value)
+  chains.value = apply('处置链', eventList, chains.value)
+  stations.value = apply('站点坐标', stationList, stations.value)
+  refreshErrors.value = errors
   observedRegionCodes.value = [...new Set([
     ...observedRegionCodes.value,
     ...readings.value.map((item) => item.region_code),
     ...warnings.value.flatMap((item) => item.region_codes),
     ...stations.value.map((item) => item.region_code).filter((code): code is string => Boolean(code)),
   ])]
-  const anchorData = settled(anchorFile)
-  anchors.value = anchorData ? normalizeAnchors(anchorData) : []
-  hazardDocument.value = settled(zoneFile)
-
-  const collected: string[] = []
-  if (isMissingResource(rejectedReason(stationList))) collected.push('暂无站点坐标。缺少坐标的站点可在未定位清单查看。')
-  if (isMissingResource(rejectedReason(anchorFile))) {
-    collected.push('区域定位点未配置。已有坐标的站点和预警仍可显示。')
-  }
-  if (isMissingResource(rejectedReason(zoneFile))) {
-    collected.push('灾害分区面未配置。')
-  }
-  for (const result of [telemetry, warningList, eventList]) {
-    const reason = rejectedReason(result)
-    if (reason) collected.push(`数据读取失败：${reason instanceof Error ? reason.message : String(reason)}`)
-  }
-  notes.value = collected
+  notes.value = [...errors, ...updateGeography(anchorFile, zoneFile)]
   loading.value = false
 }
 
 async function loadOverviewGeography(): Promise<void> {
   const seq = ++loadSeq
-  const [anchorFile, zoneFile] = await Promise.allSettled([mapApi.regionAnchors(), mapApi.hazardZones()])
+  const [anchorFile, zoneFile] = await Promise.allSettled(geography())
   if (seq !== loadSeq) return
-  anchors.value = normalizeAnchors(settled(anchorFile))
-  hazardDocument.value = settled(zoneFile)
+  notes.value = updateGeography(anchorFile, zoneFile)
 }
 
 function refreshMap(): void {
@@ -1113,6 +1130,8 @@ function onBrowserOnline(): void {
     basemapMode.value = resolveBasemap()
   }
   reconnectBasemap = false
+  if (overviewEmbedded.value) void loadOverviewGeography()
+  else if (mapActive.value) void load()
   void probeNetwork()
 }
 
@@ -1338,7 +1357,7 @@ watch(visibility, (value) => {
         <template #icon><SettingOutlined aria-hidden="true" /></template>
         <span class="map-settings-label">地图设置</span>
       </a-button>
-      <div v-if="!summaryTools" class="map-weather-controls" role="group" aria-label="天气图层">
+      <div v-if="!summaryTools" v-glide class="map-weather-controls" role="group" aria-label="天气图层">
         <template v-if="isCase">
           <button type="button" aria-controls="map-weather" :aria-pressed="weatherMode === 'case'" @click="toggleWeather('case')">案例同期</button>
           <button type="button" aria-controls="map-weather" :aria-pressed="weatherMode === 'daily'" @click="toggleWeather('daily')">历史对照</button>
@@ -1350,11 +1369,11 @@ watch(visibility, (value) => {
           <BarChartOutlined aria-hidden="true" /> 县域小时降水
         </button>
       </div>
-      <div v-if="!summaryTools" class="map-preset" role="group" aria-label="地图视野">
+      <div v-if="!summaryTools" v-glide class="map-preset" role="group" aria-label="地图视野">
         <button type="button" :aria-pressed="isCase" @click="choosePreset('gyirong')">吉隆案例</button>
         <button type="button" :aria-pressed="!isCase" @click="choosePreset('tibet')">西藏全域</button>
       </div>
-      <div v-if="wideWorkspace" class="map-preset map-basemap-toggle" role="group" aria-label="地图显示方式">
+      <div v-if="wideWorkspace" v-glide class="map-preset map-basemap-toggle" role="group" aria-label="地图显示方式">
         <button type="button" :aria-pressed="basemapMode === 'amap' || localSatellite" @click="chooseSatelliteDisplay">卫星地图</button>
         <button type="button" :aria-pressed="tibetDisplay" @click="chooseTerrainDisplay">
           <AppstoreOutlined aria-hidden="true" /> 3D 地形
@@ -1385,11 +1404,11 @@ watch(visibility, (value) => {
           <strong>地图设置</strong>
           <button type="button" aria-label="关闭地图设置" @click="closeSettings(true)"><CloseOutlined /></button>
         </header>
-        <a-radio-group :value="basemapMode" class="map-engine-choice" size="small" button-style="solid" aria-label="底图来源" data-testid="basemap-mode" @update:value="chooseBasemap">
+        <a-radio-group :value="basemapMode" v-glide class="map-engine-choice" size="small" button-style="solid" aria-label="底图来源" data-testid="basemap-mode" @update:value="chooseBasemap">
           <a-radio-button value="amap">高德地图</a-radio-button>
           <a-radio-button value="offline">本地地形</a-radio-button>
         </a-radio-group>
-        <a-radio-group v-if="basemapMode === 'amap'" :value="amapStyle" class="map-engine-choice" size="small" button-style="solid" aria-label="高德底图样式" @update:value="chooseAmapStyle">
+        <a-radio-group v-if="basemapMode === 'amap'" :value="amapStyle" v-glide class="map-engine-choice" size="small" button-style="solid" aria-label="高德底图样式" @update:value="chooseAmapStyle">
           <a-radio-button value="satellite">卫星影像</a-radio-button>
           <a-radio-button value="road">道路地图</a-radio-button>
         </a-radio-group>
@@ -1421,7 +1440,8 @@ watch(visibility, (value) => {
     </div>
 
     <!-- 提示：加载告警与"定位退不回全局"的原因，压在工具条下方 -->
-    <div v-if="focusNote || basemapWarning" class="map-floatnotes">
+    <div v-if="focusNote || basemapWarning || refreshErrors.length" class="map-floatnotes">
+      <a-alert v-if="refreshErrors.length" type="warning" show-icon :message="refreshErrors.join(' ')" data-testid="map-stale" />
       <a-alert v-if="basemapWarning" type="warning" show-icon :message="basemapWarning" />
       <!-- 定位这颗按钮先前点了没反应也不解释；现在把"退不回全局视野的原因"说一句 -->
       <p v-if="focusNote" class="muted" data-testid="focus-note">{{ focusNote }}</p>
@@ -1471,7 +1491,7 @@ watch(visibility, (value) => {
       </template>
     </div>
 
-    <div v-if="tibetDisplay && (!compact || mobilePane === null)" class="map-atlas-navigation" role="group" aria-label="三维地图操作">
+    <div v-if="tibetDisplay && (!compact || mobilePane === null)" v-glide class="map-atlas-navigation" role="group" aria-label="三维地图操作">
       <button type="button" :aria-pressed="dragMode === 'rotate'" title="拖动旋转视角" @click="dragMode = 'rotate'"><CompassOutlined /> 旋转</button>
       <button type="button" :aria-pressed="dragMode === 'pan'" title="拖动平移地图" @click="dragMode = 'pan'"><AimOutlined /> 平移</button>
       <button type="button" :aria-pressed="overhead" @click="changePerspective"><DownOutlined /> {{ overhead ? '倾斜' : '俯视' }}</button>
@@ -1523,7 +1543,7 @@ watch(visibility, (value) => {
           {{ touring ? '停止巡览' : '飞行巡览' }}
         </button>
       </header>
-      <div class="map-chapters" role="group" aria-label="巡览镜头">
+      <div v-glide class="map-chapters" role="group" aria-label="巡览镜头">
         <button v-for="(item, index) in chapters" :key="item.title" type="button"
           :aria-label="item.site?.action ?? item.title" :aria-pressed="index === chapterIndex" @click="chooseChapter(index)">
           {{ item.title }}
@@ -1689,7 +1709,7 @@ watch(visibility, (value) => {
       </MapLayersPanel>
     </div>
 
-    <div v-if="!summaryTools && compact && !weatherOpen" class="map-pane-switch" role="group" aria-label="地图面板">
+    <div v-if="!summaryTools && compact && !weatherOpen" v-glide class="map-pane-switch" role="group" aria-label="地图面板">
       <a-button :aria-pressed="mobilePane === 'layers'" aria-controls="map-layers" @click="toggleMobilePane('layers')">
         <template #icon><AppstoreOutlined aria-hidden="true" /></template>
         图层与详情

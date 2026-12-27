@@ -89,6 +89,12 @@ describe('助手对话与重试', () => {
     await response
     expect(session.draft.value).toBe('下一条')
     expect(session.streamError.value).toContain('回复中断')
+    expect(session.recoverableQuestion.value).toBe('原问题')
+    session.regionCode.value = '540121'
+    expect(session.recoverableQuestion.value).toBe('')
+    session.regionCode.value = ''
+    session.reporter.value = '接班人'
+    expect(session.recoverableQuestion.value).toBe('')
   })
 
   it('连续点击和同一流重传元信息、同号提案，仍只有一个问题和一张确认卡', async () => {
@@ -414,6 +420,7 @@ describe('提案状态核对', () => {
     await session.send()
     expect(session.draft.value).toBe('')
     expect(session.streamError.value).toContain('提案已收到')
+    expect(session.recoverableQuestion.value).toBe('')
     session.decisions[id] = { kind: 'busy', operation: 'confirm' }
     await nextTick()
     reloadAssistantSession()

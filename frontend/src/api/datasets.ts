@@ -53,6 +53,7 @@ export interface Catalog {
   items: Asset[]
   storage: 'memory' | 'postgres'
   unavailable?: string
+  receipts?: { pending: number; failures: number; disk_error: boolean }
   embedding_model?: string
   strong_auth: boolean
   research: boolean
@@ -161,9 +162,9 @@ export const datasetApi = {
     (await http.get<Batch>(datasetPath(id) + '/jobs/' + encodeURIComponent(job), { signal })).data,
   usage: async (id: string, signal?: AbortSignal, before?: number, trace?: string) =>
     (await http.get<{ items: Usage[]; next_before?: number }>(datasetPath(id) + '/consumption', { signal, params: { before, trace } })).data,
-  records: async (id: string, version: string, after?: string) =>
+  records: async (id: string, version: string, after?: string, signal?: AbortSignal) =>
     (await http.get<{ items: Record<string, unknown>[]; next_after?: string }>(
-      datasetPath(id) + '/versions/' + encodeURIComponent(version) + '/records', { params: { after, limit: 5 } },
+      datasetPath(id) + '/versions/' + encodeURIComponent(version) + '/records', { signal, params: { after, limit: 5 } },
     )).data,
   submit: async (id: string, data: object, key: string, seat: string) =>
     (await http.post<Batch>(datasetPath(id) + '/jobs', data, {

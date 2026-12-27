@@ -1,4 +1,5 @@
 <script setup lang="ts">
+const qualityLabels: Record<string, string> = { ok: "有效", missing: "无有效读数", suspect: "可疑", drift: "漂移" }
 /**
  * MapLayersPanel —— 「一张图」右列：图层开关 + 风险筛选 + 要素详情。
  *
@@ -76,8 +77,8 @@ const detailHazard = computed(() => (props.detail ? hazardLabel(props.detail.haz
           <a-descriptions-item label="劣化读数">{{ station.suspectCount }} 条（不参与配色判定）</a-descriptions-item>
           <a-descriptions-item label="最新读数">
             <div v-for="sample in station.samples" :key="sample.metric" class="sample">
-              {{ sample.metric }} = {{ sample.value }} {{ sample.unit }}
-              <a-tag :color="sample.qualityFlag === 'ok' ? 'green' : 'orange'">{{ sample.qualityFlag }}</a-tag>
+              {{ sample.metric }} = {{ sample.value == null ? '缺测' : `${sample.value} ${sample.unit}` }}
+              <a-tag :color="sample.qualityFlag === 'ok' ? 'green' : 'orange'">{{ qualityLabels[sample.qualityFlag] ?? sample.qualityFlag }}</a-tag>
             </div>
             <span v-if="!station.samples.length">无遥测读数</span>
           </a-descriptions-item>

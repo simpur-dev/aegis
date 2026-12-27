@@ -17,6 +17,7 @@ const mockCount = computed(() => agents.value.filter((agent) => agent.version.st
 const stale = computed(() => failed.value || !props.online)
 const summary = computed(() => {
   if (!roster.value) return stale.value ? '暂不可用' : '读取中'
+  if (!Number.isInteger(roster.value.online)) return '暂不可用'
   return `${stale.value ? '上次在线' : '在线'} ${roster.value.online} / ${agents.value.length}`
 })
 const selectedId = ref<string | null>(null)

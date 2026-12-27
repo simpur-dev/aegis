@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { vGlide } from '@/utils/tabGlide'
 import { HistoryOutlined } from '@ant-design/icons-vue'
 /**
  * 链路执行记录：一行一条链，先给结论（成功/失败 + 走到哪一段），再给细节（trace、任务数、降级）。
@@ -61,7 +62,7 @@ function resultOf(chain: ChainSummary): { label: string; cls: string } {
 
 <template>
   <div class="chain-list">
-    <div v-if="chains.length" class="chain-list__filters" role="tablist" aria-label="按执行方式筛选链路">
+    <div v-if="chains.length" v-glide class="chain-list__filters" role="tablist" aria-label="按执行方式筛选链路">
       <button
         v-for="entry in FILTERS"
         :key="entry.key"

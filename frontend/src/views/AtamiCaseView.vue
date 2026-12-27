@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { vGlide } from '@/utils/tabGlide'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
@@ -236,7 +237,7 @@ onBeforeUnmount(() => {
         <section class="scene" aria-labelledby="scene-title">
           <header class="scene-bar">
             <div><h2 id="scene-title">源头与沟道</h2><p>{{ manifest.epochs[epoch].captured_at ?? '灾后地表减去灾前地表' }}</p></div>
-            <div class="epoch-switch" role="group" aria-label="地形时期" data-testid="atami-epoch-picker">
+            <div v-glide class="epoch-switch" role="group" aria-label="地形时期" data-testid="atami-epoch-picker">
               <button v-for="item in epochs" :key="item.id" type="button" :aria-pressed="epoch === item.id" @click="chooseEpoch(item.id)">{{ item.label }}</button>
             </div>
           </header>
@@ -275,7 +276,7 @@ onBeforeUnmount(() => {
             </div>
           </div>
           <div class="scene-footer">
-            <div class="camera-tabs" role="group" aria-label="预设视角">
+            <div v-glide class="camera-tabs" role="group" aria-label="预设视角">
               <button v-for="item in manifest.presets" :key="item.id" type="button" :aria-pressed="preset?.id === item.id" @click="setCamera(item.id)"><CompassOutlined v-if="preset?.id === item.id" />{{ item.label }}</button>
             </div>
             <span class="scene-hint">拖动旋转 · 滚轮缩放 · 点击取样</span>

@@ -56,7 +56,7 @@ const taskTotal = ref<number | null>(null)
 const chainTotal = ref<number | null>(null)
 /** 最近一次**成功**取数的时刻（UTC ISO）；null = 还没取到过。 */
 const fetchedAt = ref<string | null>(null)
-const { urgentCards, lastSyncAt } = useAlerts()
+const { urgentCount, lastSyncAt } = useAlerts()
 let timer: ReturnType<typeof setInterval> | null = null
 let searchTimer: ReturnType<typeof setTimeout> | undefined
 let pageRequest: AbortController | undefined
@@ -99,13 +99,14 @@ const severityBreakdown = computed(() => [
   { label: '橙色预警', count: windowSummary.value.levels.orange, tone: 'warning' },
   { label: '其他预警', count: windowSummary.value.levels.other, tone: 'info' },
 ])
-const regionOptions = computed(() => [...new Set([...windowSummary.value.regions, regionFilter.value])].filter(Boolean).sort())
+const ledgerRegions = ref<string[]>([])
+const regionOptions = computed(() => [...new Set([...ledgerRegions.value, ...windowSummary.value.regions, regionFilter.value])].filter(Boolean).sort())
 const channelOptions = computed(() => [...new Set([...windowSummary.value.channels, channelFilter.value])].filter(Boolean).sort())
 const metrics = computed(() => [
   { label: '台账预警', value: storeTotal.value, detail: '全部在册记录', icon: DatabaseOutlined, tone: 'info' },
   { label: '红色预警', value: hasSnapshot.value ? windowSummary.value.levels.red : null, detail: windowLabel.value, icon: BellOutlined, tone: 'danger' },
   { label: '橙色预警', value: hasSnapshot.value ? windowSummary.value.levels.orange : null, detail: windowLabel.value, icon: BellOutlined, tone: 'warning' },
-  { label: '待确认', value: lastSyncAt.value || urgentCards.value.length ? urgentCards.value.length : null, detail: '红色 / 橙色告警', icon: InboxOutlined, tone: 'info' },
+  { label: '待确认', value: lastSyncAt.value || urgentCount.value ? urgentCount.value : null, detail: '红色 / 橙色告警', icon: InboxOutlined, tone: 'info' },
   {
     label: deliveryMode.value === 'mock' ? '已触达（演练）' : deliveryMode.value ? '已触达' : '有成功回执',
     value: hasSnapshot.value ? windowSummary.value.reached : null,
@@ -166,11 +167,12 @@ async function loadPage(): Promise<void> {
   pageError.value = ''
   try {
     const response = await api.warningPage({
-      page, limit: PAGE_SIZE, region_code: regionFilter.value || undefined, hazard_type: hazardFilter.value || undefined,
+      page, limit: PAGE_SIZE, include_regions: page === 1 || !ledgerRegions.value.length, region_code: regionFilter.value || undefined, hazard_type: hazardFilter.value || undefined,
       risk_level: levelFilter.value === '' ? undefined : Number(levelFilter.value), channel: channelFilter.value || undefined,
       q: search.value.trim() || undefined,
     }, attempt.signal)
     if (attempt.signal.aborted) return
+    if (response.regions) ledgerRegions.value = response.regions
     matchingTotal.value = response.total
     const lastPage = Math.max(1, Math.ceil(response.total / PAGE_SIZE))
     if (page > lastPage) { tablePage.value = lastPage; return }
@@ -446,9 +448,9 @@ function onDrawerVisible(visible: boolean): void {
             </template>
             <template v-else-if="column.key === 'hazard'">{{ HAZARD_LABELS[record.hazard_type as keyof typeof HAZARD_LABELS] }}</template>
             <template v-else-if="column.key === 'level'">
-              <a-tag :color="RISK_COLORS[record.risk_level as keyof typeof RISK_COLORS]">
+              <span class="warning-risk warning-risk--badge" :style="{ '--warning-color': RISK_COLORS[record.risk_level as keyof typeof RISK_COLORS] }">
                 {{ RISK_LABELS[record.risk_level as keyof typeof RISK_LABELS] }}
-              </a-tag>
+              </span>
             </template>
             <template v-else-if="column.key === 'regions'">
               <a-space wrap>
@@ -844,7 +846,8 @@ html[data-theme='dark'] .warning-filters select { color-scheme: dark; }
 .warnings-table :deep(.ant-table-cell) { border-bottom-color: var(--warning-line); }
 .warnings-table :deep(.ant-table-cell:not(:first-child)) { white-space: nowrap; }
 .warnings-table :deep(.ant-table-cell .ant-tag) { margin-inline-end: 0; }
-.warnings-detail.ant-btn { padding-inline: var(--aeg-space-s1); }
+.warnings-detail.ant-btn { padding-inline: var(--aeg-space-s1); color: var(--aeg-color-text); font-weight: 600; }
+.warnings-detail.ant-btn:hover { color: var(--aeg-color-text); text-decoration: underline; }
 .warning-title-link:hover {
   text-decoration: underline;
 }
@@ -856,6 +859,15 @@ html[data-theme='dark'] .warning-filters select { color-scheme: dark; }
   align-items: center;
   gap: var(--aeg-space-s1);
   color: var(--aeg-color-text);
+}
+.warning-risk--badge {
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--warning-color) 40%, transparent);
+  background: color-mix(in srgb, var(--warning-color) 11%, transparent);
+  padding: 2px 7px;
+  font-size: 12px;
+  white-space: nowrap;
+  font-weight: 600;
 }
 .warning-risk::before {
   width: 8px;
@@ -999,9 +1011,12 @@ html[data-theme='dark'] .warnings-overview::before {
   .warnings-heading :deep(.page-head__title) { font-size: var(--aeg-font-lg); }
   .warnings-metric dd strong { font-size: var(--aeg-font-xl); }
 }
-@container (max-width: 325px) {
+@container (max-width: 510px) {
   .warnings-heading { grid-template-areas: 'title' 'caption' 'actions'; grid-template-columns: minmax(0, 1fr); }
-  .warnings-heading :deep(.page-head__actions) { margin-inline-start: 0; }
+  .warnings-heading :deep(.page-head__actions) { margin-inline-start: 0; flex-wrap: wrap; gap: 8px; }
+  .warnings-heading :deep(.page-head__actions > *) { white-space: nowrap; }
+  .warnings-heading :deep(.ant-btn) { padding-inline: 9px; }
+  .warnings-heading :deep(.page-head__title) { white-space: nowrap; }
 }
 @media (max-width: 720px) {
   .warnings-ledger, .warnings-sidebar > section {

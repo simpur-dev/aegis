@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { vGlide } from '@/utils/tabGlide'
 /**
  * 沉浸式编辑器头部（56px，对齐 Dify 工作流 `top-14` 头部）：返回、可改名标题、保存态、版本与操作。
  *
@@ -62,7 +63,7 @@ function run(action: () => void): void {
     <h1 class="ed-head__page-title">流程编排</h1>
     <div class="ed-head__left">
       <router-link class="ed-head__back" to="/dashboard" aria-label="返回态势总览" title="返回态势总览">←</router-link>
-      <div class="ed-head__mode" role="group" aria-label="编排模式">
+      <div v-glide class="ed-head__mode" role="group" aria-label="编排模式">
         <button
           type="button"
           :class="{ 'is-active': !researchMode }"
@@ -150,9 +151,12 @@ function run(action: () => void): void {
 html[data-theme='dark'] .ed-head {
   position: relative;
   border-bottom-color: transparent;
-  background: linear-gradient(180deg, transparent,
+  background: linear-gradient(
+    180deg,
+    transparent,
     color-mix(in srgb, var(--aeg-color-editor-canvas) 60%, transparent) 54%,
-    var(--aeg-color-editor-canvas));
+    var(--aeg-color-editor-canvas)
+  );
 }
 html[data-theme='dark'] .ed-head:has(.ed-head__more[open]) {
   z-index: 8;
@@ -395,10 +399,15 @@ html[data-theme='dark'] .ed-head:has(.ed-head__more[open]) {
     gap: var(--aeg-space-s1);
     padding: var(--aeg-space-s1) var(--aeg-space-s3) var(--aeg-space-s2);
   }
+  .ed-head__left {
+    flex-wrap: wrap;
+    gap: 6px;
+  }
   .ed-head__name {
-    width: auto;
+    order: 5;
+    width: 100%;
     min-width: 0;
-    flex: 1 1 auto;
+    flex: 1 0 100%;
   }
   .ed-head__right {
     display: grid;

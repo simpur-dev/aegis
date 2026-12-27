@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { vGlide } from '@/utils/tabGlide'
 import {
   ApiOutlined, ApartmentOutlined, CheckCircleOutlined, DatabaseOutlined, DownOutlined, ExperimentOutlined, FilterOutlined,
   OrderedListOutlined, ReloadOutlined, SendOutlined, WarningOutlined,
@@ -20,6 +21,7 @@ const stageInfo = {
   store: { label: '写入查询视图', icon: DatabaseOutlined, note: '标准读数写入平台查询视图，供监测页和下游读取。时延在读数可查时计算。' },
   durability: { label: '数据库提交', icon: CheckCircleOutlined, note: 'PostgreSQL 在后台独立提交。可查看本批入队、提交、重试和丢弃结果。' },
   publish: { label: '事件投递', icon: SendOutlined, note: '逐条投递遥测事件。成功样本含消息 ID，单条投递失败会单独记录。' },
+  live_chain: { label: '实时处置', icon: SendOutlined, note: '对符合现场来源和时效要求的读数按区划处置。结果列出各区的执行状态和链路编号。' },
   analytics: { label: '分析旁路', icon: ExperimentOutlined, note: '已配置的分析消费者接收遥测事实，独立于查询视图和事件投递。' },
 }
 const statusLabels: Record<ProcessingStatus, string> = {
@@ -173,7 +175,7 @@ onBeforeUnmount(() => {
           <h2 id="processing-rounds"><OrderedListOutlined aria-hidden="true" /> 接入批次</h2>
           <button type="button" class="latest-button" :aria-pressed="followLatest" @click="goLatest">跟随最新</button>
         </div>
-        <div class="batch-filter" role="group" aria-label="批次筛选">
+        <div v-glide class="batch-filter" role="group" aria-label="批次筛选">
           <button type="button" :aria-pressed="!onlyIssues" @click="switchFilter(false)">全部</button>
           <button type="button" :aria-pressed="onlyIssues" @click="switchFilter(true)">有异常</button>
         </div>
@@ -218,7 +220,7 @@ onBeforeUnmount(() => {
             <span class="trace-count"><strong>{{ detail.published }}</strong> / {{ detail.readings }} 条已投递</span>
           </div>
 
-          <ol class="stage-rail" aria-label="处理步骤">
+          <ol v-glide class="stage-rail" aria-label="处理步骤">
             <li v-for="(step, index) in rail" :key="step.key" :class="{ 'stage-branch': index > 3 }">
               <button type="button" :aria-pressed="stage.key === step.key" @click="selectedStage = step.key">
                 <span class="stage-rail__top" aria-hidden="true">

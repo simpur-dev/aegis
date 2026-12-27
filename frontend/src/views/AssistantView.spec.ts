@@ -312,6 +312,47 @@ describe('建议条：点一下填进输入框，不代发', () => {
     expect(mockedChat).toHaveBeenCalledTimes(1)
   })
 
+  it('同一面板按来源切换，不会把回放或缺少来源的旧记录算作现场', async () => {
+    mockedListAlerts.mockResolvedValue({
+      count: 4, persistent: true, escalation_minutes: 15,
+      items: [
+        { ...alertRow('field', 1), source: 'field' },
+        { ...alertRow('drill', 1), drill: true },
+        { ...alertRow('replay', 2), source: 'replay', drill: true },
+        alertRow('unknown', 2),
+      ],
+    })
+    const wrapper = await renderView()
+    expect(wrapper.findAll('.welcome__sources > span').map(group => group.text())).toEqual([
+      '现场 1 条', '演练 1 条', '历史回放 1 条', '来源待核实 1 条',
+    ])
+    for (const [label, id] of [['现场', 'field'], ['演练', 'drill'], ['历史回放', 'replay'], ['来源待核实', 'unknown']]) {
+      const filter = wrapper.findAll('.alerts__filters button').find(b => b.text() === label + ' 1')
+      expect(filter).toBeDefined()
+      await filter!.trigger('click')
+      expect(wrapper.findAll('[data-testid="alert-card"]')).toHaveLength(1)
+      expect(byTestid(wrapper, 'alert-card').text()).toContain('预警 ' + id)
+    }
+    await byTestid(wrapper, 'welcome-pending').trigger('click')
+    expect(wrapper.findAll('[data-testid="alert-card"]')).toHaveLength(4)
+    await wrapper.get('.alerts__filters button:last-child').trigger('click')
+    expect(wrapper.findAll('[data-testid="alert-card"]')).toHaveLength(1)
+    await byTestid(wrapper, 'welcome-pending').trigger('click')
+    expect(wrapper.findAll('[data-testid="alert-card"]')).toHaveLength(4)
+    expect(mockedChat).not.toHaveBeenCalled()
+    expect(mockedConfirm).not.toHaveBeenCalled()
+  })
+
+  it('未设置席位时点接手会直接打开席位表单', async () => {
+    const wrapper = await renderView()
+    const settings = wrapper.get('details.seat-settings').element as HTMLDetailsElement
+    expect(settings.open).toBe(false)
+    await byTestid(wrapper, 'alert-ack').trigger('click')
+    expect(settings.open).toBe(true)
+    expect(byTestid(wrapper, 'alert-seat-error').text()).toContain('确认值班席位')
+    expect(mockedConfirm).not.toHaveBeenCalled()
+  })
+
   it('告警卡上的解读仅预填该预警，不发请求也不接手', async () => {
     const wrapper = await renderView()
     await byTestid(wrapper, 'alert-explain').trigger('click')
@@ -493,9 +534,15 @@ describe('对话：每一帧都留在时间线上', () => {
 
     expect(byTestid(wrapper, 'session-id').text()).toContain('sess_0001')
     expect(byTestid(wrapper, 'frame-answer').text()).toContain('3 个在线智能体')
+    expect(byTestid(wrapper, 'frame-result').exists()).toBe(false)
+    const process = wrapper.get('details.process')
+    ;(process.element as HTMLDetailsElement).open = true
+    await process.trigger('toggle')
     expect(byTestid(wrapper, 'frame-status').text()).toContain('执行 agent.list')
     expect(byTestid(wrapper, 'frame-intent').text()).toContain('agent.list')
     expect(byTestid(wrapper, 'frame-intent').text()).not.toContain('需人工确认')
+    expect(byTestid(wrapper, 'frame-result').text()).not.toContain('"online":3')
+    await byTestid(wrapper, 'toggle-raw').trigger('click')
     expect(byTestid(wrapper, 'frame-result').text()).toContain('"online":3')
     expect(byTestid(wrapper, 'frame-done').text()).toContain('累计被拒 0 次')
     expect(wrapper.findAll('.frame')).toHaveLength(6)
@@ -1009,7 +1056,7 @@ describe('流式进行中的停止与草稿保护', () => {
     await sendMessage(wrapper, '查询最新预警')
     expect(byTestid(wrapper, 'stream-error').text()).toContain('回复中断')
     expect((byTestid(wrapper, 'field-message').element as HTMLTextAreaElement).value).toBe('查询最新预警')
-    await byTestid(wrapper, 'send').trigger('click')
+    await byTestid(wrapper, 'retry-stream').trigger('click')
     await flushPromises()
     expect(mockedChat.mock.calls[1]?.[0].idempotency_key).toBe(mockedChat.mock.calls[0]?.[0].idempotency_key)
   })
@@ -1257,6 +1304,33 @@ describe('值班台：左会话全高、右栏竖排互补拉杆', () => {
     expect(localStorage.getItem(ALERTS_KEY)).toBe('452')
     expect(localStorage.getItem(HANDLING_KEY)).toBe('332')
     expect(pane.classes()).not.toContain('is-resizing')
+    wrapper.unmount()
+  })
+
+  it('共用分隔条只跟踪按下的指针，取消后恢复上一次尺寸', async () => {
+    const frames: FrameRequestCallback[] = []
+    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => frames.push(cb))
+    vi.stubGlobal('cancelAnimationFrame', () => {})
+    const wrapper = await renderView()
+    stubGeometry(wrapper)
+    const handle = byTestid(wrapper, 'alerts-pane-handle')
+    stubCapture(handle)
+    expect(wrapper.findAll('.side-pane__handle')).toHaveLength(1)
+    expect(handle.attributes('role')).toBe('separator')
+    await handle.trigger('keydown', { key: 'ArrowUp' })
+    await handle.trigger('pointerdown', { clientY: 450, pointerId: 1 })
+    await handle.trigger('pointermove', { clientY: 550, pointerId: 2 })
+    await handle.trigger('pointerup', { clientY: 550, pointerId: 2 })
+    expect(frames).toHaveLength(0)
+    await handle.trigger('pointermove', { clientY: 490, pointerId: 1 })
+    frames.splice(0).forEach(cb => cb(performance.now()))
+    expect(handle.attributes('aria-valuenow')).toBe('408')
+    await handle.trigger('pointercancel', { clientY: 490, pointerId: 1 })
+    expect(handle.attributes('aria-valuenow')).toBe('368')
+    expect(localStorage.getItem(ALERTS_KEY)).toBe('368')
+    expect(byTestid(wrapper, 'alerts-pane').attributes('style')).toContain('height: 368px')
+    expect(byTestid(wrapper, 'handling-pane').attributes('style')).toContain('height: 416px')
+    expect(handle.classes()).not.toContain('is-resizing')
     wrapper.unmount()
   })
 

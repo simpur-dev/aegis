@@ -13,7 +13,8 @@ import { computed, onMounted, ref, useId, watch } from 'vue'
 import { operatorSeat } from '@/api/operatorSeat'
 import type { HandlingTaskDto } from '@/api/spaces'
 import { RISK_LABELS, type RiskLevel } from '@/api/types'
-import { useAlerts } from '@/composables/useAlerts'
+import { OVERVIEW_SOURCE_LABELS } from '@/api/overview'
+import { alertSource, useAlerts } from '@/composables/useAlerts'
 import { useHandlingSpace } from '@/composables/useHandlingSpace'
 import { formatOperatingTime } from '@/utils/clock'
 
@@ -27,7 +28,7 @@ function spaceName(warningId: string, createdAt: string): string {
   const card = alerts.value.get(warningId)
   const time = formatOperatingTime(card?.created_at || createdAt)
   const title = card?.title?.replace(/（监测区域([0-9A-Z]+)）$/, ' · $1') || warningId
-  return [card?.drill && '演练', time.replace(/^\d{4}-/, ''), title].filter(Boolean).join(' · ')
+  return [card && OVERVIEW_SOURCE_LABELS[alertSource(card)], time.replace(/^\d{4}-/, ''), title].filter(Boolean).join(' · ')
 }
 
 const {
@@ -66,7 +67,7 @@ const warningContext = computed(() => {
     title: warning?.title || alert?.title || selected.warning_id,
     regions: warning?.region_codes.join('、') || alert?.region_code || '',
     level: (warning?.risk_level ?? alert?.level) as RiskLevel | undefined,
-    drill: alert?.drill,
+    source: alert ? alertSource(alert) : 'unverified' as const,
     time: formatOperatingTime(timestamp),
     timeLabel: warning?.revoked_at ? '撤销' : warning?.released_at ? '发布' : warning?.generated_at ? '生成' : '建档',
     timestamp,
@@ -155,6 +156,7 @@ watch(() => props.warningId, (warningId, previous) => {
       <span class="handling__title">处置空间</span>
       <span v-if="syncing || detailLoading" class="handling__sync" data-testid="space-syncing" role="status">同步中…</span>
       <button class="handling__btn" type="button" data-testid="space-refresh" :disabled="syncing || detailLoading" @click="refresh()">刷新</button>
+      <slot name="size" />
     </header>
 
     <div v-if="visibleSpaces.length && !warningId" class="handling__picker">
@@ -194,7 +196,7 @@ watch(() => props.warningId, (warningId, previous) => {
           <span v-if="warningContext.level && RISK_LABELS[warningContext.level]" class="handling__level"
             :style="{ color: `var(--aeg-risk-text-${warningContext.level})` }">{{ RISK_LABELS[warningContext.level] }}</span>
           <strong>{{ warningContext.title }}</strong>
-          <span v-if="warningContext.drill" class="handling__flag">演练</span>
+          <span class="handling__flag">{{ OVERVIEW_SOURCE_LABELS[warningContext.source] }}</span>
         </div>
         <div class="handling__context-meta">
           <span v-if="warningContext.regions">区划 {{ warningContext.regions }}</span>
@@ -294,7 +296,7 @@ watch(() => props.warningId, (warningId, previous) => {
   align-items: center;
   gap: var(--aeg-space-s3);
 }
-.handling__bar > button { margin-inline-start: auto; }
+.handling__bar > button:first-of-type { margin-inline-start: auto; }
 .handling__seat {
   margin-left: auto;
   padding: 0;

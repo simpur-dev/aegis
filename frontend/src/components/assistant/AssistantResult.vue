@@ -1,12 +1,15 @@
 <script setup lang="ts">
+import { vGlide } from '@/utils/tabGlide'
 import { computed, nextTick, ref, useId } from 'vue'
 import { RouterLink } from 'vue-router'
 import { hasPlanSteps, type AssistantFrame, type ResultFrame } from '@/api/assistant'
 import { HAZARD_LABELS, RISK_LABELS, type HazardType, type RiskLevel } from '@/api/types'
+import { revealInChat } from '@/composables/useConversationModel'
+import { compactWarningTitle } from './assistantContext'
 import { formatOperatingTime } from '@/utils/clock'
 
 const props = defineProps<{ frames: AssistantFrame[] }>()
-const emit = defineEmits<{ ask: [question: string]; tasks: [warningId: string] }>()
+const emit = defineEmits<{ ask: [question: string]; tasks: [warningId: string]; navigate: [] }>()
 type Item = Record<string, unknown>
 type Line = {
   name: string
@@ -14,11 +17,20 @@ type Line = {
   category?: string
   tone?: 'success' | 'warning' | 'muted' | 'red' | 'blue' | 'yellow'
   question?: string
+  taskWarning?: string
+  stamp?: string
   link?: { label: string; path: string; query?: Record<string, string>; hash?: string }
 }
 const frame = computed(() => props.frames.find((f): f is ResultFrame => f.type === 'result'))
 const page = ref(0)
-const pageSize = 3
+const resultRows = ref<HTMLOListElement | null>(null)
+async function changePage(delta: number) {
+  page.value += delta
+  await nextTick()
+  revealInChat(resultRows.value, true)
+}
+const pending = computed(() => frame.value?.action === 'warning.pending')
+const pageSize = computed(() => pending.value ? 5 : 3)
 const status: Record<string, string> = {
   draft: '未发布', released: '已发布', delivered: '已送达', partial: '部分送达', failed: '送达失败', revoked: '已撤销',
 }
@@ -42,16 +54,6 @@ const stageInfo = ref<HTMLElement | null>(null)
 const activeStage = ref(-1)
 const stageDetail = computed(() => stages.value[activeStage.value])
 const stageNote = computed(() => text(stageDetail.value?.note).replace(/双盲 parallel\/agreed(?:（两遍一致）)?/, '双盲并行复核一致'))
-
-// 只移动会话内层。长记录优先露出开头，避免整个页面或抽屉跟着滚动。
-function revealInChat(element: HTMLElement | null) {
-  const host = element?.closest<HTMLElement>('.chat__scroll')
-  if (!element || !host) return
-  const box = element.getBoundingClientRect()
-  const viewport = host.getBoundingClientRect()
-  const delta = Math.min(box.bottom - viewport.bottom + 12, box.top - viewport.top - 12)
-  if (delta > 0) host.scrollTop += delta
-}
 
 async function toggleStage(index: number) {
   activeStage.value = activeStage.value === index ? -1 : index
@@ -113,12 +115,17 @@ function resultLine(action: string, row: Item): Line | undefined {
   const task = text(row.task_unit_id)
   const region = text(row.region_code)
   switch (action) {
+    case 'warning.pending':
     case 'warning.list':
       return {
-        name: text(row.title_zh) || warning, detail: join(scope(row), status[text(row.status)],
-          Array.isArray(row.region_codes) && row.region_codes.map(text).join('、'), warningTime(row)),
+        name: compactWarningTitle(text(row.title_zh), region) || warning,
+        taskWarning: /^wrn_[0-9a-f]{6,24}$/.test(warning) ? warning : undefined,
+        stamp: action === 'warning.pending' ? date(row.created_at) : warningTime(row),
+        detail: join(scope(row),
+          action === 'warning.pending' ? row.status === 'escalated' ? '已升级' : '待确认' : status[text(row.status)],
+          Array.isArray(row.region_codes) ? row.region_codes.map(text).join('、') : region),
         category: RISK_LABELS[Number(row.risk_level) as RiskLevel],
-        tone: (['muted', 'red', 'warning', 'yellow', 'blue', 'muted'] as const)[Number(row.risk_level)],
+        tone: row.scope === 'drill' || row.scope === 'replay' ? 'muted' : (['muted', 'red', 'warning', 'yellow', 'blue', 'muted'] as const)[Number(row.risk_level)],
         question: warning && '解释预警 ' + warning, link: handling(warning),
       }
     case 'chain.list': {
@@ -196,7 +203,7 @@ const taskWarning = computed(() => {
   const warningId = text(f.warning_id)
   return /^wrn_[0-9a-f]{6,24}$/.test(warningId) ? warningId : ''
 })
-const visible = computed(() => lines.value.slice(page.value * pageSize, (page.value + 1) * pageSize))
+const visible = computed(() => lines.value.slice(page.value * pageSize.value, (page.value + 1) * pageSize.value))
 </script>
 
 <template>
@@ -245,7 +252,7 @@ const visible = computed(() => lines.value.slice(page.value * pageSize, (page.va
           {{ moreRules ? '收起' : '查看全部 ' + comparisons.length + ' 项' }}
         </button>
       </div>
-      <ol v-if="stages.length" class="stages" aria-label="处置阶段与耗时">
+      <ol v-if="stages.length" v-glide class="stages" aria-label="处置阶段与耗时">
         <li v-for="(step, i) in stages" :key="i">
           <button type="button" class="stage" :class="{ 'is-open': activeStage === i }"
             :aria-expanded="activeStage === i" :aria-controls="stageInfoId"
@@ -273,16 +280,19 @@ const visible = computed(() => lines.value.slice(page.value * pageSize, (page.va
         <div class="result__facts">{{ frame.facts }}</div>
       </details>
     </div>
-    <ol v-if="lines.length" class="result__rows" :start="page * pageSize + 1" aria-live="polite">
+    <ol v-if="lines.length" ref="resultRows" class="result__rows" tabindex="-1" :class="{ 'result__rows--pending': pending }" :start="page * pageSize + 1" aria-live="polite">
       <li v-for="(line, i) in visible" :key="page * pageSize + i">
+        <span v-if="line.question" class="result__index" aria-hidden="true">{{ page * pageSize + i + 1 }}</span>
         <div class="result__summary">
           <strong>{{ line.name }}</strong>
-          <small v-if="line.detail">{{ line.detail }}</small>
+          <small v-if="line.detail || line.stamp">{{ line.detail }}<span v-if="line.stamp" class="result__stamp" title="北京时间">{{ line.stamp }}</span></small>
         </div>
         <span v-if="line.category" class="result__category" :class="line.tone">{{ line.category }}</span>
         <div v-if="line.question || line.link" class="result__tools">
-          <button v-if="line.question" type="button" :aria-label="'解读 ' + line.name" @click="emit('ask', line.question)">解读</button>
-          <RouterLink v-if="line.link" :to="{ path: line.link.path, query: line.link.query, hash: line.link.hash }">{{ line.link.label }} ↗</RouterLink>
+          <button v-if="line.question" type="button" :aria-label="'解读 ' + (lines.length > 1 ? (page * pageSize + i + 1) + ' ' : '') + line.name" @click="emit('ask', line.question)">解读</button>
+          <button v-if="line.taskWarning" type="button" :aria-label="'查看第 ' + (page * pageSize + i + 1) + ' 条预警的任务'"
+            data-testid="result-tasks" @click="emit('tasks', line.taskWarning)">看任务</button>
+          <RouterLink v-if="line.link" @click.exact="emit('navigate')" :to="{ path: line.link.path, query: line.link.query, hash: line.link.hash }">{{ line.link.label }} ↗</RouterLink>
         </div>
       </li>
     </ol>
@@ -291,12 +301,12 @@ const visible = computed(() => lines.value.slice(page.value * pageSize, (page.va
         查看{{ suggestedPlan }}预案
       </button>
       <template v-for="link in links" :key="link?.path">
-        <RouterLink v-if="link" :to="link">{{ link.label }} ↗</RouterLink>
+        <RouterLink v-if="link" @click.exact="emit('navigate')" :to="link">{{ link.label }} ↗</RouterLink>
       </template>
       <nav v-if="lines.length > pageSize" aria-label="结果翻页">
-        <button type="button" :disabled="page === 0" @click="page--">上一页</button>
+        <button type="button" :disabled="page === 0" @click="changePage(-1)">上一页</button>
         <span>{{ page * pageSize + 1 }}–{{ page * pageSize + visible.length }} / {{ lines.length }}</span>
-        <button type="button" :disabled="(page + 1) * pageSize >= lines.length" @click="page++">下一页</button>
+        <button type="button" :disabled="(page + 1) * pageSize >= lines.length" @click="changePage(1)">下一页</button>
       </nav>
     </div>
   </section>
@@ -356,6 +366,33 @@ const visible = computed(() => lines.value.slice(page.value * pageSize, (page.va
 .receipts { display: flex; align-items: center; flex-wrap: wrap; gap: 5px 16px; padding: 8px 0; border-top: 1px solid var(--assistant-edge, var(--aeg-color-border)); font-size: 13px; }
 .result__evidence summary { cursor: pointer; padding-block: 9px; color: var(--aeg-color-overview-accent); font-size: 13px; }
 .result__facts { padding-bottom: 12px; white-space: pre-wrap; line-height: 1.75; overflow-wrap: anywhere; }
+.result__index {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 8px;
+  background: var(--assistant-surface);
+  color: var(--assistant-copy);
+  font-variant-numeric: tabular-nums;
+  font-size: 13px;
+}
+.result__stamp { display: inline-block; margin-inline-end: 3px; }
+.result__stamp::before { content: ' · '; white-space: pre; }
+@container (min-width: 571px) {
+  .result__rows--pending li { padding-block: 8px; }
+}
+.result__rows--pending .result__category {
+  padding: 2px 7px;
+  border-radius: 7px;
+  background: color-mix(in srgb, currentColor 9%, transparent);
+}
+.result__rows--pending .result__tools button {
+  background: color-mix(in srgb, var(--assistant-accent) 8%, transparent);
+  border: 1px solid color-mix(in srgb, var(--assistant-accent) 20%, transparent);
+  padding-inline: 9px;
+  border-radius: 9px;
+}
 .result__summary { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 strong, small { display: block; line-height: 1.55; }
 strong { font-weight: 600; }
@@ -386,6 +423,16 @@ button, a {
 }
 button:hover, a:hover { text-decoration: underline; }
 button:disabled { color: var(--aeg-color-text-muted); cursor: default; text-decoration: none; }
+@container (max-width: 570px) {
+  .result__rows li { flex-wrap: wrap; gap: 5px 8px; }
+  .result__tools { width: 100%; justify-content: flex-end; gap: 14px; }
+  .result__rows--pending .result__tools { gap: 10px; }
+}
+@container (max-width: 375px) {
+  .result__stamp { display: block; }
+  .result__stamp::before { content: none; }
+  .result__rows--pending .result__tools button { padding-inline: 6px; }
+}
 @container (max-width: 450px) {
   .result__rows, .result__evidence { padding: 0 11px; }
   .result__rows li { flex-wrap: wrap; gap: 4px 8px; padding: 9px 0; }

@@ -120,9 +120,9 @@ export function createApiClient(instance: AxiosInstance) {
       request<{ count: number; items: WarningRecord[] }>({ url: '/api/v1/warnings', params }),
 
     warningPage: (params: {
-      page: number; limit: number; region_code?: string; hazard_type?: string; risk_level?: number; channel?: string; q?: string
+      page: number; limit: number; include_regions?: boolean; region_code?: string; hazard_type?: string; risk_level?: number; channel?: string; q?: string
     }, signal?: AbortSignal) =>
-      request<{ total: number; items: WarningRecord[] }>({ url: '/api/v1/warnings', params, signal }),
+      request<{ total: number; items: WarningRecord[]; regions?: string[] }>({ url: '/api/v1/warnings', params, signal }),
 
     warning: (warningId: string) => request<WarningRecord>({ url: `/api/v1/warnings/${warningId}` }),
 

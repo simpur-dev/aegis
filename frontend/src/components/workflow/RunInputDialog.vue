@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { vGlide } from '@/utils/tabGlide'
 /**
  * 运行输入：Start 变量表单为主，旧定义仍可退回贴一段 JSON。
  *
@@ -162,7 +163,7 @@ function submit(): void {
       </header>
       <p class="wf-runinput__scope" :class="mode === 'preview' ? 'is-preview' : 'is-formal'">{{ scopeNote }}</p>
 
-      <div class="wf-runinput__tabs" role="tablist" aria-label="输入方式">
+      <div v-glide:underline class="wf-runinput__tabs" role="tablist" aria-label="输入方式">
         <button
           type="button"
           role="tab"
@@ -317,8 +318,10 @@ function submit(): void {
   font-size: 12px;
   cursor: pointer;
 }
-.wf-runinput__tab.is-active {
+.wf-runinput__tabs:not([data-glide]) .wf-runinput__tab.is-active {
   border-bottom-color: var(--aeg-color-brand);
+}
+.wf-runinput__tab.is-active {
   color: var(--aeg-color-brand);
 }
 .wf-runinput__body {

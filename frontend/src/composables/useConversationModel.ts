@@ -11,6 +11,18 @@ import { computed, type Ref } from 'vue'
 import type { AssistantFrame } from '@/api/assistant'
 import { QUIET_TYPES } from '@/utils/frameText'
 
+// 只移动会话内层。长记录优先露出开头，避免整个页面或抽屉跟着滚动。
+export function revealInChat(element: HTMLElement | null, focusStart = false): void {
+  const host = element?.closest<HTMLElement>('.chat__scroll')
+  if (!element || !host) return
+  const box = element.getBoundingClientRect()
+  const viewport = host.getBoundingClientRect()
+  const start = box.top - viewport.top - 12
+  if (focusStart) element.focus({ preventScroll: true })
+  const delta = focusStart ? start : Math.max(0, Math.min(box.bottom - viewport.bottom + 12, start))
+  if (delta) host.scrollTop += delta
+}
+
 /** 一轮对话：用户那句话（可能对不上号，是 null）+ 这一轮的帧。 */
 export interface Turn {
   userText: string | null

@@ -1,4 +1,4 @@
-import { reactive, ref, watch, watchEffect } from 'vue'
+import { computed, reactive, ref, watch, watchEffect } from 'vue'
 
 import type { AssistantFrame, ChatRequestDto, ConfirmResultDto, ProposalFrame } from '@/api/assistant'
 import {
@@ -37,6 +37,14 @@ const streamError = ref('')
 let inflight: AbortController | null = null
 type PendingSend = Pick<ChatRequestDto, 'message' | 'reporter' | 'region_code'> & { key: string; start?: number }
 const pendingSend = ref<PendingSend | null>(null)
+// 只允许同席位、同区划、同上报人重试。收到提案后会清空 pendingSend。
+const recoverableQuestion = computed(() => {
+  const request = pendingSend.value
+  if (!request || streaming.value || !streamError.value ||
+    request.reporter !== (reporter.value.trim() || undefined) ||
+    request.region_code !== (regionCode.value.trim() || undefined)) return ''
+  return request.message
+})
 const expiryTimers = new Map<string, ReturnType<typeof setTimeout>>()
 const needsCheck = new Set<string>()
 let protectedReviews: ProposalFrame[] = []
@@ -454,7 +462,7 @@ export function useAssistantSession() {
     }
   }
   return {
-    frames, sentTexts, sessionId, handlingWarning, decisions, draft, reporter, regionCode, streaming, streamError, pendingText,
+    frames, sentTexts, sessionId, handlingWarning, decisions, draft, reporter, regionCode, streaming, streamError, pendingText, recoverableQuestion,
     clearTimeline, newConversation, refreshProposal, send, stopStream,
   }
 }

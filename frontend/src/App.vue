@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { useRoute } from 'vue-router'
+import { useAssistantContext } from '@/components/assistant/assistantContext'
+import { START_LOCATION, useRoute, useRouter } from 'vue-router'
 import type { ThemeConfig } from 'ant-design-vue/es/config-provider/context'
 import zhCN from 'ant-design-vue/es/locale/zh_CN'
 import {
@@ -22,93 +23,52 @@ import { useHandlingSpace } from '@/composables/useHandlingSpace'
 import { antdTheme } from '@/theme/antd'
 import { WORKSPACES, workspaceFor } from '@/router'
 import { useTheme } from '@/theme/useTheme'
+import { navigateWithGlide, vGlide } from '@/utils/tabGlide'
 import { installSelectA11y } from '@/utils/selectA11y'
 import type AssistantView from '@/views/AssistantView.vue'
 
 const route = useRoute()
+const router = useRouter()
+// 首次直达子页时，懒加载期间的 START_LOCATION 还没有工作区。只预览导航，不提前启动业务请求。
+const opening = computed(() => router.currentRoute.value === START_LOCATION)
+const navRoute = computed(() => opening.value ? router.resolve(router.options.history.location) : route)
+const openingFailed = ref(false)
+void router.isReady().catch(() => { openingFailed.value = true })
 const contentRegion = ref<HTMLElement | null>(null)
-const navTrack = ref<HTMLElement | null>(null)
-const navHighlight = ref<HTMLElement | null>(null)
-const navShine = ref<HTMLElement | null>(null)
 const assistantDock = ref<InstanceType<typeof AssistantDock> | null>(null)
 const assistantView = ref<InstanceType<typeof AssistantView> | null>(null)
 const assistantOpen = ref(false)
 watch(assistantDock, (dock) => { if (!dock) assistantOpen.value = false })
 const immersive = computed(() => route.meta?.immersive === true)
-const workspace = computed(() => workspaceFor(route))
+const workspace = computed(() => workspaceFor(navRoute.value))
 const dataWorkspace = computed(() => workspace.value.key === 'data')
 const mobileItems = WORKSPACES.filter((item) => item.key !== 'assistant')
 const mobileIcons = { duty: DashboardOutlined, research: ApartmentOutlined, data: BarChartOutlined }
-const assistantNav = WORKSPACES[3]
+const { assistantTarget } = useAssistantContext()
 
 function workspaceCurrent(key: string, path: string): 'page' | 'location' | undefined {
   if (workspace.value.key !== key) return undefined
-  return route.path === path ? 'page' : 'location'
+  return navRoute.value.path === path ? 'page' : 'location'
 }
-
-let glideMotion: Animation | undefined
-let shineMotion: Animation | undefined
-let navResize: ResizeObserver | undefined
-let reduceMotion: MediaQueryList | undefined
-
-function placeNavHighlight(animate = false): void {
-  const track = navTrack.value
-  const highlight = navHighlight.value
-  const shine = navShine.value
-  const selected = track?.querySelector<HTMLElement>('.topnav__item[aria-current]')
-  if (!track || !highlight || !shine || !selected?.offsetWidth) return
-
-  // 连点时从高亮的当前画面位置接续，避免跳回上一次的目标位置。
-  const frame = animate && reduceMotion?.matches === false && highlight.offsetWidth
-    ? highlight.getBoundingClientRect()
-    : undefined
-  const target = selected.offsetLeft
-  const width = selected.offsetWidth
-  const from = frame ? frame.left - track.getBoundingClientRect().left - track.clientLeft : target
-  const travel = target - from
-  glideMotion?.cancel()
-  shineMotion?.cancel()
-  highlight.style.setProperty('--nav-highlight-x', `${target}px`)
-  highlight.style.width = `${width}px`
-  if (!frame || Math.abs(travel) < 1) return
-  const duration = route.name === 'dashboard' ? 240 : 380
-  const direction = Math.sign(travel)
-  const stretch = Math.min(0.13, Math.abs(travel) / width * 0.075)
-  const transformAt = (x: number, scaleX = 1, scaleY = 1) => `translateX(${x}px) scale(${scaleX}, ${scaleY})`
-  glideMotion = highlight.animate([
-    { transform: transformAt(from, frame.width / width, frame.height / highlight.offsetHeight) },
-    { transform: transformAt(from + travel * 0.66 - width * stretch * 0.4, 1 + stretch, 0.95), offset: 0.38 },
-    { transform: transformAt(target + direction * 2.5, 0.993), offset: 0.82 },
-    { transform: transformAt(target) },
-  ], { duration, easing: 'cubic-bezier(.2,.66,.34,1)' })
-  const shineStops = ['translateX(-108%)', 'translateX(169%)']
-  if (direction < 0) shineStops.reverse()
-  shineMotion = shine.animate([
-    { opacity: 0, transform: shineStops[0] },
-    { opacity: 0.42, offset: 0.46 },
-    { opacity: 0, transform: shineStops[1] },
-  ], { duration: duration - 20, easing: 'ease-out' })
-}
-
-const resetNavHighlight = () => placeNavHighlight()
-watch(() => workspace.value.key, () => placeNavHighlight(true), { flush: 'post' })
 
 watch([() => route.path, () => route.hash], () => {
   if (contentRegion.value) contentRegion.value.scrollTop = 0
 }, { flush: 'post' })
 
-const health = ref<{ status: string; version: string } | null>(null)
+const health = ref<{ status: string; version: string } | null>()
+const probing = computed(() => health.value === undefined)
 const { events, connected, stalled } = useEventStream()
 const summaryOnly = computed(() => route.name === 'dashboard' || route.name === 'atami-case')
 const alertDetailsActive = computed(() => assistantOpen.value || !!route.name && !summaryOnly.value)
 const handlingActive = computed(() => assistantOpen.value || route.name === 'assistant')
 // 顶栏和助手共用处置状态。总览由自己的摘要接口供数。
-const { attachStream, urgentCards, urgentDrillCount, refresh } = useAlerts()
+const { attachStream, urgentCount, urgentDrillCount, refresh } = useAlerts()
 attachStream({ events, connected, active: alertDetailsActive })
 watch(alertDetailsActive, (active) => { if (active) refresh() }, { immediate: true })
-const showPendingAlertEntry = computed(() => !summaryOnly.value && urgentCards.value.length > 0)
+const showPendingAlertEntry = computed(() => !summaryOnly.value && urgentCount.value > 0)
+const drillsOnly = computed(() => urgentDrillCount.value > 0 && urgentDrillCount.value === urgentCount.value)
 const urgentAlertSummary = computed(() =>
-  `${urgentCards.value.length} 条红色或橙色告警待确认${urgentDrillCount.value ? `，其中演练 ${urgentDrillCount.value} 条` : ''}`,
+  `${urgentCount.value} 条红色或橙色告警待确认${urgentDrillCount.value ? `，其中演练 ${urgentDrillCount.value} 条` : ''}`,
 )
 function showPendingAlerts(): void {
   const assistant = route.name === 'assistant' ? assistantView.value : assistantDock.value
@@ -140,13 +100,6 @@ onMounted(() => {
   window.addEventListener('offline', probe)
   void probe()
   uninstallSelectA11y = installSelectA11y()
-  reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)')
-  reduceMotion.addEventListener('change', resetNavHighlight)
-  if (navTrack.value) {
-    navResize = new ResizeObserver(resetNavHighlight)
-    navResize.observe(navTrack.value)
-  }
-  resetNavHighlight()
   timer = window.setInterval(() => {
     if (document.visibilityState !== 'visible') return
     void probe()
@@ -158,10 +111,6 @@ onBeforeUnmount(() => {
   window.removeEventListener('offline', probe)
   if (timer) window.clearInterval(timer)
   uninstallSelectA11y?.()
-  reduceMotion?.removeEventListener('change', resetNavHighlight)
-  navResize?.disconnect()
-  glideMotion?.cancel()
-  shineMotion?.cancel()
 })
 
 /**
@@ -191,6 +140,7 @@ const themeOptions = [
  * 所以后端都不在线时不许说连着；心跳静默（前端自己判死并重连）时把"没心跳"说出来。
  */
 const streamLabel = computed<string>(() => {
+  if (probing.value) return '事件流连接中'
   /* 括号里那句"（后端不可达）"删掉了：左边那颗胶囊此时就写着"后端不可达"，
      两句话并排把顶栏右列撑到 374px，挤进中段导航 78px（真机 @1440 量的；当时那排还是步进器形态）。
      原因还在，挪到 title 里，hover 看得到。 */
@@ -206,7 +156,7 @@ const streamHint = computed<string>(() => {
 /** 单胶囊里三句话各自的全称（版本号从可见文案挪到这里）。 */
 const statusTitle = computed<string>(() =>
   [
-    health.value ? `后端在线 v${health.value.version}` : '后端不可达：取数与操作都会失败',
+    probing.value ? '正在检查后端连接' : health.value ? `后端在线 v${health.value.version}` : '后端不可达：取数与操作都会失败',
     streamHint.value,
     `最近事件 ${events.value.length} 条`,
   ].join(' ｜ '),
@@ -218,7 +168,7 @@ const statusTitle = computed<string>(() =>
        antd 默认英文空态 "No data"（此前是一张张截图发现再逐页补 emptyText）。
        逐页补只能盖住写过的表，语言包一次盖住整类。 -->
   <a-config-provider :theme="theme" :locale="zhCN">
-    <div class="app-shell" :class="{ 'is-immersive': immersive, 'has-map': route.name === 'map', 'is-processing': route.name === 'data-processing', 'is-command': route.name === 'dashboard' || route.name === 'warnings', 'is-dashboard': route.name === 'dashboard', 'is-data-workspace': dataWorkspace, 'is-assistant': route.name === 'assistant', 'is-drill': route.name === 'monitor' && route.hash === '#drill' }">
+    <div class="app-shell" :class="{ 'is-immersive': immersive, 'has-map': route.name === 'map', 'is-processing': route.name === 'data-processing', 'is-command': route.name === 'dashboard' || route.name === 'warnings', 'is-dashboard': route.name === 'dashboard', 'is-warnings': route.name === 'warnings', 'is-data-workspace': dataWorkspace, 'is-assistant': route.name === 'assistant', 'is-drill': route.name === 'monitor' && route.hash === '#drill' }">
       <!-- 全局雾底：所有页面共用（含一张图与流程编排）——浅色/深色各一档，地图画布自己仍是深空底 -->
       <div class="app-backdrop" aria-hidden="true">
         <div class="workspace-heading-ridge" />
@@ -235,17 +185,17 @@ const statusTitle = computed<string>(() =>
               <span class="topbrand__name">山地灾害协同调控平台</span>
               <span class="topbrand__short" aria-hidden="true">山地灾害调控</span>
             </div>
-            <nav ref="navTrack" class="topnav" aria-label="主导航">
-              <span ref="navHighlight" class="topnav__highlight" aria-hidden="true">
-                <span class="topnav__lens"><span ref="navShine" class="topnav__shine" /></span>
+            <nav v-glide:pill class="topnav" aria-label="主导航">
+              <span class="topnav__highlight tab-glider" aria-hidden="true">
+                <span class="topnav__lens"><span class="topnav__shine" /></span>
               </span>
-              <RouterLink v-for="(item, index) in WORKSPACES" :key="item.key" :to="item.to" custom v-slot="{ href, navigate }">
+              <RouterLink v-for="(item, index) in WORKSPACES" :key="item.key" :to="item.key === 'assistant' ? assistantTarget : item.to" custom v-slot="{ href, navigate }">
                 <a
                   :href="href"
                   class="topnav__item"
                   :aria-current="workspaceCurrent(item.key, item.to)"
                   :data-testid="item.key === 'assistant' ? 'assistant-entry' : `nav-${item.key}`"
-                  @click="navigate"
+                  @click="navigateWithGlide($event, navigate)"
                 >
                   <span class="topnav__number" aria-hidden="true">0{{ index + 1 }}</span>
                   <span>{{ item.label }}</span>
@@ -256,14 +206,14 @@ const statusTitle = computed<string>(() =>
             <div class="topbar-right">
               <div class="nav-status" :title="statusTitle" data-testid="nav-status">
                 <span class="status-fact">
-                  <span class="status-dot" :class="health ? 'ok' : 'bad'" aria-hidden="true"></span>
-                  <span class="status-pill__text status-pill__text--full">{{ health ? '后端在线' : '后端不可达' }}</span>
-                  <span class="status-pill__text status-pill__text--short" aria-hidden="true">{{ health ? '在线' : '离线' }}</span>
+                  <span class="status-dot" :class="probing ? '' : health ? 'ok' : 'bad'" aria-hidden="true"></span>
+                  <span class="status-pill__text status-pill__text--full">{{ probing ? '后端连接中' : health ? '后端在线' : '后端不可达' }}</span>
+                  <span class="status-pill__text status-pill__text--short" aria-hidden="true">{{ probing ? '连接中' : health ? '在线' : '离线' }}</span>
                 </span>
                 <span class="status-fact" data-testid="stream-badge">
-                  <span class="status-dot" :class="connected && health ? 'live' : 'bad'" aria-hidden="true"></span>
+                  <span class="status-dot" :class="probing ? '' : connected && health ? 'live' : 'bad'" aria-hidden="true"></span>
                   <span class="status-pill__text status-pill__text--full">{{ streamLabel }}</span>
-                  <span class="status-pill__text status-pill__text--short" aria-hidden="true">{{ !health ? '流中断' : connected ? '流已连接' : '流重连' }}</span>
+                  <span class="status-pill__text status-pill__text--short" aria-hidden="true">{{ probing ? '流连接中' : !health ? '流中断' : connected ? '流已连接' : '流重连' }}</span>
                 </span>
                 <span class="status-fact status-fact--events" data-testid="events-badge" title="最近事件条数">
                   <span class="events-count">{{ events.length }}</span>
@@ -273,6 +223,7 @@ const statusTitle = computed<string>(() =>
               <button
                 v-if="showPendingAlertEntry"
                 class="nav-alert"
+                :class="{ 'nav-alert--drill': drillsOnly }"
                 type="button"
                 :aria-label="`打开待确认告警，${urgentAlertSummary}`"
                 :title="urgentAlertSummary"
@@ -280,11 +231,12 @@ const statusTitle = computed<string>(() =>
                 @click="showPendingAlerts"
               >
                 <WarningFilled class="nav-alert__icon" aria-hidden="true" />
-                <span class="nav-alert__label" aria-hidden="true">待确认</span>
-                <strong class="nav-alert__count" aria-hidden="true">{{ urgentCards.length }}</strong>
+                <span class="nav-alert__label" aria-hidden="true">{{ drillsOnly ? '演练' : '待确认' }}</span>
+                <strong class="nav-alert__count" aria-hidden="true">{{ urgentCount }}</strong>
                 <RightOutlined class="nav-alert__chevron" aria-hidden="true" />
               </button>
-              <div class="theme-switch" role="group" aria-label="主题">
+              <div v-glide:pill class="theme-switch" role="group" aria-label="主题">
+                <span class="tab-glider" aria-hidden="true" />
                 <button
                   v-for="opt in themeOptions"
                   :key="opt.value"
@@ -300,29 +252,31 @@ const statusTitle = computed<string>(() =>
                 </button>
               </div>
               <RouterLink
-                :to="assistantNav.to"
+                :to="assistantTarget"
                 class="mobile-assistant"
-                :aria-label="!showPendingAlertEntry && urgentCards.length ? `智能助手，${urgentCards.length} 条紧急告警` : '智能助手'"
+                :aria-label="!showPendingAlertEntry && urgentCount ? `智能助手，${urgentAlertSummary}` : '智能助手'"
                 data-testid="mobile-assistant"
               >
                 <RobotOutlined aria-hidden="true" />
-                <span v-if="!showPendingAlertEntry && urgentCards.length" class="mobile-assistant__dot" aria-hidden="true" />
+                <span v-if="!showPendingAlertEntry && urgentCount" class="mobile-assistant__dot" aria-hidden="true" />
               </RouterLink>
             </div>
           </div>
-          <nav v-if="workspace.pages && route.name !== 'map'" class="workspace-nav" :aria-label="workspace.label">
+          <nav v-if="workspace.pages && navRoute.name !== 'map'" :key="workspace.key" v-glide:pill class="workspace-nav" :aria-label="workspace.label">
+            <span class="tab-glider" aria-hidden="true" />
             <RouterLink v-for="page in workspace.pages" :key="page.to" :to="page.to" custom v-slot="{ href, navigate, isExactActive }">
               <a
                 :href="href"
                 class="workspace-nav__item"
-                :aria-current="isExactActive && (page.matchesQuery?.(route.query) ?? true) ? 'page' : undefined"
-                @click="navigate"
+                :aria-current="(opening ? navRoute.path === router.resolve(page.to).path : isExactActive)
+                  && (page.matchesQuery?.(navRoute.query) ?? true) ? 'page' : undefined"
+                @click="navigateWithGlide($event, navigate)"
               >
                 {{ page.label }}
               </a>
             </RouterLink>
           </nav>
-          <div v-else-if="route.name !== 'map'" class="workspace-nav workspace-nav--spacer" aria-hidden="true"></div>
+          <div v-else-if="navRoute.name !== 'map'" class="workspace-nav workspace-nav--spacer" aria-hidden="true"></div>
         </header>
 
         <main
@@ -332,7 +286,11 @@ const statusTitle = computed<string>(() =>
           class="main-content"
           :class="{ 'is-immersive': immersive, 'is-map': route.name === 'map', 'is-desk': route.name === 'assistant', 'is-overview': route.name === 'dashboard' }"
         >
-          <RouterView v-slot="{ Component }">
+          <p v-if="opening" class="route-opening" role="status">
+            <template v-if="openingFailed">页面加载失败，<a :href="navRoute.fullPath">重新加载</a></template>
+            <template v-else>正在打开{{ navRoute.meta.title || workspace.label }}…</template>
+          </p>
+          <RouterView v-else v-slot="{ Component }">
             <component :is="Component" v-if="route.name === 'assistant'" ref="assistantView" />
             <component :is="Component" v-else />
           </RouterView>
@@ -341,15 +299,16 @@ const statusTitle = computed<string>(() =>
             <summary>服务令牌设置 · {{ authRejected ? '验证失败' : serviceToken ? '已设置' : '未设置' }}</summary>
             <ServiceTokenBar />
           </details>
-          <ServiceTokenBar v-else-if="!immersive && route.name !== 'metrics' && route.name !== 'monitor'" />
+          <ServiceTokenBar v-else-if="!opening && !immersive && route.name !== 'metrics' && route.name !== 'monitor'" />
           <!-- 页脚跟着内容走，不钉在视口底：钉着的话每一页都永久吃掉一条，
                而编排页那种"占满一屏"的布局还要去猜它的高度 -->
-          <footer v-if="!immersive" class="footer">
+          <footer v-if="!opening && !immersive" class="footer">
             AEGIS · 山地灾害协同调控平台 ｜ 值班 · 监测 · 处置 · 复盘
           </footer>
         </main>
 
-        <nav class="mobile-nav" aria-label="主导航" data-testid="mobile-nav">
+        <nav v-glide:icon class="mobile-nav" aria-label="主导航" data-testid="mobile-nav">
+          <span class="tab-glider" aria-hidden="true" />
           <RouterLink v-for="item in mobileItems" :key="item.key" :to="item.to" custom v-slot="{ href, navigate }">
             <a
               :href="href"
@@ -357,7 +316,7 @@ const statusTitle = computed<string>(() =>
               :aria-current="workspaceCurrent(item.key, item.to)"
               :aria-label="item.label"
               :data-testid="`mobile-nav-${item.key}`"
-              @click="navigate"
+              @click="navigateWithGlide($event, navigate)"
             >
               <span class="mobile-nav__icon" aria-hidden="true">
                 <component :is="mobileIcons[item.key]" />
@@ -393,6 +352,8 @@ const statusTitle = computed<string>(() =>
   color: var(--aeg-color-text);
 }
 @media (max-width: 640px) {
+  .app-shell.is-immersive:not(.has-map) .assistant-dock:not(.is-open),
+  .app-shell.is-warnings .assistant-dock:not(.is-open),
   .app-shell.is-drill .assistant-dock { display: none; }
 }
 
@@ -403,7 +364,8 @@ const statusTitle = computed<string>(() =>
   justify-self: center;
   align-self: center;
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  /* 标签按内容取宽，余量均分。长短名称的编号和两侧留白保持等距。 */
+  grid-template-columns: repeat(4, minmax(0, auto));
   width: min(100%, 560px);
   min-width: 0;
   gap: 4px;
@@ -424,14 +386,6 @@ html[data-theme='dark'] .topnav {
     backdrop-filter: blur(12px);
   }
 }
-.topnav__highlight {
-  position: absolute;
-  z-index: -1;
-  inset: 4px auto 4px 0;
-  pointer-events: none;
-  transform-origin: left center;
-  transform: translateX(var(--nav-highlight-x, 4px));
-}
 .topnav__lens {
   position: relative;
   display: block;
@@ -447,7 +401,8 @@ html[data-theme='dark'] .topnav {
   inset: 0 auto 0 0;
   width: 62%;
   opacity: 0;
-  background: linear-gradient(105deg, transparent, var(--aeg-color-glass-border) 51%, transparent);
+  background: linear-gradient(109deg, transparent 15%, color-mix(in srgb, var(--workspace-sky) 48%, transparent) 46%,
+    var(--aeg-color-glass-border) 53%, transparent 81%);
 }
 .topnav__item {
   display: inline-flex;
@@ -469,15 +424,15 @@ html[data-theme='dark'] .topnav {
     transform var(--aeg-motion-base) cubic-bezier(.22,.74,.34,1);
 }
 .topnav__item:hover,
-.topnav__item[aria-current] {
+.topnav__item[data-glide-active] {
   color: var(--aeg-color-text);
 }
-.topnav__item:not([aria-current]):hover {
+.topnav__item:not([data-glide-active]):hover {
   background: var(--aeg-color-brand-soft);
   transform: translateY(-1px);
 }
 .topnav__item:active,
-.topnav__item:not([aria-current]):hover:active {
+.topnav__item:not([data-glide-active]):hover:active {
   transform: translateY(1px) scale(.97);
 }
 .topnav__number {
@@ -491,17 +446,14 @@ html[data-theme='dark'] .topnav {
   color: var(--aeg-color-text-secondary);
   font: var(--aeg-weight-semibold) 11px/1 var(--aeg-font-mono);
   font-variant-numeric: tabular-nums;
-  transition: background-color var(--aeg-motion-base) ease, color var(--aeg-motion-base) ease;
+  transition: background-color var(--aeg-motion-base) ease, color var(--aeg-motion-fast) ease,
+    border-color var(--aeg-motion-base) ease, box-shadow var(--aeg-motion-slow) ease;
 }
-.topnav__item[aria-current] .topnav__number {
-  border-color: var(--aeg-color-masthead-tab);
-  background: var(--aeg-color-masthead-tab);
-  color: var(--aeg-color-masthead-tab-ink);
-}
-html[data-theme='dark'] .topnav__item[aria-current] .topnav__number {
-  border-color: var(--nav-selected-edge);
-  background: var(--aeg-color-brand-soft);
-  color: var(--aeg-color-brand-hover);
+.topnav__item[data-glide-active] .topnav__number {
+  border-color: var(--aeg-color-glass-border);
+  background: linear-gradient(140deg, var(--workspace-sky), var(--aeg-color-brand-hover));
+  color: var(--aeg-color-command-deep);
+  box-shadow: 0 0 15px var(--aeg-color-command-glow), inset 0 1px var(--aeg-color-glass-border);
 }
 .topnav__item:focus-visible,
 .workspace-nav__item:focus-visible,
@@ -516,14 +468,15 @@ html[data-theme='dark'] .topnav__item[aria-current] .topnav__number {
     transition: none;
   }
   .topnav__item:active,
-  .topnav__item:not([aria-current]):hover,
-  .topnav__item:not([aria-current]):hover:active {
+  .topnav__item:not([data-glide-active]):hover,
+  .topnav__item:not([data-glide-active]):hover:active {
     transform: none;
   }
 }
 @media (forced-colors: active) {
   .topnav__item[aria-current],
   .workspace-nav__item[aria-current],
+  .mobile-nav__item[aria-current],
   .theme-switch__btn.is-on {
     outline: 1px solid Highlight;
     outline-offset: -2px;
@@ -627,11 +580,13 @@ html[data-theme='dark'] .topbrand__mark img {
   white-space: nowrap;
 }
 .workspace-nav__item:hover,
-.workspace-nav__item[aria-current] {
+.workspace-nav__item[data-glide-active] {
   color: var(--aeg-color-text);
 }
-.workspace-nav__item[aria-current] {
-  border-color: var(--nav-selected-edge);
+.workspace-nav > .tab-glider,
+.theme-switch > .tab-glider {
+  border: 1px solid var(--nav-selected-edge);
+  border-radius: var(--aeg-radius-pill);
   background: var(--nav-selected-face);
   box-shadow: var(--nav-selected-shadow);
 }
@@ -764,12 +719,19 @@ html[data-theme='dark'] .workspace-nav { border-top-color: transparent; }
   white-space: nowrap;
   cursor: pointer;
 }
-html[data-theme='dark'] .nav-alert {
+.nav-alert--drill {
+  background: var(--aeg-color-brand-soft);
+  color: var(--aeg-color-overview-accent);
+  border-color: var(--aeg-color-brand-line);
+}
+.nav-alert--drill .nav-alert__count { color: inherit; }
+html[data-theme='dark'] .nav-alert:not(.nav-alert--drill) {
   border-color: color-mix(in srgb, var(--aeg-color-status-danger) 72%, var(--aeg-tag-red-line));
   background: radial-gradient(ellipse at 55% 0, color-mix(in srgb, var(--aeg-color-status-danger) 22%, transparent), transparent 76%), var(--aeg-tag-red-bg);
   box-shadow: inset 0 1px 4px color-mix(in srgb, var(--aeg-color-status-danger) 25%, transparent);
 }
-.nav-alert:hover {
+.nav-alert--drill:is(:hover, :focus-visible) { border-color: currentColor; outline-color: currentColor; }
+.nav-alert:not(.nav-alert--drill):hover {
   border-color: var(--aeg-color-status-danger);
   filter: brightness(1.1);
 }
@@ -821,9 +783,6 @@ html[data-theme='dark'] .nav-alert {
   color: var(--aeg-color-text);
 }
 .theme-switch__btn.is-on {
-  border-color: var(--nav-selected-edge);
-  background: var(--nav-selected-face);
-  box-shadow: var(--nav-selected-shadow);
   color: var(--aeg-color-text);
 }
 
@@ -833,6 +792,11 @@ html[data-theme='dark'] .nav-alert {
   overflow-y: auto;
   padding: var(--aeg-space-s5) var(--aeg-space-s6);
   transition: margin-right var(--aeg-motion-base) ease;
+}
+.route-opening {
+  margin-block: var(--aeg-space-s5);
+  color: var(--aeg-color-text-secondary);
+  text-align: center;
 }
 .skip-content {
   position: absolute;
@@ -941,7 +905,7 @@ html.assistant-resizing .main-content {
 }
 @media (max-width: 780px), (min-width: 1220px) and (max-width: 1379px) {
   .nav-alert { padding-inline: 8px; }
-  .nav-alert__label, .nav-alert__chevron { display: none; }
+  .nav-alert:not(.nav-alert--drill) .nav-alert__label, .nav-alert__chevron, .nav-alert--drill .nav-alert__icon { display: none; }
 }
 /* 窄屏状态用圆点展示，保留读屏文案。 */
 @media (max-width: 780px) {
@@ -1028,13 +992,17 @@ html.assistant-resizing .main-content {
       transform var(--aeg-motion-base) cubic-bezier(.22,.74,.34,1),
       background-color var(--aeg-motion-base) ease;
   }
-  .mobile-nav__item[aria-current],
+  .mobile-nav__item[data-glide-active],
   .mobile-nav__item:hover {
     color: var(--aeg-color-brand-hover);
   }
-  .mobile-nav__item[aria-current] .mobile-nav__icon {
-    background: var(--aeg-color-brand-soft);
-    box-shadow: inset 0 0 0 1px var(--aeg-color-glass-border);
+  .mobile-nav__item[data-glide-active] .mobile-nav__icon {
+    color: var(--aeg-color-command-deep);
+  }
+  .mobile-nav > .tab-glider {
+    border-radius: var(--aeg-radius-pill);
+    background: linear-gradient(145deg, var(--workspace-sky), var(--aeg-color-brand-hover));
+    box-shadow: 0 0 16px var(--aeg-color-command-glow), inset 0 1px var(--aeg-color-glass-border);
   }
   .mobile-nav__item:focus-visible {
     outline: 2px solid var(--aeg-color-brand);
@@ -1113,6 +1081,8 @@ html.assistant-resizing .main-content {
 @media (max-width: 360px) {
   .topbar-main:has(.nav-alert) .topbar-right { gap: var(--aeg-space-s1); }
   .topbar-main:has(.nav-alert) .nav-status { gap: 4px; padding-inline: 6px; }
+  .topbar-main:has(.nav-alert) .topbrand__mark { width: min(100%, 60px); }
+  .topbar-main:has(.nav-alert) .topbrand__short { display: none; }
 }
 
 /* ——— 全局雾底（2026-11-19 用户裁决恢复） ———
@@ -1196,7 +1166,7 @@ html[data-theme='light'] .topbar {
   border-bottom-color: transparent;
 }
 html[data-theme='light'] .workspace-nav { border-top-color: transparent; }
-html[data-theme='light'] .workspace-nav__item:not([aria-current]) {
+html[data-theme='light'] .workspace-nav__item:not([data-glide-active]) {
   background-color: color-mix(in srgb, var(--aeg-color-overview-panel) 67%, transparent);
 }
 html[data-theme='light'] .nav-status {
@@ -1246,28 +1216,16 @@ html[data-theme='dark'] .is-dashboard {
     radial-gradient(ellipse 62% 60% at 88% 53%, color-mix(in srgb, var(--aeg-color-brand-active) 28%, transparent), transparent),
     radial-gradient(ellipse 72% 46% at 19% 98%, var(--aeg-color-command-glow), transparent);
 }
-.app-shell.is-dashboard .topnav__item[aria-current] .topnav__number {
-  border-color: var(--aeg-color-glass-border);
-  background: linear-gradient(140deg, var(--workspace-sky), var(--aeg-color-brand-hover));
-  color: var(--aeg-color-command-deep);
-  box-shadow: 0 0 15px var(--aeg-color-command-glow), inset 0 1px var(--aeg-color-glass-border);
-}
-.is-dashboard .workspace-nav__item { position: relative; border-radius: 10px; }
-.is-dashboard .workspace-nav__item[aria-current]::after {
-  content: ''; position: absolute; inset: auto 10% -1px;
+.workspace-nav > .tab-glider::after {
+  content: ''; position: absolute; inset: auto 19% -1px;
   height: 2px; border-radius: 4px;
   background: linear-gradient(90deg, transparent, var(--workspace-sky) 28%, var(--workspace-sky) 72%, transparent);
   box-shadow: 0 0 12px var(--workspace-sky);
 }
-.is-dashboard .mobile-nav {
+html[data-theme] .mobile-nav {
   background: linear-gradient(180deg, var(--aeg-color-command-panel), var(--aeg-color-masthead-bg));
   border-color: color-mix(in srgb, var(--workspace-sky) 52%, var(--aeg-color-border));
   box-shadow: 0 -4px 20px var(--aeg-color-command-glow);
-}
-.is-dashboard .mobile-nav__item[aria-current] .mobile-nav__icon {
-  background: linear-gradient(145deg, var(--workspace-sky), var(--aeg-color-brand-hover));
-  color: var(--aeg-color-command-deep);
-  box-shadow: 0 0 16px var(--aeg-color-command-glow), inset 0 1px var(--aeg-color-glass-border);
 }
 @media (max-width: 1219px) {
   .app-shell { --workspace-masthead-height: 151px; }

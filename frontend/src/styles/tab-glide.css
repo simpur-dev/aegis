@@ -1,0 +1,73 @@
+/* 只移动选中底和指示条，按钮的文字、焦点与点击区域始终留在原位。 */
+:where([data-glide]) {
+  position: relative;
+  isolation: isolate;
+}
+.tab-glider {
+  position: absolute;
+  inset: 0 auto auto 0;
+  z-index: -1;
+  pointer-events: none;
+  transform-origin: left center;
+  box-sizing: border-box;
+}
+.tab-glider[hidden] { display: none; }
+
+:where([data-glide='line'], [data-glide='underline']):has(> :nth-child(2))::after {
+  content: '';
+  position: absolute;
+  inset: 0 auto auto 0;
+  pointer-events: none;
+  height: 2px;
+  width: var(--glide-width, 0px);
+  transform: var(--glide-transform, none);
+  transform-origin: left center;
+  --glide-accent: var(--aeg-color-overview-accent);
+  z-index: 3;
+  border-radius: var(--aeg-radius-pill);
+  background: linear-gradient(90deg, transparent, var(--glide-accent) 20% 80%, transparent);
+  box-shadow: 0 1px 9px color-mix(in srgb, var(--glide-accent) 47%, transparent);
+}
+[data-glide='underline']::after {
+  background: linear-gradient(90deg, var(--aeg-color-brand), var(--glide-accent), var(--aeg-color-brand));
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  [data-glide] > li > button,
+  [data-glide]:not(.topnav) > :is(a, button, .ant-radio-button-wrapper) {
+    transition: color var(--aeg-motion-base) ease, border-color var(--aeg-motion-base) ease,
+      background-color var(--aeg-motion-base) ease, box-shadow var(--aeg-motion-slow) ease,
+      scale var(--aeg-motion-slow) cubic-bezier(.2,.82,.35,1.4);
+  }
+  [data-glide] > li > button:enabled:active,
+  [data-glide]:not(.mobile-nav, .topnav) > :is(a, button:enabled, .ant-radio-button-wrapper):active {
+    scale: .965;
+    transition-duration: var(--aeg-motion-fast);
+  }
+  .workspace-nav:not(.workspace-nav--spacer) {
+    animation: workspace-in var(--aeg-motion-slow) cubic-bezier(.2,.76,.36,1);
+  }
+  @keyframes workspace-in {
+    from { opacity: .75; translate: 0 -4px; }
+  }
+  /* 只让新视图的标题和切换后的内容轻落，避免把地图、画布或整个页面一起平移。 */
+  .main-content :is(.page-head__title, .page-head__caption, .case-header h1),
+  .asset-body > :first-child,
+  .ed-panel__body > :first-child {
+    animation: tab-content-in var(--aeg-motion-slow) cubic-bezier(.2,.76,.36,1);
+  }
+  @keyframes tab-content-in {
+    from { opacity: .85; translate: 0 5px; }
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  [data-glide] > li > button,
+  [data-glide] > :is(a, button, label),
+  [data-glide] .mobile-nav__icon {
+    transition: none !important;
+  }
+}
+@media (forced-colors: active) {
+  .tab-glider, [data-glide]::after { display: none; }
+  [data-glide] > [data-glide-active] { outline: 2px solid Highlight; outline-offset: -2px; }
+}

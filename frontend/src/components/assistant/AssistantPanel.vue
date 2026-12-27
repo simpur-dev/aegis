@@ -1,9 +1,10 @@
 <script setup lang="ts">
+import { vGlide } from '@/utils/tabGlide'
 /** 会话页与侧栏共用一份会话。所有动作只填草稿，提案的最终状态只认后台回执。 */
 import { message } from 'ant-design-vue'
 import {
   ApartmentOutlined, ArrowRightOutlined, BellOutlined, CloseOutlined, CopyOutlined, HistoryOutlined,
-  DownOutlined, EditOutlined, InfoCircleOutlined, LockOutlined, MessageOutlined, PlayCircleOutlined,
+  DownOutlined, EditOutlined, ExperimentOutlined, FullscreenExitOutlined, FullscreenOutlined, InboxOutlined, InfoCircleOutlined, LockOutlined, MessageOutlined, PlayCircleOutlined,
   PlusOutlined, ReloadOutlined, RightOutlined, SearchOutlined, SendOutlined, SettingOutlined,
   TeamOutlined, ThunderboltOutlined, ToolOutlined, UploadOutlined, UserOutlined,
 } from '@ant-design/icons-vue'
@@ -14,6 +15,9 @@ import type { ComponentPublicInstance } from 'vue'
 import type { ActionSpecDto, AssistantFrame, ConfirmResultDto, ProposalFrame } from '@/api/assistant'
 import { AssistantApiError, assistantApi, assistantIdentity, CHAT_LIMITS, hasPlanSteps } from '@/api/assistant'
 import { operatorSeat } from '@/api/operatorSeat'
+import { pendingOverview } from './pendingOverview'
+import { useAssistantContext } from './assistantContext'
+import AssistantProcess from './AssistantProcess.vue'
 import AssistantResult from './AssistantResult.vue'
 import ResearchReceipt from './ResearchReceipt.vue'
 import ReportForm from '@/components/reports/ReportForm.vue'
@@ -21,11 +25,12 @@ import AlertStack from '@/components/assistant/AlertStack.vue'
 import HandlingBar from '@/components/assistant/HandlingBar.vue'
 import { useAssistantCapabilities } from '@/composables/useAssistantCapabilities'
 import { useAssistantSession } from '@/composables/useAssistantSession'
-import { useAlerts } from '@/composables/useAlerts'
-import { useConversationModel } from '@/composables/useConversationModel'
+import { OVERVIEW_SOURCE_LABELS, type OverviewSource } from '@/api/overview'
+import { alertSource, useAlerts } from '@/composables/useAlerts'
+import { revealInChat, useConversationModel } from '@/composables/useConversationModel'
 import { useHandlingSpace } from '@/composables/useHandlingSpace'
 import { frameText, proposalText } from '@/utils/frameText'
-import { formatOperatingTime } from '@/utils/clock'
+import { formatOperatingTime, operatingClock } from '@/utils/clock'
 
 const props = withDefaults(defineProps<{ mode?: 'page' | 'dock' }>(), { mode: 'page' })
 const narrowViewport = useMediaQuery('(max-width: 720px)')
@@ -43,12 +48,11 @@ const {
 // 时间线与会话号在组件外面：换菜单、换容器（页面 ↔ 抽屉）都还得接得上
 const {
   frames, sentTexts, sessionId, decisions, draft, reporter, regionCode, streaming, streamError, clearTimeline, newConversation,
-  pendingText, refreshProposal, send, stopStream, handlingWarning,
+  pendingText, recoverableQuestion, refreshProposal, send, stopStream, handlingWarning,
 } = useAssistantSession()
 const { turns, mainFrames, quietFrames } = useConversationModel(frames, sentTexts)
 
-// 输入下一句话时不重复格式化历史大结果。已处理的提案只在过程记录里保留最初的确认提醒。
-const processText = new WeakMap<AssistantFrame, string>()
+// 已处理的提案只在过程记录中保留最初的确认提醒。原始结果按需展开。
 const displayTurns = computed(() => turns.value.map(turn => {
   const primary = mainFrames(turn)
   const errors = new Set(primary.flatMap(frame => frame.type === 'error' ? [frame.message.trim()] : []))
@@ -59,12 +63,8 @@ const displayTurns = computed(() => turns.value.map(turn => {
     if (reviewed) quiet.add(frame)
     return !reviewed && !errors.has(frame.text.trim())
   })
-  const process = turn.frames.filter(frame => quiet.has(frame)).map(frame => {
-    const text = processText.get(frame) ?? frameText(frame)
-    processText.set(frame, text)
-    return { type: frame.type, text }
-  })
-  return { ...turn, visible, process }
+  const process = turn.frames.filter(frame => quiet.has(frame))
+  return { ...turn, visible, process, pending: pendingOverview(turn.frames) }
 }))
 
 function conciseAnswer(frames: AssistantFrame[], fallback: string): string {
@@ -110,10 +110,46 @@ const shortcutsId = useId()
 const dockPane = ref<'alerts' | 'handling' | null>(null)
 const panelRoot = ref<HTMLElement | null>(null)
 const pendingAlertsOnly = ref(false)
+const alertSourceFilter = ref<OverviewSource | ''>('')
 const dockPaneId = useId()
-const { openCards, urgentCards, refresh: refreshAlerts } = useAlerts()
+const { openCards, urgentCards, urgentCount, urgentCounts, openCounts, badgeCount, urgentDrillCount, lastSyncAt, syncError, atListLimit, refresh: refreshAlerts } = useAlerts()
 const { spaces, currentSpaceId, selectWarning, detail: handlingDetail, refresh: refreshHandling } = useHandlingSpace()
-const recentAlert = computed(() => urgentCards.value.find(card => !card.drill) ?? urgentCards.value[0])
+const { context: routeContext } = useAssistantContext()
+const hiddenContext = ref('')
+const selectedContext = computed(() => {
+  const item = routeContext.value
+  if (!item || item.id === hiddenContext.value || !capabilities.value?.actions.some(a => a.action === item.action && a.allowed)) return
+  const card = item.key === 'warning' ? openCards.value.find(row => row.warning_id === item.id) : undefined
+  return { ...item, title: card?.title, source: card && OVERVIEW_SOURCE_LABELS[alertSource(card)] }
+})
+const recentAlert = computed(() => urgentCards.value.find(card => alertSource(card) === 'field')
+  ?? urgentCards.value.find(card => alertSource(card) === 'unverified') ?? urgentCards.value[0])
+const drillsOnly = computed(() => badgeCount.value > 0 && openCounts.value.drill === badgeCount.value)
+const pendingSources = computed(() => {
+  const groups = new Map<OverviewSource, number>()
+  for (const key of Object.keys(OVERVIEW_SOURCE_LABELS) as OverviewSource[]) {
+    const count = urgentCounts.value[key]
+    if (count) groups.set(key, count)
+  }
+  if (urgentDrillCount.value === urgentCount.value) {
+    return [{ key: 'field', name: '现场待确认', count: groups.get('field') ?? 0 }]
+  }
+  return (Object.keys(OVERVIEW_SOURCE_LABELS) as OverviewSource[])
+    .filter(key => groups.has(key) || key === 'field')
+    .map(key => ({ key, name: OVERVIEW_SOURCE_LABELS[key], count: groups.get(key) ?? 0 }))
+})
+const syncClock = computed(() => lastSyncAt.value ? operatingClock(new Date(lastSyncAt.value).toISOString()) : '')
+const pendingHeadline = computed(() => {
+  const count = urgentCount.value
+  if (!count) return lastSyncAt.value && !syncError.value ? '暂无待确认的红橙告警' : '今天想了解什么？'
+  if (count === urgentDrillCount.value) return `${count} 条演练告警待确认`
+  return `${count} 条红橙告警待确认`
+})
+const focusedPane = ref<PaneKind | null>(null)
+function toggleSize(kind: PaneKind) {
+  focusedPane.value = focusedPane.value === kind ? null : kind
+}
+watch(compact, () => { focusedPane.value = null })
 const selectedWarning = computed(() => spaces.value.find(space => space.space_id === currentSpaceId.value)?.warning_id)
 // 整页刷新时按预警编号恢复，近期列表外的记录也可以直接查看。
 const savedWarning = handlingWarning.value
@@ -130,7 +166,7 @@ watch(() => frames.value.at(-1), (frame) => {
   handlingWarning.value = frame.warning_id
   selectWarning(frame.warning_id)
 }, { flush: 'sync' })
-const dockAlertCount = computed(() => openCards.value.length)
+const dockAlertCount = badgeCount
 const dockHandlingCount = computed(() => handlingDetail.value?.tasks_total ?? 0)
 const canTransferTask = computed(() => !operatorSeat.value ||
   capabilities.value?.actions.find(action => action.action === 'task.transfer')?.allowed !== false)
@@ -149,7 +185,10 @@ watch(assistantIdentity, () => {
 })
 
 function toggleDockPane(pane: 'alerts' | 'handling'): void {
-  if (pane === 'alerts') pendingAlertsOnly.value = false
+  if (pane === 'alerts') {
+    pendingAlertsOnly.value = false
+    alertSourceFilter.value = ''
+  }
   dockPane.value = dockPane.value === pane ? null : pane
 }
 async function returnToChat(): Promise<void> {
@@ -157,22 +196,34 @@ async function returnToChat(): Promise<void> {
   await nextTick()
   scrollHost.value?.focus({ preventScroll: true })
 }
+function focusPane(id: 'handling-bar' | 'alert-stack') {
+  const element = panelRoot.value?.querySelector<HTMLElement>('[data-testid="' + id + '"]')
+  const body = element?.closest<HTMLElement>('.dockpane, .side-pane__body')
+  if (body) body.scrollTop = 0
+  element?.focus({ preventScroll: true })
+}
 async function showRelatedTasks(warningId: string): Promise<void> {
   selectWarning(warningId)
   if (compact.value) dockPane.value = 'handling'
+  else if (focusedPane.value) focusedPane.value = 'handling'
   await nextTick()
-  panelRoot.value?.querySelector<HTMLElement>('[data-testid="handling-bar"]')?.focus()
+  focusPane('handling-bar')
 }
 async function showPendingAlerts(): Promise<void> {
+  alertSourceFilter.value = ''
   pendingAlertsOnly.value = true
   if (compact.value) dockPane.value = 'alerts'
+  else if (focusedPane.value) focusedPane.value = 'alerts'
   await nextTick()
-  panelRoot.value?.querySelector<HTMLElement>('[data-testid="alert-stack"]')?.focus()
+  focusPane('alert-stack')
 }
 async function showSeatSetup(): Promise<void> {
   if (compact.value) dockPane.value = 'alerts'
+  else if (focusedPane.value) focusedPane.value = 'alerts'
   await nextTick()
   const alerts = panelRoot.value?.querySelector<HTMLElement>('[data-testid="alert-stack"]')
+  const settings = alerts?.querySelector('details.seat-settings')
+  if (settings instanceof HTMLDetailsElement) settings.open = true
   const field = operatorSeat.value && needsPersonalKey.value ? 'assistant-key' : 'alert-seat'
   const input = alerts?.querySelector<HTMLInputElement>(`[data-testid="${field}"]:not(:disabled)`)
   const target = input ?? alerts
@@ -197,6 +248,9 @@ function onDockEscape(ev: KeyboardEvent): void {
   if (compact.value && dockPane.value !== null) {
     root.querySelector<HTMLButtonElement>(`[data-testid="dock-toggle-${dockPane.value}"]`)?.focus()
     dockPane.value = null
+  } else if (focusedPane.value && ev.target instanceof Element && ev.target.closest('.side')) {
+    root.querySelector<HTMLButtonElement>(`[data-testid="expand-${focusedPane.value}"]`)?.focus()
+    focusedPane.value = null
   } else if (resetRequest.value || replacementExample.value) {
     resetRequest.value = null
     replacementExample.value = ''
@@ -240,6 +294,10 @@ function updateScrollPosition(): void {
   followsLatest.value = el.scrollHeight - el.scrollTop - el.clientHeight < 56
   const last = lastTurn(el)
   anchoredAtStart = !!last && Math.abs(last.getBoundingClientRect().top - el.getBoundingClientRect().top - 12) < 8
+}
+function revealRows(event: Event): void {
+  const turn = (event.currentTarget as HTMLElement).closest('.turn')
+  revealInChat(turn?.querySelector<HTMLElement>('.result__rows') ?? null, true)
 }
 function jumpToLatest(): void {
   const el = scrollHost.value
@@ -383,6 +441,12 @@ const reporterInvalid = computed(() => {
 })
 const regionInvalid = computed(() => Boolean(regionCode.value.trim()) && !CHAT_LIMITS.region_code.pattern.test(regionCode.value.trim()))
 
+const retryReady = computed(() => !!recoverableQuestion.value && draft.value.trim() === recoverableQuestion.value)
+function recoverQuestion() {
+  if (retryReady.value) submitPrompt()
+  else fillExample(recoverableQuestion.value)
+}
+
 function submitPrompt(): void {
   if (sampleId.value) {
     applyExample(draft.value)
@@ -404,10 +468,12 @@ function submitPrompt(): void {
 
 // 首屏先给能直接得到结果的查询。需要对象编号的操作放入可搜索的指令清单。
 const QUICK_TASKS = [
+  { action: 'warning.pending', title: '待确认告警', icon: InboxOutlined },
   { action: 'warning.list', title: '查询预警', icon: BellOutlined },
   { action: 'chain.list', title: '最近事件', icon: ApartmentOutlined },
   { action: 'history.query', title: '历史灾情', icon: HistoryOutlined },
   { action: 'agent.list', title: '在线智能体', icon: TeamOutlined },
+  { action: 'research.query', title: '研究进展', icon: ExperimentOutlined },
   { action: 'drill.start', title: '发起演练', icon: PlayCircleOutlined },
   { action: 'report.submit', title: '上报险情', icon: UploadOutlined },
 ] as const
@@ -420,7 +486,7 @@ const ROLE_LABELS: Record<string, string> = { duty: '值班员', lead: '值班�
 const quickTasks = computed(() => QUICK_TASKS.flatMap((task) => {
   const spec = capabilities.value?.actions.find((action) => action.action === task.action)
   return spec ? [{ ...task, spec }] : []
-}).slice(0, 4))
+}).slice(0, 6))
 function commandExample(spec: ActionSpecDto): string {
   if (spec.action === 'history.query' && regionCode.value.trim() && !regionInvalid.value) {
     return spec.example.replace(/\b\d{6}\b/, regionCode.value.trim())
@@ -660,12 +726,8 @@ function decisionText(actionId: string): string {
   return `${label}：${result.reason ?? result.error ?? '后端未给出原因'}`
 }
 
-/**
- * 右栏竖排拉杆：满栏里两块面板高度互补——拖一块的另一块让位，
- * 否则默认各半时栏已填满，拉杆第一步就拖不动（上一轮横排实测过的死局）。
- * 拖动习语与驾驶舱同一份：pointer capture + rAF 合帧直写 DOM，pointerup 才提交记忆，
- * 手势期间不改响应式状态，免掉逐发回流。
- */
+// 只有一条可移动的分界线。它的位置等于上方告警面板的高度，处置空间填满剩余高度。
+const paneId = useId()
 type PaneKind = 'alerts' | 'handling'
 const PANE_MIN = 160
 const PANE_GAP = 16
@@ -706,12 +768,6 @@ function setPaneRef(kind: PaneKind, el: Element | ComponentPublicInstance | null
   else handlingPaneRef.value = html
 }
 
-function paneEl(kind: PaneKind): HTMLElement | null {
-  return kind === 'alerts' ? alertsPaneRef.value : handlingPaneRef.value
-}
-function otherKind(kind: PaneKind): PaneKind {
-  return kind === 'alerts' ? 'handling' : 'alerts'
-}
 function columnHeight(): number {
   return sideBudget.value || sideColRef.value?.clientHeight || 0
 }
@@ -734,99 +790,98 @@ function rememberPane(kind: PaneKind, height: number | null): void {
     /* 存储不可用时只记这一屏 */
   }
 }
-/** 互补落地：一块定高，另一块拿剩下的；两块一起记，刷新后仍是同一道缝。 */
-function commitPair(kind: PaneKind, height: number): void {
-  const rest = Math.max(PANE_MIN, columnHeight() - PANE_GAP - height)
-  rememberPane(kind, height)
-  rememberPane(otherKind(kind), rest)
-  paintPair(kind, height, rest)
-}
-/** 记忆可能来自更高的屏：栏高量出来后按当前预算重新夹一次，否则右栏会溢出视口。 */
-function reconcilePanes(): void {
-  const col = columnHeight()
-  if (col <= 0) return
-  const { alerts, handling } = paneHeights
-  if (alerts === null && handling === null) return
-  const anchorKind: PaneKind = alerts !== null ? 'alerts' : 'handling'
-  const anchor = clampPane((alerts ?? handling) as number)
-  const rest = Math.max(PANE_MIN, col - PANE_GAP - anchor)
-  if (paneHeights[anchorKind] === anchor && paneHeights[otherKind(anchorKind)] === rest) return
-  commitPair(anchorKind, anchor)
-}
-function paintPair(kind: PaneKind, height: number, rest: number): void {
-  for (const [k, h] of [[kind, height], [otherKind(kind), rest]] as ReadonlyArray<readonly [PaneKind, number]>) {
-    const el = paneEl(k)
-    if (el === null) continue
-    el.style.height = `${h}px`
-    el.querySelector('.side-pane__handle')?.setAttribute('aria-valuenow', String(h))
-  }
+function handlingHeight(alerts: number): number {
+  return Math.max(PANE_MIN, columnHeight() - PANE_GAP - alerts)
 }
 
-let dragKind: PaneKind | null = null
+function paintPair(alerts: number | null, handling: number | null): void {
+  const upper = alertsPaneRef.value
+  const lower = handlingPaneRef.value
+  if (upper) upper.style.height = alerts === null ? '' : alerts + 'px'
+  if (lower) lower.style.height = handling === null ? '' : handling + 'px'
+  sideColRef.value?.querySelector('.side-pane__handle')?.setAttribute('aria-valuenow', String(alerts ?? paneDefault()))
+}
+
+function commitPair(alerts: number): void {
+  const handling = handlingHeight(alerts)
+  rememberPane('alerts', alerts)
+  rememberPane('handling', handling)
+  paintPair(alerts, handling)
+}
+
+/** 兼容旧版单边高度记忆，窗口变矮时为两块面板都留出最小高度。 */
+function reconcilePanes(): void {
+  const col = columnHeight()
+  const { alerts, handling } = paneHeights
+  if (col <= 0 || (alerts === null && handling === null)) return
+  const height = clampPane(alerts ?? (col - PANE_GAP - (handling ?? 0)))
+  if (alerts !== height || handling !== handlingHeight(height)) commitPair(height)
+}
+
+let dragPointer: number | null = null
 let dragStartY = 0
 let dragStartH = 0
 let dragLastY = 0
 let dragRaf = 0
 
-function writePaneHeight(): void {
-  dragRaf = 0
-  if (dragKind === null) return
-  const height = clampPane(dragStartH + (dragLastY - dragStartY))
-  paintPair(dragKind, height, Math.max(PANE_MIN, columnHeight() - PANE_GAP - height))
+function currentAlertsHeight(): number {
+  return paneHeights.alerts ?? (alertsPaneRef.value?.getBoundingClientRect().height || paneDefault())
 }
 
-function onPaneHandleDown(event: PointerEvent, kind: PaneKind): void {
-  if (dragKind !== null) return
-  const el = paneEl(kind)
-  if (el === null) return
-  dragKind = kind
+function writePaneHeight(): void {
+  dragRaf = 0
+  if (dragPointer === null) return
+  const height = clampPane(dragStartH + dragLastY - dragStartY)
+  paintPair(height, handlingHeight(height))
+}
+
+function onPaneHandleDown(event: PointerEvent): void {
+  if (dragPointer !== null || (event.pointerType === 'mouse' && event.button !== 0)) return
+  const handle = event.currentTarget as HTMLElement
+  handle.setPointerCapture(event.pointerId)
+  dragPointer = event.pointerId
   dragStartY = dragLastY = event.clientY
-  dragStartH = paneHeights[kind] ?? (el.getBoundingClientRect().height || paneDefault())
-  ;(event.currentTarget as HTMLElement).setPointerCapture(event.pointerId)
-  el.classList.add('is-resizing')
+  dragStartH = currentAlertsHeight()
+  handle.classList.add('is-resizing')
 }
 
 function onPaneHandleMove(event: PointerEvent): void {
-  if (dragKind === null) return
+  if (dragPointer !== event.pointerId) return
   dragLastY = event.clientY
   if (dragRaf === 0) dragRaf = requestAnimationFrame(writePaneHeight)
 }
 
 function onPaneHandleUp(event: PointerEvent): void {
-  if (dragKind === null) return
-  const kind = dragKind
-  dragKind = null
-  paneEl(kind)?.classList.remove('is-resizing')
+  if (dragPointer !== event.pointerId) return
+  dragPointer = null
   if (dragRaf !== 0) {
     cancelAnimationFrame(dragRaf)
     dragRaf = 0
   }
-  if (dragLastY !== dragStartY) commitPair(kind, clampPane(dragStartH + (dragLastY - dragStartY)))
+  // 仅正常松手时记住位置，触控取消、丢失捕获或拖回原位时撤销临时尺寸。
+  if (event.type === 'pointerup' && event.clientY !== dragStartY) {
+    commitPair(clampPane(dragStartH + event.clientY - dragStartY))
+  } else {
+    paintPair(paneHeights.alerts, paneHeights.handling)
+  }
   const handle = event.currentTarget as HTMLElement
+  handle.classList.remove('is-resizing')
   if (handle.hasPointerCapture(event.pointerId)) handle.releasePointerCapture(event.pointerId)
 }
 
-function onPaneHandleKey(event: KeyboardEvent, kind: PaneKind): void {
-  const el = paneEl(kind)
-  if (el === null) return
-  const current = paneHeights[kind] ?? (el.getBoundingClientRect().height || paneDefault())
+function onPaneHandleKey(event: KeyboardEvent): void {
+  const current = currentAlertsHeight()
   const steps: Record<string, number> = { ArrowDown: current + 24, ArrowUp: current - 24, Home: PANE_MIN, End: paneMax() }
   const next = steps[event.key]
   if (next === undefined) return
   event.preventDefault()
-  commitPair(kind, clampPane(next))
+  commitPair(clampPane(next))
 }
 
-/** 双击复位 = 两块一起回默认各半，并把两份记忆都清掉。 */
 function resetPane(): void {
   rememberPane('alerts', null)
   rememberPane('handling', null)
-  for (const k of ['alerts', 'handling'] as const) {
-    const el = paneEl(k)
-    if (el === null) continue
-    el.style.height = ''
-    el.querySelector('.side-pane__handle')?.setAttribute('aria-valuenow', String(paneDefault()))
-  }
+  paintPair(null, null)
 }
 
 /* 值班台默认适配首屏。列表单独滚动，拉杆可调整整台高度。 */
@@ -965,7 +1020,7 @@ onBeforeUnmount(() => {
   if (dragRaf !== 0) cancelAnimationFrame(dragRaf)
   if (deskDragRaf !== 0) cancelAnimationFrame(deskDragRaf)
 })
-const emitResearch = defineEmits<{ (event: 'research-navigate'): void }>()
+const emit = defineEmits<{ (event: 'navigate'): void }>()
 </script>
 
 <template>
@@ -980,7 +1035,7 @@ const emitResearch = defineEmits<{ (event: 'research-navigate'): void }>()
       <div class="chat">
         <!-- 窄屏一次只展示对话、在案告警、处置空间中的一块。 -->
         <template v-if="compact">
-          <div class="dockbar" role="group" aria-label="值班工具" data-testid="dock-bar">
+          <div v-glide class="dockbar" role="group" aria-label="值班工具" data-testid="dock-bar">
             <button
               type="button"
               class="dockbar__button"
@@ -992,8 +1047,8 @@ const emitResearch = defineEmits<{ (event: 'research-navigate'): void }>()
               @click="toggleDockPane('alerts')"
             >
               <BellOutlined aria-hidden="true" />
-              <span>在案告警</span>
-              <span v-if="dockAlertCount > 0" class="dockbar__badge is-alert" data-testid="dock-badge-alerts">{{ dockAlertCount }}</span>
+              <span>{{ drillsOnly ? '演练告警' : '在案告警' }}</span>
+              <span v-if="dockAlertCount > 0" class="dockbar__badge" :class="{ 'is-alert': !drillsOnly }" data-testid="dock-badge-alerts">{{ dockAlertCount }}</span>
               <RightOutlined class="dockbar__chevron" aria-hidden="true" />
             </button>
             <button
@@ -1014,11 +1069,24 @@ const emitResearch = defineEmits<{ (event: 'research-navigate'): void }>()
           </div>
           <Transition name="dockpane">
             <div v-if="dockPane !== null" :id="dockPaneId" class="dockpane" data-testid="dock-pane">
-              <AlertStack v-show="dockPane === 'alerts'" v-model:pending-only="pendingAlertsOnly" :selected-warning="selectedWarning" assistant @ask="fillExample" />
+              <AlertStack v-show="dockPane === 'alerts'" v-model:pending-only="pendingAlertsOnly" v-model:source="alertSourceFilter" :selected-warning="selectedWarning" assistant @ask="fillExample" @tasks="showRelatedTasks" />
               <HandlingBar v-show="dockPane === 'handling'" :can-transfer="canTransferTask" @request-seat="showSeatSetup" />
             </div>
           </Transition>
         </template>
+        <div v-if="selectedContext && (!compact || !dockPane)" class="linked-object" data-testid="assistant-context">
+          <button type="button" class="linked-object__ask" :title="selectedContext.question"
+            data-testid="context-question" @click="fillExample(selectedContext.question)">
+            <span class="linked-object__title">
+              <strong>{{ selectedContext.source || '当前' }}{{ selectedContext.label }}</strong>
+              <span>{{ selectedContext.id }}</span>
+            </span>
+            <span class="linked-object__action">{{ selectedContext.verb }} <ArrowRightOutlined aria-hidden="true" /></span>
+          </button>
+          <button type="button" class="composer__tool" aria-label="收起当前对象" @click="hiddenContext = selectedContext.id">
+            <CloseOutlined aria-hidden="true" />
+          </button>
+        </div>
         <div
           v-show="!compact || dockPane === null"
           ref="scrollHost"
@@ -1050,13 +1118,25 @@ const emitResearch = defineEmits<{ (event: 'research-navigate'): void }>()
           :data-testid="hasConversation ? undefined : 'timeline-empty'"
         >
           <section v-if="!hasConversation && !catalogVisible && !capabilitiesError" class="welcome__intro">
-            <h2>今天想了解什么？</h2>
-            <p>{{ compact ? '查预警、看依据，也可以继续追问。' : '从预警、事件或区域开始，继续追问定级依据和处置预案。' }}</p>
+            <div v-if="syncClock && !selectedContext && !syncError" class="welcome__sync">
+              <span aria-hidden="true"></span>告警台账 · {{ syncClock }} 更新
+            </div>
+            <h2>{{ selectedContext ? selectedContext.title || selectedContext.verb : pendingHeadline }}</h2>
+            <p v-if="selectedContext">点上方「{{ selectedContext.verb }}」填入问题，确认后发送。</p>
+            <p v-else-if="syncError" role="status">告警同步暂停{{ lastSyncAt ? '，显示上次记录' : '' }}。<button type="button" @click="refreshAlerts()">重试</button></p>
+            <p v-else-if="atListLimit" role="status">已显示 {{ openCards.length }} / {{ badgeCount }} 条在案告警，可在列表中继续加载。</p>
+            <div v-else-if="urgentCount" class="welcome__sources">
+              <span v-for="group in pendingSources" :key="group.key" :class="{ 'is-urgent': group.key === 'field' && group.count > 0 }">
+                {{ group.name }} <b>{{ group.count }}</b> 条
+              </span>
+              <button type="button" data-testid="welcome-pending" @click="showPendingAlerts">查看待确认 <RightOutlined aria-hidden="true" /></button>
+            </div>
+            <p v-else>选择常用查询，或直接输入想了解的问题。</p>
           </section>
-          <button v-if="compact && recentAlert?.warning_id && !catalogVisible && !hasConversation" type="button"
+          <button v-if="compact && !selectedContext && recentAlert?.warning_id && !catalogVisible && !hasConversation" type="button"
             data-testid="recent-alert" class="recent-alert" @click="fillExample('解释预警 ' + recentAlert.warning_id)">
             <span class="recent-alert__meta">
-              <span>待确认{{ recentAlert.drill ? ' · 演练' : '' }}</span>
+              <span>{{ OVERVIEW_SOURCE_LABELS[alertSource(recentAlert)] }} · 待确认</span>
               <time :datetime="recentAlert.created_at" title="北京时间">{{ formatOperatingTime(recentAlert.created_at) }}</time>
             </span>
             <span class="recent-alert__title">
@@ -1082,12 +1162,13 @@ const emitResearch = defineEmits<{ (event: 'research-navigate'): void }>()
               </button>
             </header>
 
-            <div v-if="!catalogVisible" class="welcome__grid" data-testid="quick-tasks">
+            <div v-if="!catalogVisible" class="welcome__grid" :class="{ 'welcome__grid--grouped': quickTasks.length === 6 && quickTasks[0].action === 'warning.pending' && quickTasks[1].action === 'warning.list' }" data-testid="quick-tasks">
               <button
                 v-for="task in quickTasks"
                 :key="task.action"
                 type="button"
                 class="quick-task"
+                :data-action="task.action"
                 :class="requirement(task.spec) ? 'is-denied' : 'is-available'"
                 :data-testid="`action-${task.action}`"
                 :disabled="!task.spec.example"
@@ -1240,8 +1321,28 @@ const emitResearch = defineEmits<{ (event: 'research-navigate'): void }>()
                 </div>
 
                 <!-- 回答是主回复 -->
-                <div v-else-if="frame.type === 'answer'" class="frame frame--answer" :data-testid="`frame-${frame.type}`">
-                  <span class="body" aria-live="polite">{{ conciseAnswer(turn.frames, frame.text) }}</span>
+                <div v-else-if="frame.type === 'answer'" class="frame frame--answer" :class="{ 'frame--pending': turn.pending }" :data-testid="`frame-${frame.type}`">
+                  <div v-if="turn.pending" class="pending-summary" data-testid="pending-summary" aria-live="polite">
+                    <div class="pending-summary__head">
+                      <strong>{{ turn.pending.title }}</strong>
+                      <span>共 {{ turn.pending.total }} 条</span>
+                    </div>
+                    <div class="pending-summary__groups">
+                      <span v-for="group in turn.pending.groups" :key="group.key" :class="{ 'is-urgent': group.key === 'field' && group.value }">
+                        {{ group.label }} <b>{{ group.value }}</b> 条
+                      </span>
+                    </div>
+                    <div class="pending-summary__foot">
+                      <span>截至 {{ turn.pending.at }} · 北京时间</span>
+                      <button v-if="compact && turn.pending.shown" type="button" class="pending-summary__jump" data-testid="jump-results"
+                        @click="revealRows">查看这 {{ turn.pending.shown }} 条 <DownOutlined aria-hidden="true" /></button>
+                      <span v-else-if="turn.pending.shown < turn.pending.total">已列最近 {{ turn.pending.shown }} 条</span>
+                      <button v-if="turn.pending.question && (turn.pending.regionCode || !regionCode.trim())"
+                        type="button" data-testid="more-pending" :title="'填入「' + turn.pending.question + '」'"
+                        @click="fillExample(turn.pending.question)">查最近 {{ turn.pending.limit }} 条 <ArrowRightOutlined aria-hidden="true" /></button>
+                    </div>
+                  </div>
+                  <span v-else class="body" aria-live="polite">{{ conciseAnswer(turn.frames, frame.text) }}</span>
                   <button class="reply-copy" type="button" aria-label="复制完整回复" title="复制完整回复" data-testid="copy-answer" @click="copyReply(completeAnswer(turn.frames, frame.text))">
                     <CopyOutlined aria-hidden="true" />
                   </button>
@@ -1263,16 +1364,10 @@ const emitResearch = defineEmits<{ (event: 'research-navigate'): void }>()
                 </div>
               </template>
 
-              <ResearchReceipt :frames="turn.frames" :decisions="decisions" @navigate="emitResearch('research-navigate')" />
-              <AssistantResult :frames="turn.frames" @ask="fillExample" @tasks="showRelatedTasks" />
+              <ResearchReceipt :frames="turn.frames" :decisions="decisions" @navigate="emit('navigate')" />
+              <AssistantResult :frames="turn.frames" @navigate="emit('navigate')" @ask="fillExample" @tasks="showRelatedTasks" />
 
-              <details v-if="turn.process.length" class="process">
-                <summary><RightOutlined aria-hidden="true" /> 查看处理过程 <span>{{ turn.process.length }} 步</span></summary>
-                <div v-for="(frame, frameIndex) in turn.process" :key="frameIndex" class="frame" :data-testid="`frame-${frame.type}`">
-                  <span class="kind">{{ frameLabels[frame.type] }}</span>
-                  <span class="body">{{ frame.text }}</span>
-                </div>
-              </details>
+              <AssistantProcess v-if="turn.process.length" :frames="turn.process" :labels="frameLabels" :actions="capabilities?.actions" />
             </div>
           </div>
         </template>
@@ -1300,6 +1395,10 @@ const emitResearch = defineEmits<{ (event: 'research-navigate'): void }>()
       <div v-show="!compact || !dockPane" class="composer" data-testid="assistant-composer">
         <div v-if="streamError" role="status" class="error" data-testid="stream-error">
           <span>{{ streamError }}</span>
+          <button v-if="recoverableQuestion && !replacementExample" type="button" class="composer__tool retry"
+            data-testid="retry-stream" @click="recoverQuestion">
+            {{ retryReady ? '重试原问题' : '找回原问题' }}
+          </button>
           <button type="button" class="composer__tool" aria-label="关闭提示" @click="streamError = ''"><CloseOutlined aria-hidden="true" /></button>
         </div>
         <div v-if="replacementExample" class="composer__suggestion" role="group" aria-label="替换草稿">
@@ -1377,7 +1476,7 @@ const emitResearch = defineEmits<{ (event: 'research-navigate'): void }>()
             </div>
             <div class="composer__actions">
               <a-button v-if="streaming" danger size="small" data-testid="stop" @click="stopStream">停止</a-button>
-              <a-button v-else type="primary" data-testid="send" :disabled="!!sampleId || !!deniedExample" @click="submitPrompt">
+              <a-button v-else type="primary" data-testid="send" :class="{ 'is-empty': !draft.trim() }" :disabled="!!sampleId || !!deniedExample" @click="submitPrompt">
                 <template #icon><SendOutlined aria-hidden="true" /></template>
                 发送
               </a-button>
@@ -1408,40 +1507,65 @@ const emitResearch = defineEmits<{ (event: 'research-navigate'): void }>()
       </div>
       </div>
 
-      <!-- 右栏：在案告警 上、处置空间 下，竖排满高；每板底边一条拉杆，两板高度互补 -->
-      <div v-if="!compact" ref="sideColRef" class="side" data-testid="assistant-side">
-        <section
-          v-for="pane in PANES"
-          :key="pane.kind"
-          :ref="(el) => setPaneRef(pane.kind, el)"
-          class="side-pane"
-          :class="`side-pane--${pane.kind}`"
-          :style="paneHeights[pane.kind] !== null ? { height: `${paneHeights[pane.kind]}px` } : undefined"
-          :data-testid="`${pane.kind}-pane`"
-        >
-          <div class="side-pane__body">
-            <AlertStack v-if="pane.kind === 'alerts'" v-model:pending-only="pendingAlertsOnly" :selected-warning="selectedWarning" assistant @ask="fillExample" />
-            <HandlingBar v-else :can-transfer="canTransferTask" @request-seat="showSeatSetup" />
-          </div>
+      <div v-if="!compact" ref="sideColRef" class="side" data-testid="assistant-side" :style="{ '--pane-gap': PANE_GAP + 'px' }">
+        <template v-for="pane in PANES" :key="pane.kind">
+          <section
+            :id="paneId + '-' + pane.kind"
+            :ref="(el) => setPaneRef(pane.kind, el)"
+            class="side-pane"
+            v-show="!focusedPane || focusedPane === pane.kind"
+            :class="[`side-pane--${pane.kind}`, { 'is-full': focusedPane === pane.kind }]"
+            :style="!focusedPane && paneHeights[pane.kind] !== null ? { height: `${paneHeights[pane.kind]}px` } : undefined"
+            :data-testid="`${pane.kind}-pane`"
+          >
+            <div class="side-pane__body">
+              <component
+                :is="pane.kind === 'alerts' ? AlertStack : HandlingBar"
+                v-bind="pane.kind === 'alerts'
+                  ? { assistant: true, pendingOnly: pendingAlertsOnly, source: alertSourceFilter, selectedWarning }
+                  : { canTransfer: canTransferTask }"
+                @tasks="showRelatedTasks"
+                @update:pending-only="pendingAlertsOnly = $event"
+                @update:source="alertSourceFilter = $event"
+                @ask="fillExample"
+                @request-seat="showSeatSetup"
+              >
+                <template #size>
+                  <button class="side-pane__size" type="button" :data-testid="`expand-${pane.kind}`"
+                    :title="focusedPane ? '恢复分栏' : '展开' + pane.label"
+                    :aria-label="focusedPane ? '恢复分栏' : '展开' + pane.label"
+                    :aria-pressed="focusedPane === pane.kind" @click="toggleSize(pane.kind)">
+                    <FullscreenExitOutlined v-if="focusedPane" aria-hidden="true" />
+                    <FullscreenOutlined v-else aria-hidden="true" />
+                  </button>
+                </template>
+              </component>
+            </div>
+          </section>
           <div
+            v-if="pane.kind === 'alerts' && !focusedPane"
             class="side-pane__handle"
-            role="slider"
+            role="separator"
+            aria-orientation="horizontal"
             tabindex="0"
-            :aria-label="`拖动调整「${pane.label}」面板高度（上下方向键微调，双击复位）`"
+            aria-label="调整在案告警与处置空间的分界线"
+            :aria-controls="paneId + '-alerts ' + paneId + '-handling'"
+            title="上下拖动或按方向键调整分栏，双击恢复等高"
             :aria-valuemin="PANE_MIN"
             :aria-valuemax="paneMax()"
-            :aria-valuenow="paneHeights[pane.kind] ?? paneDefault()"
-            :data-testid="`${pane.kind}-pane-handle`"
-            @pointerdown="onPaneHandleDown($event, pane.kind)"
+            :aria-valuenow="paneHeights.alerts ?? paneDefault()"
+            data-testid="alerts-pane-handle"
+            @pointerdown="onPaneHandleDown"
             @pointermove="onPaneHandleMove"
             @pointerup="onPaneHandleUp"
             @pointercancel="onPaneHandleUp"
-            @keydown="onPaneHandleKey($event, pane.kind)"
+            @lostpointercapture="onPaneHandleUp"
+            @keydown="onPaneHandleKey"
             @dblclick="resetPane()"
           >
             <span class="side-pane__grip" aria-hidden="true"></span>
           </div>
-        </section>
+        </template>
       </div>
     </div>
 
@@ -1487,7 +1611,8 @@ const emitResearch = defineEmits<{ (event: 'research-navigate'): void }>()
   --assistant-surface: var(--aeg-color-overview-panel);
   --assistant-card-base: var(--aeg-color-overview-tile);
   --assistant-card-top: var(--aeg-color-card);
-  --assistant-card-fill: var(--assistant-card-base);
+  --assistant-card-fill: linear-gradient(120deg, color-mix(in srgb, var(--assistant-card-base) 93%, var(--assistant-accent)), var(--assistant-card-base) 76%);
+  --assistant-wash: radial-gradient(ellipse at 8% 0, color-mix(in srgb, var(--assistant-accent) 10%, transparent), transparent 58%), var(--assistant-surface);
   --assistant-field: var(--aeg-color-card);
   --assistant-edge: var(--aeg-color-border-surface);
   --assistant-field-edge: color-mix(in srgb, var(--assistant-edge) 76%, var(--aeg-color-command-line));
@@ -1537,30 +1662,48 @@ html[data-theme='dark'] .panel {
 .side {
   display: flex;
   flex-direction: column;
-  gap: var(--aeg-space-s4);
   min-height: 0;
   min-width: 0;
 }
 /* 默认各占一半（栏高减缝再对半）；拉杆落地后由内联高度接管 */
 .side-pane {
   flex: none;
-  height: calc(50% - var(--aeg-space-s2));
+  height: calc((100% - var(--pane-gap)) / 2);
   min-height: 160px;
   max-height: 100%;
   display: flex;
   flex-direction: column;
-  background: var(--assistant-surface);
+  background: var(--assistant-wash);
   border: 1px solid var(--assistant-edge);
   border-radius: var(--aeg-radius-lg);
   overflow: hidden;
   /* 与驾驶舱同一口径：自成合成层，面板内滚动只动纹理，不重栅整页 */
   transform: translateZ(0);
 }
+.side-pane.is-full { height: 100%; }
+.side-pane__size {
+  border: 1px solid var(--assistant-edge);
+  display: grid;
+  place-content: center;
+  flex: none;
+  width: 32px;
+  height: 32px;
+  border-radius: var(--aeg-radius-sm);
+  font-size: 15px;
+  color: var(--assistant-copy);
+  background: var(--assistant-card-base);
+  cursor: pointer;
+}
+.side-pane__size:is(:hover, [aria-pressed='true']) {
+  color: var(--assistant-accent);
+  border-color: currentColor;
+}
 .side-pane__body {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
+  scroll-padding-top: 56px;
 }
 /* 面板自己就是卡片面：里面两个组件在抽屉模式自带的那层边框/底色在这里脱掉，避免卡中卡 */
 .side-pane--alerts :deep(.alerts) {
@@ -1575,25 +1718,38 @@ html[data-theme='dark'] .panel {
 .side-pane :deep(:is(.alerts__title, .handling__title)) {
   font-size: var(--aeg-font-md);
 }
+.side-pane :deep(:is(.alerts__bar, .handling__bar)) {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  padding: 10px var(--aeg-space-s3) 8px;
+  margin: calc(-1 * var(--aeg-space-s3)) calc(-1 * var(--aeg-space-s3)) 0;
+  background: linear-gradient(100deg, color-mix(in srgb, var(--assistant-accent) 7%, var(--assistant-surface)), var(--assistant-surface));
+  border-bottom: 1px solid var(--assistant-edge);
+}
 .side-pane--handling :deep(.handling__tasks) {
   max-height: none;
 }
 .side-pane__handle {
-  flex: none;
-  height: 14px;
+  flex: 0 0 var(--pane-gap);
+  user-select: none;
+  border-radius: var(--aeg-radius-sm);
   display: flex;
   align-items: center;
   justify-content: center;
   cursor: row-resize;
   touch-action: none;
-  border-top: 1px solid var(--aeg-color-border-subtle);
   background: transparent;
   transition: background-color var(--aeg-motion-base) ease;
 }
 .side-pane__handle:hover,
 .side-pane__handle:focus-visible,
-.side-pane.is-resizing .side-pane__handle {
+.side-pane__handle.is-resizing {
   background: var(--aeg-color-brand-soft);
+}
+.side-pane__handle:is(:hover, :focus-visible, .is-resizing) .side-pane__grip {
+  background: var(--assistant-accent);
+  box-shadow: 0 0 8px color-mix(in srgb, var(--assistant-accent) 55%, transparent);
 }
 .side-pane__handle:focus-visible {
   outline: 2px solid var(--aeg-color-brand);
@@ -1654,7 +1810,7 @@ html[data-theme='dark'] .panel {
   container: assistant-chat / inline-size;
   display: flex;
   flex-direction: column;
-  background: var(--assistant-surface);
+  background: var(--assistant-wash);
   border: 1px solid var(--assistant-edge);
   border-radius: var(--aeg-radius-lg);
   box-shadow: inset 0 1px 0 var(--aeg-color-glass-border), var(--aeg-shadow-sm);
@@ -1684,6 +1840,7 @@ html[data-theme='dark'] .panel {
   }
 }
 .chat__scroll {
+  container: assistant-timeline / size;
   display: flex;
   flex: 1;
   flex-direction: column;
@@ -1810,15 +1967,22 @@ html[data-theme='dark'] .panel {
 .welcome__intro {
   position: relative;
   isolation: isolate;
-  padding-block: var(--aeg-space-s1);
+  padding: 12px 0;
+  text-wrap: pretty;
+}
+.welcome__intro button {
+  background: transparent;
+  border: 0;
+  color: var(--aeg-color-overview-accent);
+  cursor: pointer;
 }
 .welcome__intro::after {
   position: absolute;
   z-index: -1;
-  inset: 0 0 0 56%;
-  background: var(--assistant-accent);
-  mask: url('/backgrounds/aegis-overview-contours.svg') right center / cover no-repeat;
-  opacity: 0.32;
+  inset: 0 -3% 0 50%;
+  background: url('/backgrounds/assistant-heading-radar.webp') right center / 100% auto no-repeat;
+  mask-image: linear-gradient(90deg, transparent, black 42%);
+  opacity: .86;
   content: '';
 }
 .welcome__intro h2,
@@ -1827,7 +1991,46 @@ html[data-theme='dark'] .panel {
   color: var(--aeg-color-text);
   font-weight: var(--aeg-weight-semibold);
 }
+.welcome__sync {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 9px;
+  font-variant-numeric: tabular-nums;
+  font-size: 13px;
+  color: var(--assistant-copy);
+}
+.welcome__sync > span {
+  width: 6px;
+  height: 6px;
+  background: var(--assistant-accent);
+  box-shadow: 0 0 9px var(--assistant-accent);
+  border-radius: 50%;
+}
+.welcome__sources {
+  margin-top: 4px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 15px;
+  color: var(--assistant-copy);
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+}
+.welcome__sources .is-urgent { color: var(--aeg-risk-text-1); }
+.welcome__sources button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding-inline: 0;
+  min-height: 34px;
+  font-size: 13px;
+  font-weight: 600;
+}
+.welcome__sources button:hover { text-decoration: underline; }
+.welcome__sources button .anticon { font-size: 10px; }
 .welcome__intro h2 {
+  overflow-wrap: anywhere;
   font-size: clamp(22px, 3.6cqi, 30px);
   line-height: var(--aeg-lh-snug);
 }
@@ -1897,17 +2100,21 @@ html[data-theme='dark'] .panel {
   align-items: center;
   gap: var(--aeg-space-s3);
   min-width: 0;
-  min-height: 80px;
+  --task-accent: var(--assistant-accent);
+  min-height: 84px;
   padding: var(--aeg-space-s3) var(--aeg-space-s4);
-  border: 1px solid var(--assistant-edge);
+  border: 1px solid color-mix(in srgb, var(--task-accent) 24%, var(--assistant-edge));
   border-radius: var(--aeg-radius-lg);
-  background: var(--assistant-card-base);
-  box-shadow: inset 0 1px 0 var(--aeg-color-glass-border);
+  background: linear-gradient(116deg, color-mix(in srgb, var(--task-accent) 9%, var(--assistant-card-base)), var(--assistant-card-base) 84%);
+  box-shadow: inset 0 1px 0 var(--aeg-color-glass-border), var(--aeg-shadow-sm);
   color: var(--aeg-color-text);
   text-align: left;
   cursor: pointer;
   transition: border-color var(--aeg-motion-base), background-color var(--aeg-motion-base);
 }
+.quick-task[data-action="warning.pending"] { --task-accent: var(--aeg-tag-orange-text); }
+.quick-task[data-action="chain.list"], .quick-task[data-action="research.query"] { --task-accent: var(--aeg-risk-text-4); }
+.quick-task[data-action="history.query"], .quick-task[data-action="agent.list"] { --task-accent: var(--aeg-color-status-success); }
 .quick-task__icon {
   display: grid;
   place-items: center;
@@ -1915,9 +2122,11 @@ html[data-theme='dark'] .panel {
   width: 36px;
   height: 36px;
   border-radius: 11px;
-  background: color-mix(in srgb, var(--assistant-accent) 10%, transparent);
+  background: color-mix(in srgb, var(--task-accent) 12%, var(--assistant-surface));
+  color: var(--task-accent);
+  border: 1px solid color-mix(in srgb, var(--task-accent) 27%, transparent);
+  box-shadow: 0 3px 14px color-mix(in srgb, var(--task-accent) 10%, transparent);
   font-size: var(--aeg-font-lg);
-  color: var(--assistant-accent);
 }
 .quick-task__arrow {
   margin-left: auto;
@@ -1925,8 +2134,8 @@ html[data-theme='dark'] .panel {
   font-size: var(--aeg-font-base);
 }
 .quick-task:hover:not(:disabled) {
-  border-color: var(--assistant-accent);
-  background: var(--assistant-card-top);
+  border-color: var(--task-accent);
+  box-shadow: inset 0 0 20px color-mix(in srgb, var(--task-accent) 10%, transparent), var(--aeg-shadow-sm);
 }
 @media (prefers-reduced-motion: no-preference) and (hover: hover) {
   .quick-task__arrow { transition: transform var(--aeg-motion-base); }
@@ -2163,6 +2372,52 @@ html[data-theme='dark'] .panel {
   text-wrap: pretty;
   max-width: 76ch;
 }
+.frame--pending {
+  position: relative;
+  width: 100%;
+  background: linear-gradient(115deg, color-mix(in srgb, var(--assistant-accent) 9%, var(--assistant-reply)), var(--assistant-reply) 85%);
+}
+.frame--pending .reply-copy { position: absolute; top: 10px; right: 8px; }
+.pending-summary { flex: 1; min-width: 0; display: grid; gap: 8px; font-variant-numeric: tabular-nums; }
+.pending-summary__head, .pending-summary__groups, .pending-summary__foot {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 3px 14px;
+}
+.pending-summary__head { padding-inline-end: 32px; font-size: 15px; }
+.pending-summary__head strong { overflow-wrap: anywhere; }
+.pending-summary__head > span { color: var(--assistant-accent); font-weight: 600; }
+.pending-summary__groups > span { font-size: 14px; white-space: nowrap; }
+.pending-summary__groups b { font-size: 20px; line-height: 1.2; }
+.pending-summary__groups .is-urgent { color: var(--aeg-risk-text-1); }
+.pending-summary__foot { color: var(--assistant-copy); font-size: 12px; }
+.pending-summary__foot button {
+  cursor: pointer;
+  padding: 0 3px;
+  font: inherit;
+  font-size: 13px;
+  min-height: 32px;
+  background: none;
+  border: 0;
+  color: var(--assistant-accent);
+  margin-inline-start: auto;
+}
+.pending-summary__foot .pending-summary__jump { margin-inline-start: 0; }
+.pending-summary__foot:has(.pending-summary__jump) > span:first-child { flex-basis: 100%; }
+.pending-summary__foot button:hover { text-decoration: underline; }
+@container assistant-chat (min-width: 585px) {
+  .frame--pending { padding-block: 9px; }
+  .pending-summary { grid-template-columns: 1fr auto; align-items: center; gap: 2px 12px; }
+  .pending-summary__head { padding-inline-end: 0; }
+  .pending-summary__groups { padding-inline-end: 42px; }
+  .pending-summary__foot { grid-column: 1 / -1; }
+}
+@container assistant-chat (max-width: 450px) {
+  .pending-summary { gap: 5px; }
+  .pending-summary__foot { gap: 2px 6px; }
+  .frame--pending { padding-block: 10px 6px; }
+}
 .reply-copy { margin-block: -3px; }
 .frame.refusal {
   flex-wrap: wrap;
@@ -2179,32 +2434,6 @@ html[data-theme='dark'] .panel {
   color: var(--aeg-tag-red-text);
   background: var(--aeg-tag-red-bg);
   border-color: var(--aeg-tag-red-line);
-}
-.process summary {
-  display: inline-flex;
-  align-items: center;
-  cursor: pointer;
-  list-style: none;
-  color: var(--aeg-color-text-secondary);
-  font-size: var(--aeg-font-xs);
-  padding: 2px var(--aeg-space-s2);
-  margin-left: calc(-1 * var(--aeg-space-s2));
-  border-radius: var(--aeg-radius-sm);
-  transition: color var(--aeg-motion-base) ease, background-color var(--aeg-motion-base) ease;
-}
-.process summary:hover {
-  color: var(--aeg-color-text);
-  background: var(--aeg-color-alter);
-}
-.process summary::-webkit-details-marker {
-  display: none;
-}
-.process summary { gap: var(--aeg-space-s1); min-height: 26px; }
-.process summary .anticon { font-size: 9px; }
-.process[open] summary .anticon { transform: rotate(90deg); }
-.process summary span:last-child { font-variant-numeric: tabular-nums; }
-.process[open] summary {
-  margin-bottom: var(--aeg-space-s1);
 }
 .typing {
   display: inline-flex;
@@ -2362,6 +2591,38 @@ html[data-theme='dark'] .panel {
   background: transparent;
 }
 .decision button:hover { text-decoration: underline; }
+.linked-object {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  border-bottom: 1px solid var(--assistant-edge);
+  background: linear-gradient(105deg, color-mix(in srgb, var(--assistant-accent) 14%, transparent), transparent);
+  padding: 2px var(--aeg-space-s2) 2px var(--aeg-space-s3);
+}
+.linked-object__ask {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  min-height: 46px;
+  font: inherit;
+  font-size: 13px;
+  color: var(--aeg-color-text);
+  background: transparent;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+}
+.linked-object__title { display: flex; align-items: center; flex-wrap: wrap; gap: 0 8px; min-width: 0; }
+.linked-object__title > span { color: var(--assistant-copy); font-size: 12px; overflow-wrap: anywhere; text-align: start; }
+.linked-object__action { flex: none; font-weight: 600; color: var(--assistant-accent); }
+.linked-object__ask:hover .linked-object__action { text-decoration: underline; }
+.error > span { flex: 1; min-width: 0; }
+.error .composer__tool { flex: none; }
+.error .retry { font-weight: 600; color: inherit; text-decoration: underline; text-underline-offset: 3px; }
 .error {
   display: flex;
   align-items: center;
@@ -2465,7 +2726,20 @@ html[data-theme='dark'] .panel {
   color: var(--aeg-color-masthead-tab-ink);
   font-weight: var(--aeg-weight-semibold);
 }
-.composer__meta .composer__actions :deep(.ant-btn-primary:not(:disabled):hover) { filter: brightness(1.08); }
+.composer__meta .composer__actions :deep(.ant-btn-primary.is-empty) {
+  border-color: var(--assistant-field-edge);
+  color: var(--assistant-copy);
+  background: var(--assistant-surface);
+  box-shadow: none;
+}
+.composer__meta .composer__actions :deep(.ant-btn-primary.is-empty:not(:disabled):hover) {
+  background: var(--assistant-surface);
+  color: var(--aeg-color-text);
+}
+.composer__meta .composer__actions :deep(.ant-btn-primary:not(.is-empty):not(:disabled):hover) {
+  filter: brightness(1.08);
+  color: var(--aeg-color-masthead-tab-ink);
+}
 .composer__meta,
 .composer__foot {
   display: flex;
@@ -2589,7 +2863,54 @@ html[data-theme='dark'] .panel {
   .quick-task { min-height: 66px; padding-block: var(--aeg-space-s2); }
   .composer__box { gap: var(--aeg-space-s1); padding-block: var(--aeg-space-s2); }
 }
+/* 左栏高度受导航换行、侧栏和软键盘影响，以实际对话区的空间调整首屏。 */
+@container assistant-timeline (max-height: 445px) {
+  .welcome:not(.welcome--catalog) { gap: 12px; }
+  .welcome__intro { padding-block: 0; }
+  .welcome__intro p { margin-block-start: 4px; }
+  .welcome__grid { gap: 8px; }
+  .quick-task { min-height: 65px; padding-block: 8px; }
+  .welcome__head { margin-block-end: 4px; }
+}
+@container assistant-chat (min-width: 701px) {
+  .welcome__intro {
+    padding: 20px 24px;
+    border: 1px solid var(--assistant-edge);
+    border-radius: 20px;
+    background:
+      radial-gradient(ellipse at 82% 88%, color-mix(in srgb, var(--assistant-accent) 14%, transparent), transparent 48%),
+      linear-gradient(110deg, color-mix(in srgb, var(--assistant-accent) 9%, var(--assistant-surface)), var(--assistant-surface));
+    box-shadow: inset 0 1px var(--aeg-color-glass-border);
+  }
+  .welcome__intro::after {
+    inset: 0 0 0 40%;
+    opacity: 1;
+    border-radius: inherit;
+    background-size: 112% auto;
+  }
+  .welcome__grid--grouped { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .welcome__grid--grouped .quick-task:nth-child(-n+2) {
+    grid-column: span 2;
+    min-height: 86px;
+    background: linear-gradient(118deg, color-mix(in srgb, var(--task-accent) 14%, var(--assistant-card-base)), var(--assistant-card-base) 83%);
+  }
+  .welcome__grid--grouped .quick-task:nth-child(n+3) {
+    min-height: 68px;
+    gap: 10px;
+    padding: 8px 12px;
+    background: linear-gradient(110deg, color-mix(in srgb, var(--task-accent) 6%, var(--assistant-surface)), var(--assistant-surface));
+    border-color: var(--assistant-edge);
+  }
+  .welcome__grid--grouped .quick-task:nth-child(n+3):hover { border-color: var(--task-accent); }
+  .welcome__grid--grouped .quick-task:nth-child(n+3) .quick-task__copy strong { font-size: 15px; }
+  .welcome__grid--grouped .quick-task:nth-child(n+3) :is(.quick-task__detail, .quick-task__arrow) { display: none; }
+}
+@container assistant-timeline (max-height: 405px) {
+  .welcome__sync { display: none; }
+  .welcome__intro { padding-block: 4px; }
+}
 @container assistant-chat (max-width: 700px) {
+  .welcome__sync { display: none; }
   .composer__keys, .welcome__intro::after { display: none; }
   .quick-task { padding: var(--aeg-space-s3); }
   .quick-task__arrow { display: none; }
@@ -2600,11 +2921,13 @@ html[data-theme='dark'] .panel {
   .turn__assistant:has(.result__evidence) .frame--answer .body { text-wrap: balance; word-break: keep-all; }
   .welcome { gap: var(--aeg-space-s3); }
   .welcome__grid { gap: var(--aeg-space-s2); }
+  .welcome__intro { padding: 2px 0; }
   .welcome__intro p { margin-block-start: var(--aeg-space-s1); }
-  .quick-task { gap: var(--aeg-space-s2); min-height: 60px; }
+  .quick-task { gap: var(--aeg-space-s2); }
   .quick-task__icon { font-size: var(--aeg-font-md); width: 28px; height: 28px; border-radius: 8px; }
   .quick-task__copy strong { font-size: var(--aeg-font-base); }
   .quick-task__detail { display: none; }
+  .quick-task { min-height: 54px; padding: 8px; }
   .dockbar__chevron { display: none; }
   .dockbar__button { justify-content: center; }
   .turn__assistant { max-width: 100%; }
@@ -2624,6 +2947,7 @@ html[data-theme='dark'] .panel {
   .composer__tools .composer__tool { padding-inline: var(--aeg-space-s1); }
   .composer__region { display: none; }
   .composer__meta { gap: 0; }
+  .recent-alert__title strong { font-size: 13px; }
 }
 @container assistant-chat (max-width: 340px) {
   .composer__seat-prefix { display: none; }
@@ -2639,6 +2963,28 @@ html[data-theme='dark'] .panel {
   .composer__actions :deep(.ant-btn-primary .anticon) { display: none; }
   .composer__actions :deep(.ant-btn-primary span) { margin-inline: 0; }
   .composer__tools .composer__tool { padding-inline: 3px; }
+}
+@container assistant-timeline (max-height: 368px) and (max-width: 550px) {
+  .welcome:not(.welcome--catalog) { gap: 6px; }
+  .welcome__intro p:not([role="status"]) { display: none; }
+  .recent-alert { padding: 8px 10px; gap: 3px; }
+  .recent-alert__title strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .welcome__grid { gap: 6px; }
+  .quick-task { min-height: 44px; padding-block: 6px; }
+  .welcome__intro h2 { font-size: 19px; }
+}
+@media (max-height: 700px) {
+  .panel--compact .chat__scroll { padding-block: 6px; }
+}
+@container assistant-timeline (max-height: 294px) {
+  .welcome:not(.welcome--catalog) { gap: 2px; }
+  .welcome__intro { padding-block: 0; }
+  .welcome__sources { margin-top: 0; font-size: 13px; }
+  .welcome__sources button, .welcome__disclosure { min-height: 30px; }
+  .welcome__grid { gap: 4px 6px; }
+  .recent-alert { display: none; }
+  .welcome__intro p:not([role="status"]) { display: none; }
+  .welcome__head { margin: 0; }
 }
 @media (prefers-reduced-motion: reduce) {
   .dockpane-enter-active,

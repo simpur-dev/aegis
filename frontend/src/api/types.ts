@@ -41,7 +41,7 @@ export const RISK_COLORS: Record<RiskLevel, string> = {
 export interface TelemetryReading {
   station_id: string
   metric: string
-  value: number
+  value: number | null
   unit: string
   region_code: string
   observed_at: string
@@ -60,7 +60,7 @@ export interface ProcessingIssue {
   samples: ProcessingValues[]
 }
 
-export type ProcessingStageKey = 'collect' | 'normalize' | 'store' | 'durability' | 'publish' | 'analytics'
+export type ProcessingStageKey = 'collect' | 'normalize' | 'store' | 'durability' | 'publish' | 'analytics' | 'live_chain'
 
 export interface ProcessingStage {
   key: ProcessingStageKey

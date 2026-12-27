@@ -20,7 +20,7 @@ installServiceToken(http)
 export const HAZARD_REVIEWS_ENDPOINT = '/api/v1/hazards/reviews'
 
 export type ReviewStatus = 'ai_draft' | 'reviewed' | 'published' | 'rejected' | 'pending_more_evidence'
-export type ReviewAction = 'approve' | 'modify' | 'reject' | 'regenerate' | 'publish' | 'request_more_evidence'
+export type ReviewAction = 'approve' | 'modify' | 'reject' | 'regenerate' | 'publish' | 'request_more_evidence' | 'revise'
 
 export interface ReviewAdviceItem {
   text: string
@@ -47,6 +47,7 @@ export interface ReviewAnalysis {
 }
 
 export interface ReviewItem {
+  revision_of?: string
   review_id: string
   run_id?: string
   kind?: 'advice' | 'warning'
@@ -135,6 +136,7 @@ export const REVIEW_STATUS_LABELS: Record<string, string> = {
 }
 
 export const REVIEW_ACTION_LABELS: Record<ReviewAction, string> = {
+  revise: '新建或打开修订稿',
   approve: '通过',
   modify: '修改后通过',
   reject: '驳回',

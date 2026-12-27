@@ -21,7 +21,7 @@ export interface AMapNamespace {
   Pixel?: new (x: number, y: number) => object
   Bounds?: new (southwest: [number, number], northeast: [number, number]) => object
   ImageLayer?: new (options: Record<string, unknown>) => AMapImageLayer
-  TileLayer?: { Satellite?: new () => unknown; RoadNet?: new () => unknown }
+  TileLayer?: { Satellite?: new () => { on?(event: 'complete', listener: () => void): void }; RoadNet?: new () => unknown }
   LabelMarker?: new (options: Record<string, unknown>) => AMapOverlay
   event: { on: (target: unknown, name: string, handler: (event?: unknown) => void) => void }
 }

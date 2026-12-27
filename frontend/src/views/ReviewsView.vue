@@ -6,8 +6,8 @@
  * 然后给出审核意见（通过 / 修改后通过 / 驳回 / 要求补充证据）。
  * 这里不做任何自动判定——状态迁移完全由人工动作驱动。
  */
-import { nextTick, onMounted, ref, watch } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from 'vue-router'
 import { HAZARD_LABELS, type HazardType } from '@/api/types'
 
 import PageHero from '@/components/PageHero.vue'
@@ -39,19 +39,40 @@ const note = ref('')
 const editableAdvice = ref<string[]>([])
 const submitting = ref(false)
 
+const queueError = ref('')
+const loadedAt = ref('')
+const locked = computed(() => current.value?.status === 'published' || !!current.value?.published_at)
+const dirty = computed(() => !!current.value && !locked.value &&
+  (!!note.value.trim() || editableAdvice.value.some((value, i) => value !== current.value?.advice[i]?.text)))
+function allowDiscard(): boolean {
+  return !submitting.value && (!dirty.value || window.confirm('审核意见尚未提交，确认放弃本次编辑？'))
+}
+onBeforeRouteLeave(allowDiscard)
+onBeforeRouteUpdate((to, from) => to.query.review === from.query.review || allowDiscard())
+
+let queueRequest = 0
 async function load(): Promise<void> {
+  const request = ++queueRequest
   loading.value = true
   try {
-    items.value = (await listReviews()).items
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : String(err)
+    const result = await listReviews()
+    if (request !== queueRequest) return
+    items.value = result.items
+    loadedAt.value = new Date().toLocaleTimeString('zh-CN', { hour12: false })
+    queueError.value = ''
+  } catch {
+    if (request === queueRequest) queueError.value = loadedAt.value
+      ? '队列更新暂停，保留上次成功读取的结果。'
+      : '暂时无法读取审核队列，请检查连接后重试。'
   } finally {
-    loading.value = false
+    if (request === queueRequest) loading.value = false
   }
 }
+function retryQueue(): void { if (queueError.value && !loading.value) void load() }
+function reloadItem(id: string): void { if (allowDiscard()) void open(id) }
 
 function selectReview(id: string): void {
-  if (route.query.review === id) void open(id)
+  if (route.query.review === id) reloadItem(id)
   else void router.push({ query: { review: id } })
 }
 
@@ -92,7 +113,7 @@ watch(
 )
 
 async function submit(action: ReviewAction): Promise<void> {
-  if (!current.value || submitting.value) return
+  if (!current.value || submitting.value || (locked.value && action !== 'revise')) return
   const selected = current.value
   const request = selection
   if (action === 'modify' && editableAdvice.value.some((text) => !text.trim())) {
@@ -127,6 +148,12 @@ async function submit(action: ReviewAction): Promise<void> {
     )
     if (request !== selection) return
     note.value = ''
+    if (action === 'revise') {
+      await load()
+      submitting.value = false
+      await router.push({ query: { ...route.query, review: updated.review_id } })
+      return
+    }
     current.value = updated
     editableAdvice.value = (updated.advice ?? []).map((item) => item.text)
     await load()
@@ -180,7 +207,14 @@ function analysisOf(item: ReviewItem | null) {
   return item?.ai_analysis ?? {}
 }
 
-onMounted(load)
+onMounted(() => {
+  void load()
+  window.addEventListener('online', retryQueue)
+})
+onBeforeUnmount(() => {
+  queueRequest++
+  window.removeEventListener('online', retryQueue)
+})
 </script>
 
 <template>
@@ -190,9 +224,16 @@ onMounted(load)
     <p v-if="error && !current" class="review__error" data-testid="review-error">{{ error }}</p>
 
     <section class="review__list" :class="{ compact: current }">
-      <h2>审核队列（{{ items.length }}）</h2>
-      <p v-if="loading">加载中…</p>
-      <ul v-else data-testid="review-list">
+      <div class="review__toolbar">
+        <h2>审核队列<span v-if="loadedAt">（{{ items.length }}）</span></h2>
+        <button type="button" data-testid="review-refresh" :disabled="loading" @click="load">
+          {{ loading ? '读取中…' : queueError ? '重试' : '刷新' }}
+        </button>
+      </div>
+      <p v-if="queueError" role="alert" class="review__error" data-testid="review-queue-error">{{ queueError }}</p>
+      <small v-if="loadedAt">{{ loadedAt }} 更新</small>
+      <p v-if="loading && !loadedAt" role="status">正在读取审核队列…</p>
+      <ul v-if="loadedAt" data-testid="review-list">
         <li v-for="item in items" :key="item.review_id">
           <button
             type="button"
@@ -208,7 +249,7 @@ onMounted(load)
           </button>
         </li>
       </ul>
-      <p v-if="!loading && items.length === 0" class="review__hint">当前没有待审核的建议草稿。</p>
+      <p v-if="loadedAt && !loading && !queueError && items.length === 0" class="review__hint">当前没有待审核的建议草稿。</p>
     </section>
 
     <section v-if="current" ref="detailRef" class="review__detail" tabindex="-1" data-testid="review-detail">
@@ -268,19 +309,21 @@ onMounted(load)
         </li>
       </ul>
 
-      <h3>建议草稿（可修改后通过）</h3>
+      <p v-if="current.revision_of" class="review__hint">修订自 <button type="button" @click="selectReview(current.revision_of)">{{ current.revision_of }}</button></p>
+      <h3>{{ locked ? '已发布建议' : '建议草稿（可修改后通过）' }}</h3>
       <ol data-testid="review-advice">
         <li v-for="(_, index) in editableAdvice" :key="index">
-          <textarea v-model="editableAdvice[index]" rows="2"></textarea>
+          <textarea :readonly="locked || submitting" v-model="editableAdvice[index]" rows="2"></textarea>
         </li>
       </ol>
 
-      <h3>审核意见</h3>
+      <p v-if="locked" class="review__hint" data-testid="review-published">已发布，原记录只读。修订将在独立草稿中进行，需重新审核。</p>
+      <h3 v-else>审核意见</h3>
       <label class="review__field">
         <span>审核人</span>
         <input v-model="reviewer" maxlength="64" data-testid="review-reviewer" placeholder="姓名" />
       </label>
-      <label class="review__field">
+      <label v-if="!locked" class="review__field">
         <span>意见</span>
         <textarea
           v-model="note"
@@ -296,11 +339,11 @@ onMounted(load)
       </label>
       <div v-if="error" class="review__error" role="alert" data-testid="review-error">
         {{ error }}
-        <button type="button" @click="open(current.review_id)">重新读取审核单</button>
+        <button type="button" @click="reloadItem(current.review_id)">重新读取审核单</button>
       </div>
       <div class="review__actions">
         <button
-          v-for="action in ['approve', 'modify', 'reject', 'request_more_evidence', 'publish'] as ReviewAction[]"
+          v-for="action in (locked ? ['revise'] : ['approve', 'modify', 'reject', 'request_more_evidence', 'publish']) as ReviewAction[]"
           :key="action"
           type="button"
           :disabled="submitting || (action === 'publish' && current.status !== 'reviewed')"
@@ -363,6 +406,9 @@ onMounted(load)
   margin: 0;
 }
 
+.review__toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.review__toolbar h2 { margin: 0; }
+.review__toolbar button { min-height: 36px; padding: 4px 14px; color: inherit; border: 1px solid currentColor; background: transparent; border-radius: 10px; cursor: pointer; }
 .review__error {
   color: var(--aeg-color-status-danger);
   font-size: 13px;

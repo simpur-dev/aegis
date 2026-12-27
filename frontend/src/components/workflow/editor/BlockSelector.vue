@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { vGlide } from '@/utils/tabGlide'
 /**
  * 块选择器（移植 Dify `block-selector` 的结构与设计值，适配成 Vue + AEGIS 节点目录）。
  *
@@ -196,7 +197,8 @@ const popupStyle = computed(() => {
   const height = Math.min(POPUP_HEIGHT, viewportHeight.value - MARGIN * 2)
   const bottom = Math.max(MARGIN, viewportHeight.value - height - MARGIN)
   const left = Math.min(Math.max(props.request.x, MARGIN), viewportWidth.value - width - MARGIN)
-  if (viewportWidth.value <= 560) return { left: `${MARGIN}px`, top: `${bottom}px`, width: `${width}px`, maxHeight: `${height}px` }
+  if (viewportWidth.value <= 560)
+    return { left: `${MARGIN}px`, top: `${bottom}px`, width: `${width}px`, maxHeight: `${height}px` }
   const openDown = props.request.y + MARGIN + height <= viewportHeight.value - MARGIN
   const top = Math.min(
     Math.max(openDown ? props.request.y + MARGIN : props.request.y - height - MARGIN, MARGIN),
@@ -232,7 +234,7 @@ const popupStyle = computed(() => {
         @input="activeIndex = 0"
       />
     </div>
-    <div class="block-selector__tabs" role="tablist" aria-label="节点分类" @keydown="onTabKeydown">
+    <div v-glide class="block-selector__tabs" role="tablist" aria-label="节点分类" @keydown="onTabKeydown">
       <button
         v-for="entry in TABS"
         :key="entry.key"

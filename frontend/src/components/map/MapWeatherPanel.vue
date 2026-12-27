@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { vGlide } from '@/utils/tabGlide'
 import { AimOutlined, BarChartOutlined, CloseOutlined, CloudOutlined, LeftOutlined, PauseOutlined, PlayCircleOutlined, ReloadOutlined, RightOutlined } from '@ant-design/icons-vue'
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { useRoute } from 'vue-router'
@@ -368,7 +369,7 @@ onBeforeUnmount(() => {
     </dl>
 
     <template v-if="liveMode">
-      <ul class="weather-live" aria-label="参考点雨况" :aria-busy="liveBusy">
+      <ul v-glide class="weather-live" aria-label="参考点雨况" :aria-busy="liveBusy">
         <li v-for="{ site, name, point, reading } in liveSites" :key="site.id">
           <button type="button" class="weather-live__point" :style="{ '--point-weather': reading.color }" :aria-pressed="pointId === site.id" @click="pointId = site.id">
             <span class="weather-live__place">
@@ -433,7 +434,7 @@ onBeforeUnmount(() => {
           </select></label>
           <small v-if="referenceFrame && splitComparison">右侧 {{ formatFrame(frame) }} · 共用色标</small>
         </div>
-        <div v-if="referenceFrame && !splitComparison" class="rain-toolbar rain-compare" role="group" aria-label="当前地图雨量">
+        <div v-if="referenceFrame && !splitComparison" v-glide class="rain-toolbar rain-compare" role="group" aria-label="当前地图雨量">
           <button type="button" class="weather-chip" :aria-pressed="!referenceOnMap" @click="showReference = false">主时刻 {{ formatFrame(frame) }}</button>
           <button type="button" class="weather-chip" :aria-pressed="referenceOnMap" @click="showReference = true">对照 {{ formatFrame(referenceFrame) }}</button>
         </div>

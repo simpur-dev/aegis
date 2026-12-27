@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { vGlide } from '@/utils/tabGlide'
 import {
   ApartmentOutlined, ArrowLeftOutlined, ArrowRightOutlined, CheckCircleOutlined, DatabaseOutlined,
   DownloadOutlined, ExperimentOutlined, FileTextOutlined, HistoryOutlined, LinkOutlined, ReloadOutlined,
@@ -12,6 +13,7 @@ import {
   type Operation, type ToolName, type ToolParameters, type ToolResult, type Usage,
 } from '@/api/datasets'
 import { lookupOperatorSeat, operatorSeat, setOperatorSeat } from '@/api/operatorSeat'
+import { tokenHeaders } from '@/api/serviceToken'
 import DataWorkspaceHeader from '@/components/DataWorkspaceHeader.vue'
 import { formatOperatingTime } from '@/utils/clock'
 
@@ -23,11 +25,42 @@ const batch = ref<Batch>()
 const usage = ref<Usage[]>([])
 const lineage = ref<Usage[]>([])
 const lineageLoaded = ref(false)
+const lineageError = ref('')
+let recordsRequest: AbortController | undefined
 const usageBefore = ref<number>()
 const records = ref<Record<string, unknown>[]>([])
 const recordAfter = ref<string>()
 const expandedRecords = ref(false)
 const selectedUsage = ref<Usage>()
+const auditText = ref('')
+const auditBusy = ref(false)
+let auditRequest: AbortController | undefined
+watch(selectedUsage, () => {
+  auditRequest?.abort()
+  auditBusy.value = false
+  auditText.value = ''
+})
+async function readAudit(traceId: string) {
+  auditRequest?.abort()
+  const request = new AbortController()
+  auditRequest = request
+  auditBusy.value = true
+  auditText.value = ''
+  const timer = window.setTimeout(() => request.abort(), 15000)
+  try {
+    const response = await fetch('/api/v1/audit/chain/' + encodeURIComponent(traceId), {
+      headers: tokenHeaders(), signal: request.signal,
+    })
+    if (!response.ok) throw new Error()
+    const body = await response.json()
+    if (!request.signal.aborted) auditText.value = JSON.stringify(body, null, 2)
+  } catch {
+    if (auditRequest === request && selectedUsage.value?.trace_id === traceId) auditText.value = '审计记录读取失败，请检查连接和访问权限后重试。'
+  } finally {
+    window.clearTimeout(timer)
+    if (auditRequest === request) auditBusy.value = false
+  }
+}
 const search = ref('')
 const error = ref('')
 const taskError = ref('')
@@ -50,8 +83,12 @@ const toolError = ref('')
 const runningTool = ref(false)
 const exportingTool = ref(false)
 const sampleIndex = ref(0)
-const activeId = computed(() => typeof route.query.dataset === 'string'
-  ? route.query.dataset : lineage.value[0]?.dataset_id ?? catalog.value?.items[0]?.id ?? '')
+const activeId = computed(() => {
+  const requested = typeof route.query.dataset === 'string' ? route.query.dataset : ''
+  if (!lineageQuery.value) return requested || catalog.value?.items[0]?.id || ''
+  if (!lineageLoaded.value || !trace.value) return ''
+  return lineage.value.find(row => row.trace_id === trace.value && (!requested || row.dataset_id === requested))?.dataset_id ?? ''
+})
 const current = computed(() => catalog.value?.items.find((asset) => asset.id === activeId.value))
 const requestedVersion = computed(() => typeof route.query.version === 'string' && current.value?.kind === 'case-scene' ? route.query.version : undefined)
 const displayedVersion = computed(() => history.value?.scene_receipt?.version ?? history.value?.file_receipt?.version ?? current.value?.version ?? '')
@@ -82,7 +119,7 @@ const gridMatches = computed<GridMatch[]>(() => {
   return output && typeof output === 'object' && 'grid_matches' in output && Array.isArray(output.grid_matches)
     ? output.grid_matches : []
 })
-const trace = computed(() => typeof route.query.trace === 'string' ? route.query.trace : lineage.value[0]?.trace_id)
+const trace = computed(() => lineage.value[0]?.trace_id)
 const lineageAssets = computed(() => [...new Set(lineage.value.map((item) => item.dataset_id))]
   .flatMap((id) => catalog.value?.items.find((asset) => asset.id === id) ?? []))
 const groups = computed(() => {
@@ -157,6 +194,7 @@ let lineageRequest: AbortController | undefined
 let toolRequest: AbortController | undefined
 let exportRequest: AbortController | undefined
 let timer: ReturnType<typeof setInterval>
+let polling = false
 
 function target(dataset: string, panel?: string, run?: string, focus?: string, traceId?: string) {
   return { query: { dataset, panel, run, step: focus, trace: traceId } }
@@ -250,7 +288,7 @@ async function refreshCatalog(): Promise<void> {
   }
 }
 
-async function refreshDetail(append = false): Promise<void> {
+async function refreshDetail(append = false, pollingUpdate = false): Promise<void> {
   const id = activeId.value
   if (!current.value || (append && !history.value?.next_before)) return
   detailRequest?.abort()
@@ -259,7 +297,11 @@ async function refreshDetail(append = false): Promise<void> {
   try {
     const page = await datasetApi.detail(id, request.signal, append ? history.value?.next_before : undefined, requestedVersion.value)
     if (!request.signal.aborted) history.value = {
-      ...page, jobs: append ? [...history.value?.jobs ?? [], ...page.jobs] : page.jobs,
+      ...page,
+      next_before: pollingUpdate && history.value ? history.value.next_before : page.next_before,
+      jobs: append ? [...history.value?.jobs ?? [], ...page.jobs] : pollingUpdate
+        ? [...page.jobs, ...(history.value?.jobs ?? []).filter(job => !page.jobs.some(newer => newer.id === job.id))]
+        : page.jobs,
     }
   } catch (cause) {
     if (!request.signal.aborted) error.value = datasetError(cause, '暂时无法读取处理批次。')
@@ -279,15 +321,28 @@ async function refreshJob(): Promise<void> {
   }
 }
 
+function matchesLineage(item: Usage) {
+  const query = lineageQuery.value
+  if (!query) return true
+  if (query.trace_id !== undefined) return item.trace_id === query.trace_id
+  if (query.warning_id !== undefined) return item.evidence?.warning_id === query.warning_id
+  const tasks = item.evidence?.task_unit_ids
+  return Array.isArray(tasks) && tasks.includes(query.task_id)
+}
+
 async function refreshUsage(append = false): Promise<void> {
   if (!current.value || (current.value.research_only && !catalog.value?.research)) return
   usageRequest?.abort()
   const request = new AbortController()
   usageRequest = request
   try {
-    const page = await datasetApi.usage(activeId.value, request.signal, append ? usageBefore.value : undefined, trace.value)
+    const dataset = activeId.value
+    const match = trace.value
+    if (lineageQuery.value && (!match || !lineageLoaded.value)) return
+    const page = await datasetApi.usage(dataset, request.signal, append ? usageBefore.value : undefined, match)
     if (!request.signal.aborted) {
-      usage.value = append ? [...usage.value, ...page.items] : page.items
+      const items = page.items.filter(item => item.dataset_id === dataset && (!match || item.trace_id === match) && matchesLineage(item))
+      usage.value = append ? [...usage.value, ...items] : items
       usageBefore.value = page.next_before
     }
   } catch (cause) {
@@ -298,18 +353,26 @@ async function refreshUsage(append = false): Promise<void> {
 async function refreshLineage(): Promise<void> {
   lineageRequest?.abort()
   lineageLoaded.value = false
+  lineageError.value = ''
+  lineage.value = []
+  usageRequest?.abort()
+  usage.value = []
+  usageBefore.value = undefined
+  selectedUsage.value = undefined
   const query = lineageQuery.value
-  if (!query) { lineage.value = []; return }
+  if (!query) return
+  showMobileCatalog.value = false
   const request = new AbortController()
   lineageRequest = request
   try {
     const result = await datasetApi.lineage(query, request.signal)
     if (!request.signal.aborted) {
-      lineage.value = result.items
+      const matches = result.items.filter(matchesLineage)
+      lineage.value = matches.filter(row => row.trace_id === matches[0]?.trace_id)
       lineageLoaded.value = true
     }
   } catch (cause) {
-    if (!request.signal.aborted) error.value = datasetError(cause, '暂时无法读取链路数据。')
+    if (!request.signal.aborted) lineageError.value = datasetError(cause, '暂时无法读取链路数据。')
   }
 }
 
@@ -317,17 +380,19 @@ async function readRecords(append = false): Promise<void> {
   const id = current.value?.id
   const version = current.value?.active?.version
   if (!id || !version || paging.value) return
+  const request = new AbortController()
+  recordsRequest = request
   paging.value = true
   try {
-    const page = await datasetApi.records(id, version, append ? recordAfter.value : undefined)
-    if (activeId.value !== id) return
+    const page = await datasetApi.records(id, version, append ? recordAfter.value : undefined, request.signal)
+    if (request.signal.aborted || activeId.value !== id || current.value?.active?.version !== version) return
     records.value = append ? [...records.value, ...page.items] : page.items
     recordAfter.value = page.next_after
     expandedRecords.value = true
   } catch (cause) {
-    if (activeId.value === id) error.value = datasetError(cause, '暂时无法读取数据库样本。')
+    if (!request.signal.aborted && activeId.value === id) error.value = datasetError(cause, '暂时无法读取数据库样本。')
   } finally {
-    paging.value = false
+    if (recordsRequest === request) paging.value = false
   }
 }
 
@@ -389,12 +454,20 @@ async function submit(): Promise<void> {
 }
 
 function refreshAll(): void {
+  if (lineageQuery.value && !lineageLoaded.value) void refreshLineage()
   void refreshCatalog()
   void refreshDetail()
   if (jobId.value) void refreshJob()
   if (section.value === 'storage') void refreshUsage()
 }
 
+watch([activeId, () => current.value?.active?.version], () => {
+  recordsRequest?.abort()
+  paging.value = false
+  records.value = []
+  recordAfter.value = undefined
+  expandedRecords.value = false
+})
 watch([activeId, requestedVersion], () => {
   detailRequest?.abort()
   usageRequest?.abort()
@@ -433,15 +506,20 @@ onMounted(() => {
     if (jobId.value) void refreshJob()
     if (section.value === 'storage') void refreshUsage()
   })
-  timer = setInterval(() => {
-    if (document.visibilityState === 'visible' && (pending.value || batch.value?.status === 'running' || batch.value?.status === 'queued')) {
-      refreshAll()
+  timer = setInterval(async () => {
+    if (polling || document.visibilityState !== 'visible' || !(catalog.value?.receipts?.pending || pending.value || batch.value?.status === 'running' || batch.value?.status === 'queued')) return
+    polling = true
+    try {
+      await Promise.all([refreshCatalog(), refreshDetail(false, true), refreshJob()])
+    } finally {
+      polling = false
     }
   }, 2200)
 })
 onBeforeUnmount(() => {
+  auditRequest?.abort()
   clearInterval(timer)
-  for (const request of [catalogRequest, detailRequest, jobRequest, usageRequest, lineageRequest, toolRequest, exportRequest]) request?.abort()
+  for (const request of [catalogRequest, detailRequest, jobRequest, usageRequest, lineageRequest, toolRequest, exportRequest, recordsRequest]) request?.abort()
 })
 </script>
 
@@ -457,12 +535,18 @@ onBeforeUnmount(() => {
       </template>
     </DataWorkspaceHeader>
     <p v-if="error" class="notice danger" role="alert">{{ error }}</p>
-    <div v-if="lineageAssets.length" class="data-workspace-panel lineage-strip">
+    <div v-if="lineageAssets.length" v-glide class="data-workspace-panel lineage-strip">
       <strong><LinkOutlined /> 关联数据</strong>
       <RouterLink v-for="asset in lineageAssets" :key="asset.id" :to="target(asset.id, 'storage', undefined, undefined, trace)"
         :aria-current="activeId === asset.id ? 'page' : undefined">{{ asset.title }}</RouterLink>
     </div>
+    <p v-else-if="lineageQuery && lineageError" class="notice danger" role="alert">{{ lineageError }} <button class="text-action" @click="refreshLineage">重试</button></p>
+    <p v-else-if="lineageQuery && !lineageLoaded" class="notice" role="status">正在核对关联回执…</p>
     <p v-else-if="lineageQuery && lineageLoaded" class="notice">这条链路暂无已保存的数据使用回执。</p>
+    <p v-if="catalog?.receipts?.pending || catalog?.receipts?.disk_error" class="notice danger" role="status">
+      {{ catalog.receipts.pending }} 条使用回执待补写 · 累计失败 {{ catalog.receipts.failures }} 次，系统将自动重试。
+      <strong v-if="catalog.receipts.disk_error">本地暂存不可用，请检查磁盘和目录权限。</strong>
+    </p>
     <div v-if="catalog" class="desk" :class="{ directory: showMobileCatalog }">
       <aside class="data-workspace-panel catalog-pane" aria-label="数据目录列表">
         <header class="catalog-head">
@@ -494,7 +578,7 @@ onBeforeUnmount(() => {
             <code :title="displayedVersion">{{ displayedVersion.slice(0, 10) }}</code>
           </div>
         </header>
-        <nav class="asset-tabs" aria-label="数据集明细">
+        <nav v-glide:underline class="asset-tabs" aria-label="数据集明细">
           <button v-if="tools.length" type="button" :aria-current="section === 'tools' ? 'page' : undefined" @click="goToPanel('tools')"><ExperimentOutlined aria-hidden="true" /> 处理工具</button>
           <button type="button" :aria-current="section === 'source' ? 'page' : undefined" @click="goToPanel('source')"><FileTextOutlined aria-hidden="true" /> {{ ['case-rain', 'case-scene'].includes(current.kind) ? '来源与回执' : '来源' }}</button>
           <button v-if="!['case-rain', 'case-scene'].includes(current.kind)" type="button" :aria-current="section === 'runs' ? 'page' : undefined" @click="goToPanel('runs')"><ApartmentOutlined aria-hidden="true" /> 批次与步骤</button>
@@ -510,7 +594,7 @@ onBeforeUnmount(() => {
               <p v-if="current.research_only && !catalog.research" class="notice">此数据的处理工具仅在科研环境开放。</p>
               <p v-else-if="!previewFiles.length" class="notice">当前没有可读取的登记产物。</p>
               <template v-else>
-                <div class="tool-picks" role="group" aria-label="Python 处理工具">
+                <div v-glide class="tool-picks" role="group" aria-label="Python 处理工具">
                   <button v-for="name in tools" :key="name" type="button" :aria-pressed="toolForm.tool === name"
                     @click="toolForm.tool = name">
                     <strong>{{ toolNames[name].name }}</strong>
@@ -798,7 +882,7 @@ onBeforeUnmount(() => {
                   <div v-if="batch.status === 'failed' && current.operations.includes(batch.operation)" class="actions">
                     <a-button size="small" @click="chooseAction(batch.operation, batch)">重新提交</a-button>
                   </div>
-                  <div v-if="batch.steps?.length" class="step-rail" aria-label="处理步骤">
+                  <div v-if="batch.steps?.length" v-glide class="step-rail" aria-label="处理步骤">
                     <RouterLink v-for="item in batch.steps" :key="item.id" :to="target(current.id, 'runs', batch.id, item.id)"
                       :aria-current="item.id === step?.id ? 'step' : undefined">
                       <i :class="{ issue: item.errors.length > 0 }" />{{ stageTitle(item.id) }}
@@ -867,15 +951,21 @@ onBeforeUnmount(() => {
                 <div class="actions">
                   <RouterLink v-if="selectedUsage.batch_id && selectedUsage.version !== 'runtime'" :to="target(current.id, 'runs', selectedUsage.batch_id)">查看关联批次 <ArrowRightOutlined /></RouterLink>
                   <RouterLink v-if="selectedUsage.batch_id && current.id === 'telemetry'" :to="{ query: { view: 'live', batch: selectedUsage.batch_id } }">查看实时批次 <ArrowRightOutlined /></RouterLink>
-                  <a v-if="!selectedUsage.evidence.replay" :href="'/api/v1/audit/chain/' + encodeURIComponent(selectedUsage.trace_id)" target="_blank" rel="noopener">查看链路审计 <LinkOutlined /></a>
+                  <button v-if="!selectedUsage.evidence.replay" class="text-action" type="button" :disabled="auditBusy"
+                    @click="readAudit(selectedUsage.trace_id)">{{ auditBusy ? '读取中…' : '查看链路审计' }} <LinkOutlined /></button>
                 </div>
                 <pre>{{ json(selectedUsage.evidence) }}</pre>
+                <pre v-if="auditText" aria-live="polite">{{ auditText }}</pre>
               </div>
               <a-button v-if="usageBefore" type="link" @click="refreshUsage(true)">读取更多使用记录</a-button>
             </div>
           </template>
         </div>
       </article>
+      <p v-else-if="lineageQuery" class="data-workspace-panel empty">
+        <span v-if="lineageAssets.length">所选数据集与此链路不匹配，请从关联数据中选择。</span>
+        <RouterLink :to="{ name: 'data-processing' }">退出追溯并浏览目录</RouterLink>
+      </p>
       <p v-else class="data-workspace-panel empty">找不到此数据集，请从目录选择数据。</p>
     </div>
     <p v-else-if="!error" class="empty">正在加载已登记的数据集…</p>
@@ -921,7 +1011,7 @@ small, .asset-arrow, .meta, .empty { color: var(--aeg-color-text-secondary); }
 .asset-tabs { display: flex; gap: 5px; border-bottom: 1px solid var(--data-edge); padding: 0 18px; }
 .asset-tabs button { border: 0; border-bottom: 2px solid transparent; display: inline-flex; align-items: center; justify-content: center; gap: 6px; border-radius: 8px 8px 0 0; min-height: 44px; padding: 8px 12px; background: transparent; color: var(--aeg-color-text-secondary); cursor: pointer; }
 .asset-tabs button:hover, .asset-tabs [aria-current='page'] { color: var(--aeg-color-text); background: color-mix(in srgb, var(--aeg-color-brand) 9%, transparent); }
-.asset-tabs [aria-current='page'] { border-color: var(--aeg-color-brand); }
+.asset-tabs:not([data-glide]) [aria-current='page'] { border-color: var(--aeg-color-brand); }
 .asset-body { display: grid; gap: 12px; padding: 17px 18px 20px; }
 .facts, .storage-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
 .facts > div, .subpanel { display: grid; min-width: 0; align-content: start; gap: 9px; background: color-mix(in srgb, var(--aeg-color-command-raised) 65%, var(--data-inset)); border: 1px solid var(--inner-edge); border-radius: 13px; padding: 13px; }
@@ -1040,8 +1130,8 @@ pre { min-width: 0; max-height: 232px; overflow: auto; margin: 0; padding: 9px 1
   .mobile-back { display: inline-flex; align-items: center; gap: 7px; min-height: 44px; margin-left: 13px; }
   .asset-hero { padding: 9px 13px 13px; align-items: start; }
   .asset-body { padding: 11px; }
-  .asset-tabs { padding: 0 6px; }
-  .asset-tabs button { flex: 1; padding-inline: 3px; font-size: 13px; }
+  .asset-tabs { padding: 0 6px; gap: 2px; overflow-x: auto; }
+  .asset-tabs button { flex: 1 0 auto; min-width: 44px; padding-inline: 3px; white-space: nowrap; font-size: 13px; }
   .asset-tabs button .anticon { display: none; }
   .tool-fields { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
   .tool-fields .tool-file { grid-column: 1 / -1; }
@@ -1051,5 +1141,9 @@ pre { min-width: 0; max-height: 232px; overflow: auto; margin: 0; padding: 9px 1
   .storage-grid, .replay-fields, .payloads { grid-template-columns: minmax(0, 1fr); }
   .subpanel, .facts > div { padding: 10px; }
   .step-rail a { min-height: 36px; }
+}
+@media (max-width: 370px) {
+  .asset-hero { flex-direction: column; gap: 8px; }
+  .version { display: flex; align-items: center; gap: 8px; }
 }
 </style>

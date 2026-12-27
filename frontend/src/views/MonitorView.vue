@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { vGlide } from '@/utils/tabGlide'
 import {
   AreaChartOutlined, ArrowRightOutlined, BarChartOutlined, CheckCircleOutlined, ClockCircleOutlined,
   DatabaseOutlined, ExperimentOutlined, InfoCircleOutlined, LineChartOutlined, PlayCircleOutlined,
@@ -122,6 +123,12 @@ const reportOpen = ref(false)
 /** 图卡配色跟着主题换：canvas 读不到 CSS 变量，取色必须从 theme/chart.ts 派生（见那边的说明）。 */
 const { resolved: themeMode } = useTheme()
 const chartSource = ref('')
+function compareReading(a: TelemetryReading, b: TelemetryReading) {
+  return Date.parse(a.observed_at) - Date.parse(b.observed_at) || Date.parse(a.ingested_at) - Date.parse(b.ingested_at)
+}
+function readingText(record: Pick<TelemetryReading, 'value' | 'unit' | 'quality_flag'>) {
+  return record.quality_flag === 'missing' || record.value == null ? '—' : `${record.value} ${record.unit}`
+}
 const chartSources = computed(() => {
   const sources = new Map<string, { id: string; label: string; source: string; readings: TelemetryReading[] }>()
   for (const reading of readings.value) {
@@ -137,8 +144,9 @@ const chartSources = computed(() => {
     source.readings.push(reading)
   }
   const list = [...sources.values()]
+  for (const item of list) item.readings.sort(compareReading)
   return props.embedded
-    ? list.sort((a, b) => (b.readings.at(-1)?.observed_at ?? '').localeCompare(a.readings.at(-1)?.observed_at ?? ''))
+    ? list.sort((a, b) => compareReading(b.readings[b.readings.length - 1], a.readings[a.readings.length - 1]))
     : list
 })
 const activeSource = computed(() => chartSources.value.find((source) => source.id === chartSource.value) ?? chartSources.value[0])
@@ -152,6 +160,7 @@ const metricLabels: Record<string, string> = {
 }
 const readingSources: Record<string, string> = {
   simulator: '模拟数据', mqtt: 'MQTT 遥测', weather_api: '气象接口',
+  'mqtt:time-missing': '缺少时刻 · 暂用接收时间', 'mqtt:timezone-unknown': '观测时区待核实',
   precip_daily: '降水归档', precip_hourly: '降水归档',
 }
 const rowKey = (row: TelemetryReading) => JSON.stringify([row.station_id, row.metric, row.observed_at, row.ingested_at, row.source])
@@ -163,8 +172,8 @@ const rowKey = (row: TelemetryReading) => JSON.stringify([row.station_id, row.me
 const latestOk = computed<TelemetryReading | null>(() => {
   let best: TelemetryReading | null = null
   for (const reading of chartReadings.value) {
-    if (reading.quality_flag !== 'ok') continue
-    if (!best || reading.observed_at > best.observed_at) best = reading
+    if (reading.quality_flag !== 'ok' || reading.value == null) continue
+    if (!best || compareReading(reading, best) > 0) best = reading
   }
   return best
 })
@@ -257,7 +266,7 @@ const columns = [
  * 时序图反过来读会错（左到右就该是旧到新），所以图表仍用 `readings` 原序。
  */
 const ledgerReadings = computed<TelemetryReading[]>(() =>
-  [...readings.value].sort((a, b) => (a.observed_at < b.observed_at ? 1 : a.observed_at > b.observed_at ? -1 : 0)),
+  [...readings.value].sort((a, b) => compareReading(b, a)),
 )
 
 /**
@@ -307,7 +316,7 @@ async function loadCatalog(): Promise<void> {
   }
   if (props.embedded && metric.value === 'rain_10min' && catalog.value.metrics.length
       && !catalog.value.metrics.includes('rain_10min')) {
-    const latest = sampleList.reduce((best, reading) => reading.observed_at > best.observed_at ? reading : best)
+    const latest = sampleList.reduce((best, reading) => compareReading(reading, best) > 0 ? reading : best)
     metric.value = latest.metric
   }
 }
@@ -530,7 +539,7 @@ onBeforeUnmount(() => {
             <div v-if="activeSource" class="chart-latest">
               <span v-if="embedded" class="chart-latest__label">最新有效读数</span>
               <span class="chart-latest__value">
-                {{ latestOk ? latestOk.value.toFixed(2) : '—'
+                {{ latestOk?.value?.toFixed(2) ?? '—'
                 }}<span class="chart-latest__unit">{{ latestOk?.unit ?? '' }}</span>
               </span>
               <time v-if="latestOk" class="chart-latest__time" :datetime="latestOk.observed_at">
@@ -542,10 +551,10 @@ onBeforeUnmount(() => {
           <div v-if="activeSource" class="chart-source">
             <a-select :value="activeSource.id" aria-label="曲线站点" @update:value="chartSource = String($event)">
               <a-select-option v-for="source in chartSources" :key="source.id" :value="source.id">
-                {{ source.label }}<template v-if="embedded && source.source"> · {{ readingSources[source.source] ?? source.source }}</template>
+                {{ source.label }}<template v-if="source.source"> · {{ readingSources[source.source] ?? source.source }}</template>
               </a-select-option>
             </a-select>
-            <span v-if="embedded && activeSource.source" class="monitor-origin"
+            <span v-if="activeSource.source" class="monitor-origin"
               :class="{ 'is-simulated': activeSource.source === 'simulator' }">
               {{ readingSources[activeSource.source] ?? activeSource.source }}
             </span>
@@ -579,7 +588,7 @@ onBeforeUnmount(() => {
             <ul v-if="mobileReadings.length" class="ops-list">
               <li v-for="record in mobileReadings" :key="rowKey(record)" class="ops-record">
                 <div class="ops-record__head">
-                  <span>{{ record.value }} {{ record.unit }}</span>
+                  <span>{{ readingText(record) }}</span>
                   <a-tag :color="record.quality_flag === 'ok' ? 'green' : 'orange'">{{ qualityLabels[record.quality_flag] }}</a-tag>
                 </div>
                 <div class="ops-record__meta">
@@ -624,7 +633,7 @@ onBeforeUnmount(() => {
             </template>
             <template #bodyCell="{ column, record }">
               <template v-if="column.key === 'value'">
-                {{ record.value }} {{ record.unit }}
+                {{ readingText(record) }}
               </template>
               <template v-else-if="column.key === 'quality_flag'">
                 <a-tag :color="record.quality_flag === 'ok' ? 'green' : 'orange'">{{ qualityLabels[record.quality_flag as TelemetryReading['quality_flag']] }}</a-tag>
@@ -646,7 +655,7 @@ onBeforeUnmount(() => {
     <div v-else class="drill-workspace" data-testid="drill-workspace">
       <section class="drill-panel drill-setup" aria-labelledby="drill-setup-title">
         <h2 id="drill-setup-title">选择雨情</h2>
-        <fieldset class="drill-scenarios" aria-labelledby="drill-setup-title" :disabled="drilling">
+        <fieldset v-glide class="drill-scenarios" aria-labelledby="drill-setup-title" :disabled="drilling">
           <label v-for="(item, key) in drillScenarios" :key="key" class="drill-scenario" :class="[`is-${key}`, { 'is-selected': scenario === key }]">
             <input v-model="scenario" class="drill-scenario__radio" type="radio" name="drill-scenario" :value="key" :data-testid="`drill-${key}`" :aria-labelledby="`drill-${key}-title`" :aria-describedby="`drill-${key}-description`" />
             <span class="drill-scenario__top" aria-hidden="true">

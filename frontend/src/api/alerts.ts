@@ -6,6 +6,7 @@
  * 席位在告警面板设置（`X-Aegis-Operator` 头），与其它写动作同一个来源。
  */
 
+import type { OverviewSource } from '@/api/overview'
 import axios, { AxiosError } from 'axios'
 
 import { installServiceToken, tokenHeaders } from '@/api/serviceToken'
@@ -33,6 +34,7 @@ export interface AlertDto {
   snooze_until: string | null
   escalated_at: string | null
   drill: boolean
+  source?: OverviewSource
   created_at: string
   /** LEFT JOIN warnings 得到的展示字段；预警行不在时是空串（界面显示"未取到"，不是省略）。 */
   title?: string
@@ -42,6 +44,10 @@ export interface AlertDto {
 export interface AlertListDto {
   count: number
   items: AlertDto[]
+  next_after?: string | null
+  total?: number
+  open_counts?: Partial<Record<OverviewSource, number>>
+  urgent_counts?: Partial<Record<OverviewSource, number>>
   persistent: boolean
   escalation_minutes: number
 }
@@ -85,7 +91,7 @@ async function call<T>(run: () => Promise<{ data: T }>): Promise<T> {
 
 export function createAlertApiClient(instance = http) {
   return {
-    list: (params: { open_only?: boolean; limit?: number } = {}) =>
+    list: (params: { open_only?: boolean; limit?: number; after?: string; warning_id?: string } = {}) =>
       call<AlertListDto>(() => instance.get<AlertListDto>(ALERT_ENDPOINTS.list, { params })),
 
     ack: (alertId: string) =>

@@ -14,6 +14,7 @@
 import { computed, ref, triggerRef, watch, type Ref } from 'vue'
 
 import { AlertApiError, alertApi, type AlertDto } from '@/api/alerts'
+import type { OverviewSource } from '@/api/overview'
 import { notificationApi, type NotificationDto } from '@/api/notifications'
 import { operatorSeat } from '@/api/operatorSeat'
 import type { StreamEvent } from '@/composables/useEventStream'
@@ -58,9 +59,62 @@ watch(() => cards.value.map(card => card.snooze_until), (times, _, onCleanup) =>
 })
 
 const urgentCards = computed(() => cards.value.filter(
-  (card) => isOpen(card) && card.status !== 'acked' && card.level <= 2 && !snoozeActive(card),
+  urgent,
 ))
-const urgentDrillCount = computed(() => urgentCards.value.filter((card) => card.drill).length)
+export function alertSource(card: AlertDto): OverviewSource {
+  return card.source ?? (card.drill ? 'drill' : 'unverified')
+}
+type Counts = Partial<Record<OverviewSource, number>>
+const remainder = ref<{ open: Counts; urgent: Counts }>({ open: {}, urgent: {} })
+const cursor = ref<string | null>(null)
+const paging = ref(false)
+const openCards = computed(() => cards.value.filter(isOpen))
+function addCounts(base: Counts, rows: AlertDto[], delta = 1): Counts {
+  const counts = { ...base }
+  for (const card of rows) {
+    const key = alertSource(card)
+    counts[key] = Math.max(0, (counts[key] ?? 0) + delta)
+  }
+  return counts
+}
+function urgent(card: AlertDto) {
+  return isOpen(card) && card.status !== 'acked' && card.level <= 2 && !snoozeActive(card)
+}
+const openCounts = computed(() => addCounts(remainder.value.open, openCards.value))
+const urgentCounts = computed(() => addCounts(remainder.value.urgent, urgentCards.value))
+const total = (counts: Counts) => Object.values(counts).reduce((n, count) => n + (count ?? 0), 0)
+const urgentCount = computed(() => total(urgentCounts.value))
+const badgeCount = computed(() => total(openCounts.value))
+const urgentDrillCount = computed(() => urgentCounts.value.drill ?? 0)
+let revision = 0
+let resync = false
+
+async function extend(warningId?: string): Promise<void> {
+  if (warningId && cards.value.some(card => card.warning_id === warningId && card.alert_id)) return
+  if (!warningId && (paging.value || !cursor.value || syncing.value)) return
+  const current = revision
+  if (!warningId) paging.value = true
+  try {
+    const params = warningId ? { warning_id: warningId } : { after: cursor.value ?? undefined }
+    const page = await alertApi.list({ open_only: true, limit: MAX_CARDS, ...params })
+    if (current !== revision) return
+    const existing = new Set(cards.value.filter(card => card.alert_id).map(card => card.warning_id))
+    const extra = page.items.filter(card => !existing.has(card.warning_id))
+    const ids = new Set(extra.map(card => card.warning_id))
+    remainder.value = {
+      open: addCounts(remainder.value.open, extra, -1),
+      urgent: addCounts(remainder.value.urgent, extra.filter(urgent), -1),
+    }
+    cards.value = [...cards.value.filter(card => !ids.has(card.warning_id)), ...extra]
+    sortByUrgency(cards.value)
+    if (!warningId) cursor.value = page.next_after ?? null
+    syncError.value = ''
+  } catch {
+    if (current === revision) syncError.value = warningId ? '读取指定告警失败，请重试' : '读取下一页失败，请重试'
+  } finally {
+    if (!warningId) paging.value = false
+  }
+}
 
 function sortByUrgency(rows: AlertDto[]): void {
   rows.sort((a, b) => a.level - b.level || Date.parse(b.created_at) - Date.parse(a.created_at))
@@ -70,18 +124,34 @@ function sortByUrgency(rows: AlertDto[]): void {
 function mergeAlert(row: AlertDto, local?: AlertDto): AlertDto {
   return {
     ...row,
+    source: row.source ?? (row.drill === local?.drill ? local.source : undefined),
     title: row.title || local?.title || '',
     hazard_type: row.hazard_type || local?.hazard_type || '',
   }
 }
 
 async function sync(): Promise<void> {
-  if (syncing.value) return
+  if (syncing.value) { resync = true; return }
   syncing.value = true
   syncError.value = ''
   try {
     const beforeSync = new Map(cards.value.map((card) => [card.warning_id, card]))
     const body = await alertApi.list({ open_only: true, limit: MAX_CARDS })
+    // Preserve pages the operator has already opened, never use the page length as a ledger total.
+    const wanted = cards.value.filter(card => card.alert_id).length
+    let after = body.next_after
+    while (after && body.items.length < wanted) {
+      const page = await alertApi.list({ open_only: true, limit: MAX_CARDS, after })
+      body.items = body.items.concat(page.items)
+      if (!page.items.length || page.next_after === after) { after = null; break }
+      after = page.next_after
+    }
+    revision++
+    cursor.value = after ?? null
+    remainder.value = {
+      open: addCounts(body.open_counts ?? {}, body.items, -1),
+      urgent: addCounts(body.urgent_counts ?? {}, body.items.filter(urgent), -1),
+    }
     const byWarning = new Map(cards.value.map((card) => [card.warning_id, card]))
     const onLedger = new Set(body.items.map((row) => row.warning_id))
     const merged = body.items.map((row) => {
@@ -92,43 +162,64 @@ async function sync(): Promise<void> {
     })
     // 大页可能截断历史。完整列表则只保留尚未落账的广播，清掉已经结案的卡。
     for (const card of cards.value) {
-      if (!onLedger.has(card.warning_id) && (!card.alert_id || body.count >= MAX_CARDS)) merged.push(card)
+      if (!onLedger.has(card.warning_id) && !card.alert_id) merged.push(card)
     }
     sortByUrgency(merged)
-    cards.value = merged.slice(0, MAX_CARDS)
+    cards.value = merged
     lastSyncAt.value = Date.now()
   } catch (error) {
     syncError.value = error instanceof AlertApiError ? error.message : '告警对账失败'
   } finally {
     syncing.value = false
+    if (resync) { resync = false; scheduleSync() }
   }
 }
 
+let noticeRequest = 0
+const dismissing = new Set<number>()
+// Stream notifications can arrive just before commit. After a short grace
+// period the unread list is authoritative, including reads on other devices.
+const provisional = new Map<number, number>()
 async function syncNotices(): Promise<void> {
+  const request = ++noticeRequest
   const seat = operatorSeat.value
   notices.value = notices.value.filter((item) => item.recipient === seat)
   noticeError.value = ''
   if (!seat) return
   try {
     const body = await notificationApi.list({ unread_only: true, limit: MAX_NOTICES })
-    if (operatorSeat.value !== seat) return
-    const byId = new Map(notices.value.map((item) => [item.id, item]))
-    for (const row of body.items) byId.set(row.id, row)
-    notices.value = [...byId.values()].sort((a, b) => b.id - a.id).slice(0, MAX_NOTICES)
+    if (operatorSeat.value !== seat || request !== noticeRequest) return
+    const persisted = body.items.filter(row => !row.read_at && !dismissing.has(row.id))
+    for (const item of body.items) provisional.delete(item.id)
+    const fresh = notices.value.filter(row => (provisional.get(row.id) ?? 0) > Date.now())
+    notices.value = [...persisted, ...fresh].sort((a, b) => b.id - a.id).slice(0, MAX_NOTICES)
   } catch (error) {
-    if (operatorSeat.value !== seat) return
+    if (operatorSeat.value !== seat || request !== noticeRequest) return
     noticeError.value = error instanceof Error ? error.message : '通知对账失败'
   }
 }
 
 function dismissNotice(id: number): void {
-  notices.value = notices.value.filter((item) => item.id !== id)
-  void notificationApi.read(id).catch(() => {})
+  const seat = operatorSeat.value
+  const item = notices.value.find(row => row.id === id)
+  noticeRequest++
+  dismissing.add(id)
+  notices.value = notices.value.filter(row => row.id !== id)
+  void notificationApi.read(id).then(() => {
+    noticeRequest++
+  }).catch(() => {
+    if (seat !== operatorSeat.value) return
+    if (item && !notices.value.some(row => row.id === id)) notices.value.unshift(item)
+    noticeError.value = '标记已读失败，请重试'
+  }).finally(() => dismissing.delete(id))
 }
 
 function scheduleSync(): void {
-  if (syncTimer !== undefined) window.clearTimeout(syncTimer)
-  syncTimer = window.setTimeout(() => void sync(), SYNC_DEBOUNCE_MS)
+  if (syncTimer !== undefined) return
+  syncTimer = window.setTimeout(() => {
+    syncTimer = undefined
+    void sync()
+  }, SYNC_DEBOUNCE_MS)
 }
 
 function onEvents(events: StreamEvent[]): void {
@@ -139,7 +230,10 @@ function onEvents(events: StreamEvent[]): void {
       const recipient = String(payload.recipient ?? '')
       if (operatorSeat.value === '' || recipient !== operatorSeat.value) continue
       const id = Number(payload.id ?? 0)
-      if (id && notices.value.some((item) => item.id === id)) continue
+      if (id && (dismissing.has(id) || notices.value.some(item => item.id === id))) continue
+      noticeRequest++
+      provisional.set(id, Date.now() + 5000)
+      if (provisional.size > MAX_NOTICES) provisional.delete(provisional.keys().next().value ?? -1)
       notices.value.unshift({
         id,
         recipient,
@@ -157,6 +251,8 @@ function onEvents(events: StreamEvent[]): void {
     const warningId = String(event.payload?.warning_id ?? '')
     if (!warningId || seen.has(warningId)) continue
     seen.add(warningId)
+    if (seen.size > MAX_CARDS * 5) seen.delete(seen.values().next().value ?? '')
+    if (cards.value.some(card => card.warning_id === warningId)) continue
     fresh += 1
     cards.value.unshift({
       alert_id: '',
@@ -251,12 +347,18 @@ export function useAlerts() {
     noticeError,
     dismissNotice,
     /** 还在桌上的（未合并、未关闭），已按严重度排序。 */
-    openCards: computed(() => cards.value.filter(isOpen)),
+    openCards,
+    openCounts,
+    urgentCounts,
+    urgentCount,
+    paging,
+    loadMore: () => extend(),
+    ensureWarning: (id: string) => extend(id),
     /** Ⅰ/Ⅱ 级待确认且未稍后提醒，与顶部入口共用同一口径。 */
     urgentCards,
     urgentDrillCount,
-    /** 角标数：在案告警总量，包含已接手的告警。 */
-    badgeCount: computed(() => cards.value.filter(isOpen).length),
+    atListLimit: computed(() => Boolean(cursor.value)),
+    badgeCount,
     attachStream,
     refresh,
     ack,

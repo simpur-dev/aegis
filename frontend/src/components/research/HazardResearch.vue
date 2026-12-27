@@ -56,6 +56,7 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{ (event: 'entry-consumed'): void }>()
 const entryHint = ref('')
+const topologyOpen = ref(!(typeof window !== 'undefined' && window.matchMedia?.('(max-width: 720px)').matches))
 const asyncSection = ref<HTMLElement | null>(null)
 const formSection = ref<HTMLElement | null>(null)
 const draft = ref(emptyHazardDraft())
@@ -1233,9 +1234,17 @@ async function run(): Promise<void> {
       </header>
 
       <section class="research__card">
-        <h3 class="research__card-title">编排关系</h3>
-        <p class="research__hint">连线表示数据传递，字段为后端真实交接键；软依赖标「可选」。</p>
-        <ResearchTopology />
+        <h3 class="research__card-title">
+          <button type="button" class="research__topology-toggle" :aria-expanded="topologyOpen"
+            aria-controls="research-topology" @click="topologyOpen = !topologyOpen">
+            <span>编排关系 · {{ RESEARCH_AGENTS.length }} 个智能体</span>
+            <span>{{ topologyOpen ? '收起' : '展开' }}</span>
+          </button>
+        </h3>
+        <div v-show="topologyOpen" id="research-topology">
+          <p class="research__hint">连线表示数据传递，字段对应后端交接键。软依赖标为「可选」。</p>
+          <ResearchTopology />
+        </div>
       </section>
 
       <section ref="formSection" class="research__card">
@@ -2463,4 +2472,19 @@ async function run(): Promise<void> {
     grid-column: auto;
   }
 }
+.research__topology-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  min-height: 36px;
+  background: transparent;
+  border: 0;
+  color: inherit;
+  font: inherit;
+  padding: 0;
+  cursor: pointer;
+}
+.research__topology-toggle span:last-child { font-size: 14px; color: var(--aeg-color-text-secondary); }
 </style>

@@ -11,6 +11,7 @@
 
 import { CloseOutlined, ExpandOutlined } from '@ant-design/icons-vue'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useAssistantContext } from './assistantContext'
 import { RouterLink } from 'vue-router'
 
 import AssistantPanel from '@/components/assistant/AssistantPanel.vue'
@@ -31,6 +32,7 @@ const STORAGE_KEY = 'aegis.assistant.dock'
 
 const dockEl = ref<HTMLButtonElement | null>(null)
 const closeButton = ref<HTMLButtonElement | null>(null)
+const { assistantTarget } = useAssistantContext()
 const panel = ref<InstanceType<typeof AssistantPanel> | null>(null)
 let alertTrigger: HTMLElement | null = null
 const open = ref(false)
@@ -362,7 +364,7 @@ onBeforeUnmount(() => {
     <header class="assistant-drawer__head">
       <span class="assistant-drawer__title">智能助手</span>
       <RouterLink
-        to="/assistant"
+        :to="assistantTarget"
         class="assistant-drawer__action"
         title="在助手页继续对话"
         aria-label="在助手页继续对话"
@@ -376,7 +378,7 @@ onBeforeUnmount(() => {
       </button>
     </header>
     <div class="assistant-drawer__body">
-      <AssistantPanel v-if="panelMounted" ref="panel" mode="dock" @research-navigate="close" />
+      <AssistantPanel v-if="panelMounted" ref="panel" mode="dock" @navigate="close" />
     </div>
   </aside>
 </template>
