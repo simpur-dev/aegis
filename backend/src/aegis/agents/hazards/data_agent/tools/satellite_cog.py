@@ -115,6 +115,18 @@ class CogHeader:
         return col, row
 
 
+def range_size(status: int, content_range: str, start: int, end: int) -> int:
+    """校验分段响应，允许文件末尾截短。"""
+    match = re.fullmatch(r"bytes ([0-9]+)-([0-9]+)/([0-9]+|[*])", content_range, re.I)
+    if status != 206 or not match:
+        raise CogError("COG 服务未返回有效的分段响应")
+    first, last = int(match[1]), int(match[2])
+    expected_end = end if match[3] == "*" else min(end, int(match[3]) - 1)
+    if first != start or last != expected_end or last < first:
+        raise CogError("COG 服务返回的字节范围与请求不符")
+    return last - first + 1
+
+
 class HttpRangeReader:
     """按需取字节的 HTTPS 读取器（TLS 由 Python 证书库校验，不降级）。"""
 
@@ -136,14 +148,7 @@ class HttpRangeReader:
         try:
             with urllib.request.urlopen(request, timeout=self.timeout) as response:
                 # 有些代理忽略 Range 返回整个对象。不得把数十 GB 的栅格当作文件头读取。
-                match = re.fullmatch(r"bytes ([0-9]+)-([0-9]+)/([0-9]+|[*])", response.headers.get("Content-Range", ""), re.I)
-                if response.status != 206 or not match:
-                    raise CogError("COG 服务未返回有效的分段响应")
-                first, last = int(match[1]), int(match[2])
-                expected_end = end if match[3] == "*" else min(end, int(match[3]) - 1)
-                if first != start or last != expected_end or last < first:
-                    raise CogError("COG 服务返回的字节范围与请求不符")
-                size = last - first + 1
+                size = range_size(response.status, response.headers.get("Content-Range", ""), start, end)
                 data = response.read(size + 1)
                 if len(data) != size:
                     raise CogError("COG 分段长度与声明不符")
@@ -334,11 +339,11 @@ def read_window(
             except zlib.error as exc:
                 raise CogError(f"瓦片解压失败（index={index}）：{exc}") from exc
             dtype = header.endian + ("u1" if header.bits_per_sample == 8 else "u2")
-            tile = np.frombuffer(payload, dtype=dtype)
+            pixels = np.frombuffer(payload, dtype=dtype)
             expected = header.tile_width * header.tile_length
-            if tile.size != expected:
-                raise CogError(f"瓦片尺寸异常：{tile.size} != {expected}")
-            tile = _undo_predictor(tile.reshape(header.tile_length, header.tile_width), header.predictor, header.bits_per_sample)
+            if pixels.size != expected:
+                raise CogError(f"瓦片尺寸异常：{pixels.size} != {expected}")
+            tile = pixels.reshape(header.tile_length, header.tile_width)
 
             # 瓦片内偏移与裁剪
             src_row0 = max(0, row_off - tile_row * header.tile_length)
@@ -349,9 +354,10 @@ def read_window(
             copy_w = min(header.tile_width - src_col0, width - dst_col0)
             if copy_h <= 0 or copy_w <= 0:
                 continue
-            out[dst_row0 : dst_row0 + copy_h, dst_col0 : dst_col0 + copy_w] = tile[
-                src_row0 : src_row0 + copy_h, src_col0 : src_col0 + copy_w
-            ]
+            # 水平差分每行从头累加。单点查询无需为整张 2048² 瓦片分配累加数组。
+            rows = tile[src_row0 : src_row0 + copy_h, : src_col0 + copy_w]
+            decoded = _undo_predictor(rows, header.predictor, header.bits_per_sample)
+            out[dst_row0 : dst_row0 + copy_h, dst_col0 : dst_col0 + copy_w] = decoded[:, src_col0:]
     return out
 
 

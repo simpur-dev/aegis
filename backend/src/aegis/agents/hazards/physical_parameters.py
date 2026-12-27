@@ -1,7 +1,7 @@
 """物理参数接入（阶段 14）。
 
 【本模块只做三件事】
-1. 接入**能真正取到**的参数：目前只有 OpenLandMap SoilDB 的**容重**（30 m COG，CC BY 4.0）；
+1. 接入**能真正取到**的参数：OpenLandMap SoilDB 的质地与容重（30 m COG，CC BY 4.0）；
 2. 登记**取不到**的参数并写明原因（不拿文献默认值冒充数据）；
 3. 给强度类参数提供"声明区间 + 敏感性分析"的入口——没有现场试验时，只能声明区间。
 
@@ -14,14 +14,19 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import math
+import time
 import urllib.error
-import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 
-from aegis.agents.hazards.data_agent.tools.satellite_cog import CogError, HttpRangeReader, open_header, read_window
+from aegis.agents.hazards.data_agent.tools import soil_cog
+from aegis.agents.hazards.data_agent.tools.satellite_cog import CogError, open_header, read_window
+from aegis.agents.hazards.data_agent.tools.soil_cog import SoilRangeReader
+
+# 两层任务使用不同的有界线程池，等待网络分段时不会占满分段工作线程。
+_LAYERS = ThreadPoolExecutor(max_workers=4, thread_name_prefix="soil-layer")
 
 log = logging.getLogger("aegis.agents.hazards.physical_parameters")
 
@@ -169,9 +174,40 @@ STRENGTH_PARAMETER_RANGES: dict[str, dict] = {
 
 
 def _get_json(url: str, timeout: float) -> dict:
-    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(request, timeout=timeout) as response:
-        return json.loads(response.read().decode("utf-8"))
+    return soil_cog.catalog(url, timeout, USER_AGENT)
+
+
+def _point(href: str, longitude: float, latitude: float, timeout: float) -> tuple[int | None, SoilRangeReader]:
+    deadline = time.monotonic() + timeout
+    with soil_cog.locked_source(href, deadline) as waited:
+        for attempt in range(2):
+            reader = SoilRangeReader(href, timeout=soil_cog.remaining(deadline), user_agent=USER_AGENT)
+            reader.lock_wait_ms = waited
+            reader.refresh = attempt > 0
+            try:
+                header = open_header(reader, head_bytes=8192)
+                col, row = header.pixel_of(longitude, latitude)
+                if not (0 <= col < header.width and 0 <= row < header.height):
+                    return None, reader
+                center = int(read_window(reader, header, col, row, 1, 1)[0, 0])
+                break
+            except soil_cog.VersionChanged:
+                if attempt:
+                    raise
+        reader.commit()
+        return center, reader
+
+
+def _receipts(item: dict, readers: list[SoilRangeReader]) -> dict:
+    return {
+        "requests": sum(reader.requests for reader in readers),
+        "lock_wait_ms": round(sum(reader.lock_wait_ms for reader in readers), 2),
+        "download_ms": round(sum(reader.download_ms for reader in readers), 2),
+        "bytes_fetched": sum(reader.bytes_fetched for reader in readers),
+        "cache_hits": sum(reader.cache_hits for reader in readers),
+        "catalog_cache_hit": item.get("_cache_hit", False),
+        "fetched_at": datetime.fromtimestamp(max(reader.fetched for reader in readers), UTC).isoformat(),
+    }
 
 
 def _bulk_density_asset(item: dict, depth: str, resolution: str) -> tuple[str, dict]:
@@ -197,7 +233,8 @@ def fetch_bulk_density(
     因此 `unit_conflict=True`，使用方必须先核实再换算。
     """
     try:
-        item = _get_json(f"{OPENLANDMAP_STAC}/collections/{BULK_DENSITY_COLLECTION}/items?limit=1", timeout)
+        deadline = time.monotonic() + timeout
+        item = _get_json(f"{OPENLANDMAP_STAC}/collections/{BULK_DENSITY_COLLECTION}/items?limit=1", soil_cog.remaining(deadline))
         features = item.get("features") or []
         if not features:
             return {"parameter": "bulk_density", "available": False, "reason": "STAC 集合没有可用条目"}
@@ -217,13 +254,9 @@ def fetch_bulk_density(
         cube_unit = ((asset.get("cube:variables") or {}).get("data") or {}).get("unit", "")
         expression = asset.get("expression", "")
 
-        reader = HttpRangeReader(href, timeout=timeout, user_agent=USER_AGENT)
-        header = open_header(reader)
-        col, row = header.pixel_of(longitude, latitude)
-        if not (0 <= col < header.width and 0 <= row < header.height):
+        center, reader = _point(href, longitude, latitude, soil_cog.remaining(deadline))
+        if center is None:
             return {"parameter": "bulk_density", "available": False, "reason": "坐标点落在栅格范围外"}
-        window = read_window(reader, header, col - 1, row - 1, 3, 3)
-        center = int(window[1][1])
         if nodata is not None and center == int(nodata):
             return {
                 "parameter": "bulk_density",
@@ -253,7 +286,7 @@ def fetch_bulk_density(
         "unit_conflict": True,
         "unit_note": "元数据自相矛盾：cube:variables 写 kg/m3、集合 id 写 g.cm3、资产表达式为 data*0.01；"
         "使用前必须核实真实单位，本模块不代为换算",
-        "spatial_scale": f"{resolution} 栅格像元（取 3×3 窗口中心值）",
+        "spatial_scale": f"{resolution} 栅格像元（坐标所在像元）",
         "depth": depth,
         "is_measured": False,
         "data_kind": "model_prediction_map",
@@ -271,9 +304,7 @@ def fetch_bulk_density(
             ],
         },
         "point": {"latitude": latitude, "longitude": longitude},
-        "fetched_at": datetime.now(UTC).isoformat(),
-        "requests": reader.requests,
-        "bytes_fetched": reader.bytes_fetched,
+        **_receipts(item, [reader]),
     }
 
 
@@ -314,6 +345,10 @@ def assign_roughness(worldcover_class: str) -> dict:
 SOIL_TEXTURE_COLLECTION = "soil_texture_go"
 
 
+def _queued_point(href: str, longitude: float, latitude: float, deadline: float) -> tuple[int | None, SoilRangeReader]:
+    return _point(href, longitude, latitude, soil_cog.remaining(deadline))
+
+
 def fetch_soil_texture(
     latitude: float,
     longitude: float,
@@ -324,30 +359,31 @@ def fetch_soil_texture(
 ) -> dict:
     """读取 OpenLandMap SoilDB 质地（黏粒/粉粒/砂粒，百分比；uint8，nodata=255，无缩放）。"""
     try:
-        item = _get_json(f"{OPENLANDMAP_STAC}/collections/{SOIL_TEXTURE_COLLECTION}/items?limit=1", timeout)
+        deadline = time.monotonic() + timeout
+        item = _get_json(f"{OPENLANDMAP_STAC}/collections/{SOIL_TEXTURE_COLLECTION}/items?limit=1", soil_cog.remaining(deadline))
         features = item.get("features") or []
         if not features:
             return {"parameter": "soil_texture", "available": False, "reason": "STAC 集合没有可用条目"}
         feature = features[0]
         values: dict = {}
         hrefs: dict = {}
+        readers = []
+        jobs = {}
         for fraction in ("clay", "sand", "silt"):
             wanted = f"soildbtxt_{fraction}_m_{resolution}_bg{depth}"
             asset = (feature.get("assets") or {}).get(wanted)
             if not asset:
                 continue
             href = str(asset.get("href") or "")
-            bands = (asset.get("bands") or [{}])[0]
-            nodata = bands.get("nodata")
-            reader = HttpRangeReader(href, timeout=timeout, user_agent=USER_AGENT)
-            header = open_header(reader)
-            col, row = header.pixel_of(longitude, latitude)
-            if not (0 <= col < header.width and 0 <= row < header.height):
+            nodata = (asset.get("bands") or [{}])[0].get("nodata")
+            jobs[fraction] = (nodata, _LAYERS.submit(_queued_point, href, longitude, latitude, deadline))
+        for fraction, (nodata, job) in jobs.items():
+            center, reader = job.result(timeout=soil_cog.remaining(deadline))
+            if center is None:
                 continue
-            window = read_window(reader, header, col - 1, row - 1, 3, 3)
-            center = int(window[1][1])
+            readers.append(reader)
             values[fraction] = None if (nodata is not None and center == int(nodata)) else center
-            hrefs[fraction] = href
+            hrefs[fraction] = reader.url
     except (urllib.error.URLError, TimeoutError, OSError, ValueError, CogError, KeyError, IndexError) as exc:
         return {
             "parameter": "soil_texture",
@@ -369,7 +405,7 @@ def fetch_soil_texture(
         "values_percent": values,
         "unit": "%（质量百分比）",
         "depth": depth,
-        "spatial_scale": f"{resolution} 栅格像元（3×3 窗口中心值）",
+        "spatial_scale": f"{resolution} 栅格像元（坐标所在像元）",
         "is_measured": False,
         "data_kind": "model_prediction_map",
         "uncertainty": "块预测产品，不是点位实测",
@@ -384,7 +420,7 @@ def fetch_soil_texture(
             ],
         },
         "point": {"latitude": latitude, "longitude": longitude},
-        "fetched_at": datetime.now(UTC).isoformat(),
+        **_receipts(item, readers),
     }
 
 
@@ -397,9 +433,15 @@ def soil_hydraulic_parameters(latitude: float | None = None, longitude: float | 
     if latitude is None or longitude is None:
         return {"parameter": "soil_hydraulic", **SOIL_HYDRAULIC_STATUS}
 
-    texture = fetch_soil_texture(latitude, longitude, **kwargs)
+    deadline = time.monotonic() + kwargs.get("timeout", 180.0)
     density_kwargs = {key: value for key, value in kwargs.items() if key in ("depth", "resolution", "timeout")}
-    density = fetch_bulk_density(latitude, longitude, **density_kwargs)
+    density_job = _LAYERS.submit(fetch_bulk_density, latitude, longitude, **density_kwargs)
+    texture = fetch_soil_texture(latitude, longitude, **kwargs)
+    try:
+        density = density_job.result(timeout=max(0.0, deadline - time.monotonic()))
+    except TimeoutError:
+        density_job.cancel()
+        density = {"parameter": "bulk_density", "available": False, "reason": "土壤读取超出总时限"}
     inputs = {"texture": texture, "bulk_density": density}
 
     try:

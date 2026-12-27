@@ -95,8 +95,13 @@ def test_容重读取成功时带齐来源与单位冲突标注(monkeypatch):
 
     class _Reader:
         def __init__(self, url, timeout=60, user_agent=""):
+            self.fetched = 1.0
+            self.cache_hits = 0
             self.requests = 1
             self.bytes_fetched = 128
+
+        def commit(self):
+            pass
 
     class _Header:
         width = 100
@@ -105,9 +110,9 @@ def test_容重读取成功时带齐来源与单位冲突标注(monkeypatch):
         def pixel_of(self, lon, lat):
             return 10, 10
 
-    monkeypatch.setattr(pp, "HttpRangeReader", _Reader)
-    monkeypatch.setattr(pp, "open_header", lambda reader: _Header())
-    monkeypatch.setattr(pp, "read_window", lambda *args, **kwargs: np.array([[1, 2, 3], [4, 109, 6], [7, 8, 9]]))
+    monkeypatch.setattr(pp, "SoilRangeReader", _Reader)
+    monkeypatch.setattr(pp, "open_header", lambda reader, **kw: _Header())
+    monkeypatch.setattr(pp, "read_window", lambda *args, **kwargs: np.array([[109]]))
 
     result = pp.fetch_bulk_density(29.86, 95.77)
 
@@ -137,8 +142,13 @@ def test_容重遇到nodata时不补数(monkeypatch):
 
     class _Reader:
         def __init__(self, url, timeout=60, user_agent=""):
+            self.fetched = 1.0
+            self.cache_hits = 0
             self.requests = 1
             self.bytes_fetched = 128
+
+        def commit(self):
+            pass
 
     class _Header:
         width = 100
@@ -147,9 +157,9 @@ def test_容重遇到nodata时不补数(monkeypatch):
         def pixel_of(self, lon, lat):
             return 10, 10
 
-    monkeypatch.setattr(pp, "HttpRangeReader", _Reader)
-    monkeypatch.setattr(pp, "open_header", lambda reader: _Header())
-    monkeypatch.setattr(pp, "read_window", lambda *args, **kwargs: np.array([[0, 0, 0], [0, 32767, 0], [0, 0, 0]]))
+    monkeypatch.setattr(pp, "SoilRangeReader", _Reader)
+    monkeypatch.setattr(pp, "open_header", lambda reader, **kw: _Header())
+    monkeypatch.setattr(pp, "read_window", lambda *args, **kwargs: np.array([[32767]]))
 
     result = pp.fetch_bulk_density(29.86, 95.77)
 
