@@ -30,7 +30,7 @@ const settle = async (page: Page): Promise<void> => {
  * 应用侧栏/顶栏/页脚整块不渲染（`App.vue:immersive`），页面自己的 56px 编辑器头部才是外壳。
  * 用一支联合选择器，让所有"等页面起来"的既有判据在两套外壳下都成立。
  */
-const READY = '.page-head, [data-testid="editor-header"]'
+const READY = '.page-head, .map-atlas-title, [data-testid="editor-header"]'
 const immersivePath = (path: string): boolean => path === '/workflow'
 
 for (const [width, height] of [[1440, 900], [390, 844], [320, 640]] as const) {
@@ -81,6 +81,45 @@ const PAGES: Array<[string, string]> = [
 ]
 const WIDTHS = [1440, 1280, 1200, 1100, 1000, 900]
 
+// 只有文字存在还不够。旧版按钮与新版 scoped CSS 混用时，读数正常但卡片会退回灰色原生按钮。
+async function expectDashboardCards(page: Page) {
+  const inbox = page.getByRole('group', { name: '值班待办' })
+  await expect(inbox).toHaveCSS('display', 'grid')
+  const cards = inbox.locator('.inbox-card')
+  await expect(cards).toHaveCount(2)
+  const panels = page.locator('.inbox-card, .overview-map, .overview-monitor, .overview-agents')
+  await expect(panels).toHaveCount(5)
+  const missing = await panels.evaluateAll(nodes => nodes.filter(node => {
+    const css = getComputedStyle(node)
+    return css.backgroundImage === 'none' || css.boxShadow === 'none' || parseFloat(css.borderRadius) < 1
+  }).map(node => node.className))
+  expect(missing, '总览卡片缺少渐变背景、光影或圆角').toEqual([])
+  const [alerts, tasks] = await cards.evaluateAll(nodes => nodes.map(node => {
+    const { left, right, top } = node.getBoundingClientRect()
+    return { left, right, top }
+  }))
+  expect(alerts.right).toBeLessThan(tasks.left)
+  expect(Math.abs(alerts.top - tasks.top)).toBeLessThan(1)
+  for (const id of ['alert-banner', 'inbox-alerts-drill', 'dashboard-todos', 'inbox-workflows-drill']) {
+    const counter = page.getByTestId(id)
+    await expect(counter).toBeVisible()
+    expect(await counter.evaluate(node => node.getBoundingClientRect().height)).toBeGreaterThanOrEqual(44)
+  }
+}
+
+for (const width of [1024, 1440]) {
+  test(`桌面值班总览刷新后保留卡面和来源按钮 @${width}`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 900 })
+    await page.goto('/dashboard', { waitUntil: 'domcontentloaded' })
+    await expectDashboardCards(page)
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await expectDashboardCards(page)
+    await expect(page.locator('.overview-map__viewport .map-shell, .overview-map__open').first()).toBeVisible()
+    await expect(page.locator('.overview-map__loading')).toBeHidden({ timeout: 22_000 })
+    await page.screenshot({ path: `test-results/ui-audit/dashboard-cards-${width}.png` })
+  })
+}
+
 for (const [width, height] of [[320, 640], [390, 844]]) {
   test(`手机值班首屏与待办焦点 @${width}`, async ({ page }) => {
     await page.setViewportSize({ width, height })
@@ -106,6 +145,8 @@ for (const [width, height] of [[320, 640], [390, 844]]) {
     const trigger = page.getByTestId('inbox-alerts-drill')
     await expect(trigger).toHaveAccessibleName('演练 · 红橙告警待确认，10 条')
     await expect(page.getByTestId('alert-banner')).toHaveAccessibleName('现场 · 红橙告警待确认，0 条')
+    await expectDashboardCards(page)
+    await page.screenshot({ path: `test-results/ui-audit/dashboard-cards-${width}.png` })
     const openMap = await page.getByRole('button', { name: '打开交互地图' }).boundingBox()
     const nav = await page.getByTestId('mobile-nav').boundingBox()
     expect(openMap!.y + openMap!.height).toBeLessThanOrEqual(nav!.y)
@@ -557,6 +598,7 @@ ${r.navTruncated.join('\n')}`,
               headH: head ? head.height : 0,
               headBottom: head?.bottom ?? 0,
               drawerLeft: drawer?.left ?? innerWidth,
+              contentBottom: document.querySelector('.main-content.is-immersive')?.getBoundingClientRect().bottom,
               ih: innerHeight,
             }
           })
@@ -569,7 +611,9 @@ ${r.navTruncated.join('\n')}`,
           expect(frame.canvas, '编辑器画布没渲染').not.toBeNull()
           if (frame.canvas) {
             expect(frame.canvas.top, '画布没从头部下沿开始').toBeCloseTo(frame.headBottom, 0)
-            expect(frame.canvas.bottom, '画布没铺到视口底').toBeCloseTo(frame.ih, 0)
+            expect(frame.contentBottom).toBeDefined()
+            expect(frame.canvas.bottom, '画布没有铺满底纹上方的工作区').toBeCloseTo(frame.contentBottom ?? -1, 0)
+            expect(frame.ih - frame.canvas.bottom, '底纹占用过多编辑空间').toBeLessThanOrEqual(90)
             expect(frame.canvas.width, '画布没铺满助手抽屉左侧的可用宽度').toBeCloseTo(frame.drawerLeft, 0)
           }
         }
@@ -776,7 +820,7 @@ test.describe('空数据态不变量 @1440', () => {
     await page.route('**/api/v1/warnings*', (route) => route.fulfill({ json: { items: [], total: 0, count: 0 } }))
     await page.route('**/api/v1/events*', (route) => route.fulfill({ json: { items: [], count: 0 } }))
     await page.route('**/api/v1/telemetry*', (route) => route.fulfill({ json: { items: [], count: 0 } }))
-    await page.route('**/api/v1/agents*', (route) => route.fulfill({ json: { items: [], count: 0 } }))
+    await page.route('**/api/v1/agents*', (route) => route.fulfill({ json: { items: [], count: 0, online: 0 } }))
     await page.route('**/api/v1/collaboration*', (route) => route.fulfill({ json: { items: [], count: 0 } }))
     await page.route('**/api/v1/stations*', (route) => route.fulfill({ json: { items: [], count: 0 } }))
   })
@@ -863,23 +907,30 @@ test.describe('空数据态不变量 @1440', () => {
  * 按 `minZoom=0.2` 夹住后 fit 只能收到 0.2、**40 颗里 26 颗在视野外**（真机量到，2s/5s/10s 三次一样），
  * 那是判据在考"画布能不能看全"时被自己的夹具带偏。真实预案那种有并行分支的图才是这里要的形状。
  */
-const GATE_BIG_DEF = 'GATE-UI大定义'
+// Default to read-only. Each disposable test server and its Playwright job share a unique ID.
+const fixtureId = process.env.AEGIS_UI_FIXTURE_ID ?? ''
+const fixtureTarget = process.env.AEGIS_API_TARGET ?? ''
+const GATE_BIG_DEF = 'GATE-UI-' + fixtureId
+async function fixtureBase(request: APIRequestContext): Promise<string> {
+  if (!/^[a-zA-Z0-9_-]{8,32}$/.test(fixtureId) || !/^http:\/\/(localhost|127\.0\.0\.1):\d+$/.test(fixtureTarget)) {
+    throw new Error('需要本轮独立测试实例的地址和 AEGIS_UI_FIXTURE_ID')
+  }
+  const info = await request.get(fixtureTarget + '/readyz', { maxRedirects: 0 })
+  if (!info.ok() || (await info.json()).ui_fixture !== fixtureId) throw new Error('测试实例标识不匹配，已阻止写入')
+  return fixtureTarget
+}
 const GATE_STAGES = 9
 const GATE_STAGE_WIDTH = 5
 const GATE_BIG_DEF_NODES = GATE_STAGES * GATE_STAGE_WIDTH
 
 async function ensureBigDefinition(request: APIRequestContext): Promise<void> {
-  const base = process.env.AEGIS_API_TARGET ?? 'http://127.0.0.1:8000'
+  const base = await fixtureBase(request)
   const list = await request.get(`${base}/api/v1/workflow/definitions`)
   expect(list.status(), `取定义列表就是 ${list.status()}——AEGIS_API_TARGET 指的后端在位吗？`).toBe(200)
   const body = (await list.json()) as {
     items?: Array<{ workflow_id: string; name: string; node_count: number }>
   }
   const items = body.items ?? []
-  /* 形状换过时把旧那份归档掉：同名两份会让"打开最大的那份"这一句含糊。 */
-  for (const stale of items.filter((d) => d.name === GATE_BIG_DEF && d.node_count !== GATE_BIG_DEF_NODES)) {
-    await request.post(`${base}/api/v1/workflow/definitions/${encodeURIComponent(stale.workflow_id)}/archive`)
-  }
   if (items.some((d) => d.name === GATE_BIG_DEF && d.node_count === GATE_BIG_DEF_NODES)) return
   const idOf = (stage: number, lane: number): string => `gate_s${stage}_l${lane}`
   const nodes = Array.from({ length: GATE_STAGES * GATE_STAGE_WIDTH }, (_, i) => ({
@@ -922,7 +973,7 @@ async function ensureBigDefinition(request: APIRequestContext): Promise<void> {
  * 需要空态的那些项早就是用 `page.route` 自己灌空列表的，加真数据不会串台。
  */
 async function ensureGateRows(request: APIRequestContext): Promise<void> {
-  const base = process.env.AEGIS_API_TARGET ?? 'http://127.0.0.1:8000'
+  const base = await fixtureBase(request)
   const countOf = async (path: string): Promise<number> => {
     const res = await request.get(`${base}${path}`)
     expect(res.status(), `${path} 返回 ${res.status()}——AEGIS_API_TARGET 指的后端在位吗？`).toBe(200)
@@ -993,7 +1044,13 @@ function probeInstanceBody(instanceId: string, workflowId: string, nodes: Array<
 }
 
 test.beforeAll(async ({ request }) => {
-  await ensureGateRows(request)
+  if (fixtureId) await ensureGateRows(request)
+})
+
+test.beforeEach(async ({ page }) => {
+  if (fixtureId) return
+  await page.route('**/api/**', route =>
+    ['GET', 'HEAD', 'OPTIONS'].includes(route.request().method()) ? route.fallback() : route.abort())
 })
 
 /** 从定义行上取"哪一行最大、它有几个节点"：只读那一格自己的文字，
@@ -1016,6 +1073,7 @@ function pickBiggestDefinition(): { best: number; bestCount: number } {
 
 test.describe('画布节点不变量 @1440', () => {
   test.beforeAll(async ({ request }) => {
+    test.skip(!fixtureId, '需要独立内存实例创建画布测试数据')
     await ensureBigDefinition(request)
   })
 
@@ -2063,7 +2121,8 @@ test.describe('运行时间线 @1440', () => {
        两件事必须对着真后端：`workflow_id` 要过编解码层的长度下限，而且是**真存在的那一版**——
        实例详情落地后 store 还会取那一版文档铺画布，编一个 id 会让整次 focus 失败、时间线停在旧数据上
        （2026-10-23 就是这么红的：报文里写了 `wf_probe`，看着像判据在空跑，其实是被解码层拒了）。 */
-    if (gateInstance === null) throw new Error('ensureGateRows 没记下门禁实例的身份——后面的桩没法造')
+    test.skip(!fixtureId, '需要独立内存实例生成工作流版本')
+    if (gateInstance === null) throw new Error('未找到门禁实例')
     const { workflowId } = gateInstance
     await page.route(/\/api\/v1\/workflow\/instances\/[^/?]+$/, (route) =>
       route.fulfill({
@@ -2592,7 +2651,8 @@ test.describe('减动效与动画中的可读性 @1440', () => {
          它自己那条"还在轮询"的脉冲（头部那颗点）才是真的循环动画，所以这一档把编辑器开到
          正在跑的实例上：状态用桩固定成 running + 一个未开始的节点，实例号与版本仍取真后端那一条。 */
       if (name === 'workflow') {
-        if (gateInstance === null) throw new Error('ensureGateRows 没记下门禁实例的身份——轮询档没法造')
+        test.skip(!fixtureId, '需要独立内存实例生成工作流版本')
+        if (gateInstance === null) throw new Error('未找到门禁实例')
         const { instanceId, workflowId } = gateInstance
         await page.route(/\/api\/v1\/workflow\/instances\/[^/?]+$/, (route) =>
           route.fulfill({
@@ -2938,7 +2998,8 @@ test.describe('页头统计托盘对齐 @1440', () => {
 test.describe('定义列表自查 @1440', () => {
   test('别人刚存的那一版会自己出现在列表里，且新鲜度条说得出什么时候取的数', async ({ page, request }) => {
     test.setTimeout(90_000)
-    const base = process.env.AEGIS_API_TARGET ?? 'http://127.0.0.1:8000'
+    test.skip(!fixtureId, '需要独立内存实例验证自动刷新')
+    const base = await fixtureBase(request)
     await page.setViewportSize({ width: 1440, height: 900 })
     await page.goto('/workflow')
     await page.waitForSelector(READY, { timeout: 45_000 })
@@ -2950,7 +3011,7 @@ test.describe('定义列表自查 @1440', () => {
     const before = await page.locator('.wf-def__list-item').count()
     expect(before, '定义列表一行都没有——判据在空跑').toBeGreaterThanOrEqual(3)
 
-    const name = `GATE-自刷-${Date.now().toString().slice(-7)}`
+    const name = `GATE-自刷-${fixtureId}-${Date.now().toString().slice(-7)}`
     const nodes = [0, 1].map((i) => ({
       node_id: `gate_poll_${i}`,
       type: 'notify',
