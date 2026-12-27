@@ -75,6 +75,18 @@ async def test_overview_empty_and_invalid_scope(client: httpx.AsyncClient) -> No
     assert (await client.get("/api/v1/overview", params={"region_code": "nearby"})).status_code == 422
 
 
+async def test_map_context_refresh_skips_both_inbox_queries(
+    client: httpx.AsyncClient, container: PlatformContainer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def unexpected(*args, **kwargs):
+        pytest.fail("地图上下文不应再查全局待办")
+
+    monkeypatch.setattr(container.store, "urgent_inbox", unexpected)
+    monkeypatch.setattr(container.workflow, "waiting_overview", unexpected)
+    body = (await client.get("/api/v1/overview?include_inbox=false")).raise_for_status().json()
+    assert body["inbox"] is None and body["map"]["status"] != "unavailable"
+
+
 async def test_monitor_history_applies_field_scope_before_limit(client: httpx.AsyncClient, container: PlatformContainer) -> None:
     observed = _reading("sensor", "2026-01-01T00:00:00Z", 0)
     await container.store.telemetry.add(

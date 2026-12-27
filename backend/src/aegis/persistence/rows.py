@@ -25,6 +25,7 @@ from aegis.domain.messages import (
     now_iso,
     parse_iso,
 )
+from aegis.domain.overview_source import SOURCE_VERSION, chain_source
 from aegis.domain.site import SiteProfile
 from aegis.persistence.errors import MappingError
 from aegis.workflow.model import NodeRun, WorkflowDef, WorkflowInstance
@@ -109,6 +110,8 @@ CHAIN_COLUMNS = (
     "errors",
     "degradations",
     "finished_at",
+    "source_scope",
+    "source_version",
 )
 WORKFLOW_DEF_COLUMNS = (
     "workflow_id",
@@ -514,6 +517,8 @@ def chain_row(result: ChainResult, *, finished_at: datetime) -> tuple[Any, ...]:
         list(result.errors),
         list(result.degradations),
         finished_at,
+        chain_source(payload),
+        SOURCE_VERSION,
     )
 
 

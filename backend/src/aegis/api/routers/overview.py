@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import heapq
 import logging
 import math
 import re
+from collections import Counter
 from collections.abc import Awaitable, Callable
-from contextlib import aclosing
 from datetime import UTC, datetime
 from typing import Generic, Literal, TypeVar
 
@@ -18,7 +19,7 @@ from aegis.api.deps import get_container
 from aegis.container import PlatformContainer
 from aegis.domain.enums import HazardType, RiskLevel
 from aegis.domain.messages import DELIVERED_STATUSES, DeliveryAttempt, TelemetryReading, WarningRecord, parse_iso, utc_now
-from aegis.domain.overview_source import OVERVIEW_SOURCES, OverviewSource, chain_source
+from aegis.domain.overview_source import OVERVIEW_SOURCES, OverviewSource, WaitingRef, chain_source
 from aegis.services.alerting.service import AlertUnavailableError
 
 _RISK_WINDOW = 20
@@ -218,7 +219,7 @@ class MapSummary(BaseModel):
 class OverviewSnapshot(BaseModel):
     scope: Scope
     generated_at: datetime
-    inbox: Section[InboxSummary]
+    inbox: Section[InboxSummary] | None
     risk: Section[RiskSummary]
     monitoring: Section[MonitorSummary]
     map: Section[MapSummary]
@@ -275,31 +276,25 @@ async def _alert_inbox(
 ) -> tuple[AlertSummary, list[InboxItem]]:
     if ctn.alerts is None:
         raise AlertUnavailableError("告警台账未装配")
-    counts = _source_counts()
-    items: list[InboxItem] = []
-    field_level: RiskLevel | None = None
-    async with aclosing(ctn.store.overview_urgent_alerts(as_of)) as rows:
-        async for row in rows:
-            counts[row["source"]] += 1
-            if row["source"] == "field" and (field_level is None or row["level"] < field_level):
-                field_level = RiskLevel(row["level"])
-            if source == row["source"] and len(items) < _INBOX_PREVIEW_LIMIT:
-                items.append(
-                    InboxItem(
-                        id=row["warning_id"],
-                        title=_text(row["title"], 144) or f"区划 {row['region_code']} 告警",
-                        source=row["source"],
-                        created_at=row["created_at"],
-                        level=row["level"],
-                        region_code=row["region_code"],
-                        status=row["status"],
-                    )
-                )
+    summary = await ctn.store.urgent_inbox(as_of, source=source, limit=_INBOX_PREVIEW_LIMIT if source else 0)
+    counts = summary.counts
+    items = [
+        InboxItem(
+            id=row["warning_id"],
+            title=_text(row["title"], 144) or f"区划 {row['region_code']} 告警",
+            source=row["source"],
+            created_at=row["created_at"],
+            level=row["level"],
+            region_code=row["region_code"],
+            status=row["status"],
+        )
+        for row in summary.items
+    ]
     return AlertSummary(
         urgent_count=sum(counts.values()),
         urgent_drill_count=counts["drill"],
         source_counts=counts,
-        field_level=field_level,
+        field_level=RiskLevel(summary.field_level) if summary.field_level is not None else None,
     ), items
 
 
@@ -313,25 +308,27 @@ async def _workflow_inbox(
     source: OverviewSource | None = None,
 ) -> tuple[dict[OverviewSource, int], list[InboxItem]]:
     rows = ctn.workflow.waiting_overview()
+    if source is None:
+        return await ctn.store.waiting_counts(Counter(WaitingRef.from_row(row) for row in rows)), []
     chains = await ctn.store.overview_chains(list(dict.fromkeys(row["trace_id"] for row in rows)))
     counts = _source_counts()
     items: list[InboxItem] = []
-    for row in sorted(rows, key=lambda row: (row["created_at"], row["instance_id"]), reverse=True):
-        payload = row["payload"]
-        # 工单同时匹配追踪和事件编号，避免关联到复用了追踪编号的旧事件。
-        chain = chains.get((row["trace_id"], str(payload.get("event_id") or "")))
-        item_source = chain_source(chain, drill=payload.get("is_drill") is True, replay=payload.get("historical_replay") is True)
+    matches = []
+    for row in rows:
+        item_source = WaitingRef.from_row(row).source(chains)
         counts[item_source] += 1
-        if source != item_source or len(items) >= _INBOX_PREVIEW_LIMIT:
-            continue
+        if source == item_source:
+            matches.append(row)
+    for row in heapq.nlargest(_INBOX_PREVIEW_LIMIT, matches, key=lambda item: (item["created_at"], item["instance_id"])):
+        payload = row["payload"]
         note = str(payload.get("note") or "").removeprefix("【演练】").strip()
         region = str(payload.get("region_code") or "")
         items.append(
             InboxItem(
                 id=row["instance_id"],
                 workflow_id=row["workflow_id"],
-                title=_text(note or row["title"], 144),
-                source=item_source,
+                title=_text(note or ctn.workflow.waiting_title(row["instance_id"]), 144),
+                source=source,
                 created_at=row["created_at"],
                 status="waiting",
                 region_code=region if _REGION_CODE.fullmatch(region) else None,
@@ -344,6 +341,25 @@ async def _workflows(ctn: PlatformContainer) -> tuple[WorkflowSummary, bool]:
     counts, _ = await _workflow_inbox(ctn)
     count = sum(counts.values())
     return WorkflowSummary(waiting_count=count, source_counts=counts), count > 0
+
+
+async def _inbox(ctn: PlatformContainer, as_of: datetime, include: bool) -> Section[InboxSummary] | None:
+    if not include:
+        return None
+    alerts, workflows = await asyncio.gather(
+        _section("alerts", as_of, lambda: _alerts(ctn, as_of)),
+        _section("workflows", as_of, lambda: _workflows(ctn)),
+    )
+    status: Literal["ready", "empty", "unavailable"] = "empty"
+    if alerts.status == "ready" or workflows.status == "ready":
+        status = "ready"
+    if alerts.status == "unavailable" and workflows.status == "unavailable":
+        status = "unavailable"
+    return Section[InboxSummary](
+        status=status,
+        as_of=as_of if status != "unavailable" else None,
+        data=InboxSummary(alerts=alerts, workflows=workflows),
+    )
 
 
 async def _risk(ctn: PlatformContainer, region_code: str | None) -> tuple[RiskSummary, bool]:
@@ -605,14 +621,14 @@ def build_router() -> APIRouter:
         station_id: str | None = Query(default=None, min_length=1, max_length=128),
         warning_id: str | None = Query(default=None, pattern=r"^[A-Za-z0-9_.:-]{1,128}$"),
         metric: str | None = Query(default=None, min_length=1, max_length=64),
+        include_inbox: bool = Query(default=True, description="同步读取区域和全域时，只在主请求统计全平台待办"),
     ) -> OverviewSnapshot:
         """Overview read view; alert and workflow counts always cover the whole duty workspace."""
         response.headers["Cache-Control"] = "no-store"
         as_of = utc_now()
         scope = Scope(region_code=region_code, station_id=station_id, metric=metric)
-        alerts, workflows, risk, monitor, warnings = await asyncio.gather(
-            _section("alerts", as_of, lambda: _alerts(ctn, as_of)),
-            _section("workflows", as_of, lambda: _workflows(ctn)),
+        inbox, risk, monitor, warnings = await asyncio.gather(
+            _inbox(ctn, as_of, include_inbox),
             _section("risk", as_of, lambda: _risk(ctn, region_code)),
             _section("monitor", as_of, lambda: _monitor(ctn, scope)),
             _section("warnings", as_of, lambda: _warnings(ctn, region_code, warning_id)),
@@ -621,16 +637,6 @@ def build_router() -> APIRouter:
             monitor.as_of = monitor.data.readings[0].observed_at
             if metric is None:
                 scope.metric = monitor.data.readings[0].metric
-        inbox_status: Literal["ready", "empty", "unavailable"] = "empty"
-        if alerts.status == "ready" or workflows.status == "ready":
-            inbox_status = "ready"
-        if alerts.status == "unavailable" and workflows.status == "unavailable":
-            inbox_status = "unavailable"
-        inbox = Section[InboxSummary](
-            status=inbox_status,
-            as_of=as_of if inbox_status != "unavailable" else None,
-            data=InboxSummary(alerts=alerts, workflows=workflows),
-        )
         return OverviewSnapshot(
             scope=scope,
             generated_at=as_of,

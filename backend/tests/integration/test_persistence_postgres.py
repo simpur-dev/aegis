@@ -170,12 +170,77 @@ async def test_field_priority_paging_and_restart(store: PostgresStore) -> None:
         for db in (store, fresh):
             counts = await db.open_alert_counts(as_of=utc_now())
             assert counts["urgent_counts"] == {"drill": 204, "field": 1}
+            summary = await db.urgent_inbox(utc_now())
+            assert summary.field_level == 2 and sum(summary.counts.values()) == 205 and summary.items == []
+            drill = await db.urgent_inbox(utc_now(), source="drill", limit=5)
+            assert drill.counts["drill"] == 204 and len(drill.items) == 5
             page = await db.list_alerts(limit=200)
             more = await db.list_alerts(limit=200, after=page[-1]["alert_id"])
             assert len(page) == 200 and len(more) == 5
             assert len({row["warning_id"] for row in page + more}) == 205
             assert await db.list_alerts(warning_id=more[0]["warning_id"]) == more[:1]
             assert first.warning_id in {w.warning_id for w in await db.overview_warnings(None, 9)}
+    finally:
+        await fresh.close()
+
+
+async def test_overview_sources_and_counts_match_with_and_without_cached_chains(store: PostgresStore) -> None:
+    from aegis.domain.overview_source import SOURCE_VERSION, WaitingRef
+    from aegis.domain.verdict import RiskVerdict
+    from aegis.storage.store import PlatformStore
+
+    memory = PlatformStore()
+    cases = [
+        (DataProvenance(data_kind="observed"), {}, False, "field"),
+        (DataProvenance(data_kind="derived"), {}, False, "field"),
+        (DataProvenance(data_kind="reported"), {"data.drill": True}, False, "drill"),
+        (DataProvenance(data_kind="observed"), {"data.replay": True}, True, "replay"),
+        (DataProvenance(data_kind="observed", sources=["replay:rain"]), {}, True, "replay"),
+        (DataProvenance(data_kind="mock"), {}, False, "drill"),
+        (DataProvenance(), {}, True, "drill"),
+        (None, {}, False, "unverified"),
+    ]
+    waiting = {}
+    expected = {}
+    for index, (provenance, notes, drill, scope) in enumerate(cases):
+        w = _warning(f"evt_{index:012x}", f"trc_{index:016x}")
+        w.released_at = w.generated_at
+        verdict = (
+            RiskVerdict(
+                hazard_type=HazardType.DEBRIS_FLOW,
+                region_code="540102",
+                risk_level=RiskLevel.ORANGE,
+                confidence=0.8,
+                rationale="test",
+                data_provenance=provenance,
+            )
+            if provenance
+            else None
+        )
+        result = ChainResult(trace_id=w.trace_id, event_id=w.event_id, verdict=verdict, warning=w, stage_notes=notes)
+        waiting[WaitingRef(w.trace_id, w.event_id, False, False)] = 2
+        expected[w.warning_id] = scope
+        for db in (memory, store):
+            await db.record_chain(result)
+            await db.raise_alert(alert_id=f"alert_test_{index:04d}", warning_id=w.warning_id, level=2, region_code="540102", drill=drill)
+    await store.flush()
+    waiting[WaitingRef("missing", "", False, False)] = 1
+    waiting[WaitingRef("missing", "", True, True)] = 1
+    async with store.acquire() as conn:
+        assert await conn.fetchval("SELECT count(*) FROM chain_runs WHERE source_version=$1", SOURCE_VERSION) == len(cases)
+    fresh = PostgresStore(dsn=DSN)
+    try:
+        await fresh.connect(start_buffer=False)
+        for db in (memory, store, fresh):
+            counts = await db.urgent_inbox(utc_now())
+            assert counts.counts == {"field": 2, "drill": 3, "replay": 2, "unverified": 1}
+            assert not counts.items and counts.field_level == 2
+            assert await db.waiting_counts(waiting) == {"field": 4, "drill": 6, "replay": 5, "unverified": 3}
+            detail = await db.urgent_inbox(utc_now(), source="drill", limit=2)
+            assert len(detail.items) == 2 and detail.counts["drill"] == 3
+            assert all(row["source"] == "drill" for row in detail.items)
+            assert not (await db.urgent_inbox(utc_now(), region_code="540000", limit=3)).items
+            assert {row["warning_id"]: row["source"] for row in await db.list_alerts(limit=20)} == expected
     finally:
         await fresh.close()
 
@@ -280,6 +345,7 @@ class TestMigrations:
             "016_dataset_receipt_links.sql",
             "017_dataset_vector_index.sql",
             "018_receipt_recovery.sql",
+            "019_overview_source.sql",
         ]
         assert {r["name"]: r["checksum"] for r in ledger} == {
             path.name: checksum(path.read_text(encoding="utf-8")) for path in migration_files()

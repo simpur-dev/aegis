@@ -79,6 +79,30 @@ def test_容重读取失败时如实返回原因(monkeypatch):
     assert "TimeoutError" in result["reason"]
 
 
+def _mock_soil_reader(monkeypatch):
+    class _Reader:
+        def __init__(self, url, timeout=60, user_agent=""):
+            self.fetched = 1.0
+            self.cache_hits = 0
+            self.requests = 1
+            self.bytes_fetched = 128
+            self.download_ms = 3.75
+            self.lock_wait_ms = 0.0
+
+        def commit(self):
+            pass
+
+    class _Header:
+        width = 100
+        height = 100
+
+        def pixel_of(self, lon, lat):
+            return 10, 10
+
+    monkeypatch.setattr(pp, "SoilRangeReader", _Reader)
+    monkeypatch.setattr(pp, "open_header", lambda reader, **kw: _Header())
+
+
 def test_容重读取成功时带齐来源与单位冲突标注(monkeypatch):
     feature = {
         "properties": {"license": "CC-BY-4.0", "start_datetime": "2020-01-01T00:00:00Z", "end_datetime": "2022-12-31T00:00:00Z"},
@@ -93,30 +117,14 @@ def test_容重读取成功时带齐来源与单位冲突标注(monkeypatch):
     }
     monkeypatch.setattr(pp, "_get_json", lambda url, timeout: {"features": [feature]})
 
-    class _Reader:
-        def __init__(self, url, timeout=60, user_agent=""):
-            self.fetched = 1.0
-            self.cache_hits = 0
-            self.requests = 1
-            self.bytes_fetched = 128
-
-        def commit(self):
-            pass
-
-    class _Header:
-        width = 100
-        height = 100
-
-        def pixel_of(self, lon, lat):
-            return 10, 10
-
-    monkeypatch.setattr(pp, "SoilRangeReader", _Reader)
-    monkeypatch.setattr(pp, "open_header", lambda reader, **kw: _Header())
+    _mock_soil_reader(monkeypatch)
     monkeypatch.setattr(pp, "read_window", lambda *args, **kwargs: np.array([[109]]))
 
     result = pp.fetch_bulk_density(29.86, 95.77)
 
     assert result["available"] is True
+    assert result["download_ms"] == 3.75
+    assert result["lock_wait_ms"] >= 0
     assert result["value_raw"] == 109
     assert result["value_scaled"] == 1.09
     assert result["declared_unit"] == "kg/m3"
@@ -140,25 +148,7 @@ def test_容重遇到nodata时不补数(monkeypatch):
     }
     monkeypatch.setattr(pp, "_get_json", lambda url, timeout: {"features": [feature]})
 
-    class _Reader:
-        def __init__(self, url, timeout=60, user_agent=""):
-            self.fetched = 1.0
-            self.cache_hits = 0
-            self.requests = 1
-            self.bytes_fetched = 128
-
-        def commit(self):
-            pass
-
-    class _Header:
-        width = 100
-        height = 100
-
-        def pixel_of(self, lon, lat):
-            return 10, 10
-
-    monkeypatch.setattr(pp, "SoilRangeReader", _Reader)
-    monkeypatch.setattr(pp, "open_header", lambda reader, **kw: _Header())
+    _mock_soil_reader(monkeypatch)
     monkeypatch.setattr(pp, "read_window", lambda *args, **kwargs: np.array([[32767]]))
 
     result = pp.fetch_bulk_density(29.86, 95.77)

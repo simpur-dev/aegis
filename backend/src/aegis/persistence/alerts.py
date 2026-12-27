@@ -13,11 +13,10 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
 from datetime import datetime
 from typing import Any
 
-from aegis.domain.overview_source import overview_source
+from aegis.domain.overview_source import OverviewSource, UrgentInbox, overview_source
 
 _COLUMNS = "alert_id, warning_id, level, region_code, status, ack_by, ack_at, assigned_to, snooze_until, escalated_at, drill, created_at"
 _ALIASED = ", ".join(f"a.{column.strip()}" for column in _COLUMNS.split(","))
@@ -29,20 +28,10 @@ _ACTIONABLE = "('raised', 'delivered', 'escalated')"
 _ESCALATABLE = "('raised', 'delivered')"
 
 
-# Join aliases a = assistant_alerts and c = chain_runs. Used before any LIMIT.
-SOURCE_SQL = """
-CASE WHEN c.stages @> '[{"note":"历史预警草稿，未发布"}]'::jsonb OR EXISTS (
-    SELECT 1 FROM jsonb_array_elements_text(
-        CASE WHEN jsonb_typeof(c.risk #> '{data_provenance,sources}') = 'array'
-             THEN c.risk #> '{data_provenance,sources}' ELSE '[]'::jsonb END
-    ) AS provenance(origin) WHERE origin LIKE 'replay:%'
-) THEN 'replay'
-WHEN a.drill OR c.risk #>> '{data_provenance,is_mock}' = 'true'
-     OR c.risk #>> '{data_provenance,data_kind}' IN ('mock','demo')
-     OR c.risk ->> 'assessed_by' LIKE 'assess.mock%' THEN 'drill'
-WHEN c.risk #>> '{data_provenance,data_kind}' IN ('observed','derived','reported') THEN 'field'
-ELSE 'unverified' END
-"""
+# Source is classified by chain_source at write time. An alert can also mark
+# an otherwise unclassified case as a drill. Replay always takes precedence.
+SOURCE_SQL = """CASE WHEN c.source_scope = 'replay' THEN 'replay'
+    WHEN a.drill THEN 'drill' ELSE COALESCE(c.source_scope, 'unverified') END"""
 
 
 def _iso(value: datetime | None) -> str | None:
@@ -68,8 +57,12 @@ def alert_from_row(row: Any, *, with_warning: bool = False) -> dict[str, Any]:
         # 预警行可能不在（只注入告警、或库刚建）：空串表示"未取到"，不是"没有灾害类型"。
         # asyncpg.Record.keys() 是一次性迭代器，读取来源后仍要能回查前面的标题和灾种。
         keys = set(row.keys()) if hasattr(row, "keys") else set()
-        data["source"] = overview_source(
-            row["risk"] if "risk" in keys else None, drill=bool(row["drill"]), replay="replay" in keys and row["replay"] is True
+        data["source"] = (
+            row["source_scope"]
+            if "source_scope" in keys
+            else overview_source(
+                row["risk"] if "risk" in keys else None, drill=bool(row["drill"]), replay="replay" in keys and row["replay"] is True
+            )
         )
         data["title"] = str(row["title_zh"] or "") if "title_zh" in keys else ""
         data["hazard_type"] = str(row["hazard_type"] or "") if "hazard_type" in keys else ""
@@ -154,8 +147,7 @@ async def list_alerts(
     args.append(capped)
     rows = await pool.fetch(
         f"""
-        SELECT {_ALIASED}, w.title_zh, w.hazard_type, c.risk,
-               c.stages @> '[{{"note":"历史预警草稿，未发布"}}]'::jsonb AS replay
+        SELECT {_ALIASED}, w.title_zh, w.hazard_type, ({SOURCE_SQL}) AS source_scope
         FROM assistant_alerts a
         LEFT JOIN warnings w USING (warning_id)
         LEFT JOIN chain_runs c ON c.trace_id = w.trace_id AND c.event_id = w.event_id
@@ -202,22 +194,38 @@ async def urgent_alert_counts(pool: Any, *, as_of: datetime) -> tuple[int, int]:
     return int(row["urgent"]), int(row["drill"])
 
 
-async def overview_urgent_rows(conn: Any, as_of: datetime) -> AsyncIterator[Any]:
-    cursor = conn.cursor(
-        f"""
-        SELECT a.warning_id, a.drill, a.level, a.region_code, a.status, a.created_at, w.title_zh, c.risk,
-               c.stages @> '[{{"note":"历史预警草稿，未发布"}}]'::jsonb AS replay
+async def urgent_inbox(
+    conn: Any, as_of: datetime, *, source: OverviewSource | None, limit: int, region_code: str | None, risk_level: int | None
+) -> UrgentInbox:
+    # Counts and preview use exactly the same predicates and repeatable-read snapshot.
+    eligible = f"""
         FROM assistant_alerts a
         LEFT JOIN warnings w USING (warning_id)
         LEFT JOIN chain_runs c ON c.trace_id = w.trace_id AND c.event_id = w.event_id
         WHERE a.status IN {_ACTIONABLE} AND a.level <= 2
           AND (a.snooze_until IS NULL OR a.snooze_until <= $1)
-        ORDER BY a.created_at DESC, a.alert_id DESC
-        """,
-        as_of,
-    )
-    async for row in cursor:
-        yield row
+          AND ($2::text IS NULL OR a.region_code = $2)
+          AND ($3::int IS NULL OR a.level = $3)
+          AND ($4::text IS NULL OR ({SOURCE_SQL}) = $4)
+    """
+    args = (as_of, region_code, risk_level, source)
+    result = UrgentInbox()
+    for row in await conn.fetch(
+        f"SELECT ({SOURCE_SQL}) AS source, count(*) AS total, min(a.level) AS severity {eligible} GROUP BY 1", *args
+    ):
+        result.counts[row["source"]] = row["total"]
+        if row["source"] == "field":
+            result.field_level = row["severity"]
+    if limit > 0 and any(result.counts.values()):
+        rows = await conn.fetch(
+            f"""SELECT a.warning_id, a.level, a.region_code, a.status, a.created_at,
+                       COALESCE(w.title_zh, '') AS title, ({SOURCE_SQL}) AS source
+                {eligible} ORDER BY a.created_at DESC, a.alert_id DESC LIMIT $5""",
+            *args,
+            limit,
+        )
+        result.items = [dict(row) for row in rows]
+    return result
 
 
 async def ack_alert(pool: Any, alert_id: str, operator_id: str) -> dict[str, Any] | None:

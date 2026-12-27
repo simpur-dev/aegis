@@ -11,9 +11,10 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from aegis.api.assistant_api import OperatorHeader, _identity, _require_strong_identity
@@ -42,15 +43,25 @@ def build_router() -> APIRouter:
     router = APIRouter()
 
     @router.get("/api/v1/hazards/reviews", tags=["hazards-review"])
-    async def list_reviews(status: str | None = None, compact: bool = False) -> dict[str, Any]:
-        """仅在点开详情时读取证据和历史。旧客户端仍可请求完整列表。"""
+    async def list_reviews(
+        status: str | None = Query(None, max_length=48),
+        compact: bool = False,
+        limit: int | None = Query(None, ge=1, le=100),
+        after: str | None = Query(None, min_length=1, max_length=128),
+    ) -> dict[str, Any]:
+        """显式请求分页时仅返回摘要。兼容未提供分页参数的旧客户端。"""
         store = get_review_store()
-        items = store.summaries(status=status) if compact else store.list(status=status)
+        if limit is not None or after is not None:
+            try:
+                return await asyncio.to_thread(store.summary_page, status=status, limit=limit or 20, after=after)
+            except ValueError as exc:
+                raise HTTPException(422, detail={"code": "E_REVIEW_CURSOR", "message": "翻页位置无效，请刷新队列。"}) from exc
+        items = await asyncio.to_thread(store.summaries if compact else store.list, status=status)
         return {"count": len(items), "items": items}
 
     @router.get("/api/v1/hazards/reviews/{review_id}", tags=["hazards-review"])
     async def get_review(review_id: str) -> dict[str, Any]:
-        item = get_review_store().get(review_id)
+        item = await asyncio.to_thread(get_review_store().get, review_id)
         if item is None:
             raise HTTPException(status_code=404, detail={"code": "E_REVIEW_NOT_FOUND", "message": "审核单不存在"})
         return item

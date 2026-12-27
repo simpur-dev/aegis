@@ -19,7 +19,7 @@ from __future__ import annotations
 import hashlib
 import importlib
 import logging
-from collections.abc import AsyncGenerator, Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -29,7 +29,7 @@ import orjson
 from aegis.config import Settings, get_settings
 from aegis.domain.messages import StandardizedTaskUnit, TelemetryReading, WarningRecord, utc_now
 from aegis.domain.operator import Operator
-from aegis.domain.overview_source import overview_source
+from aegis.domain.overview_source import OVERVIEW_SOURCES, OverviewSource, UrgentInbox, WaitingRef
 from aegis.domain.provenance import FIELD_OBSERVATION_SOURCES
 from aegis.domain.site import SiteProfile
 from aegis.persistence import (
@@ -688,18 +688,17 @@ class PostgresStore:
     async def urgent_alert_counts(self, *, as_of: datetime) -> tuple[int, int]:
         return await alerts.urgent_alert_counts(await self.connect(), as_of=as_of)
 
-    async def overview_urgent_alerts(self, as_of: datetime) -> AsyncGenerator[dict[str, Any], None]:
-        async with self.acquire() as conn, conn.transaction(readonly=True):
-            async for row in alerts.overview_urgent_rows(conn, as_of):
-                yield {
-                    "warning_id": row["warning_id"],
-                    "title": row["title_zh"] or "",
-                    "region_code": row["region_code"],
-                    "level": row["level"],
-                    "status": row["status"],
-                    "created_at": row["created_at"],
-                    "source": overview_source(row["risk"], drill=row["drill"], replay=row["replay"] is True),
-                }
+    async def urgent_inbox(
+        self,
+        as_of: datetime,
+        *,
+        source: OverviewSource | None = None,
+        limit: int = 0,
+        region_code: str | None = None,
+        risk_level: int | None = None,
+    ) -> UrgentInbox:
+        async with self.acquire() as conn, conn.transaction(isolation="repeatable_read", readonly=True):
+            return await alerts.urgent_inbox(conn, as_of, source=source, limit=limit, region_code=region_code, risk_level=risk_level)
 
     async def ack_alert(self, alert_id: str, operator_id: str) -> dict[str, Any] | None:
         return await alerts.ack_alert(await self.connect(), alert_id, operator_id)
@@ -1043,14 +1042,49 @@ class PostgresStore:
             )
         return [dict(record) for record in records]
 
+    async def waiting_counts(self, refs: Mapping[WaitingRef, int]) -> dict[OverviewSource, int]:
+        """The workflow engine owns live waits. Send only unique keys, never fetch the history for a count."""
+        counts = dict.fromkeys(OVERVIEW_SOURCES, 0)
+        lookups = []
+        for ref, n in refs.items():
+            if not ref.event_id or ref.replay:
+                counts[ref.source({})] += n
+            else:
+                lookups.append(ref)
+        if not lookups:
+            return counts
+        local = await self._read.overview_chains(list({ref.trace_id for ref in lookups}))
+        active = [local.get((ref.trace_id, ref.event_id), {}) for ref in lookups]
+        async with self.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT CASE WHEN coalesce(k.local_scope, c.source_scope) = 'replay' THEN 'replay'
+                            WHEN k.drill OR a.drill THEN 'drill'
+                            ELSE coalesce(k.local_scope, c.source_scope, 'unverified') END AS scope,
+                       sum(k.total)::bigint AS total
+                FROM unnest($1::text[], $2::text[], $3::boolean[], $4::text[], $5::bigint[])
+                    AS k(trace_id, event_id, drill, local_scope, total)
+                LEFT JOIN chain_runs c ON (c.trace_id, c.event_id) = (k.trace_id, k.event_id)
+                LEFT JOIN assistant_alerts a ON a.warning_id = c.warning_id
+                GROUP BY 1
+                """,
+                [ref.trace_id for ref in lookups],
+                [ref.event_id for ref in lookups],
+                [ref.drill or bool(chain.get("drill")) for ref, chain in zip(lookups, active, strict=True)],
+                [chain.get("source_scope") for chain in active],
+                [refs[ref] for ref in lookups],
+            )
+        for row in rows:
+            counts[row["scope"]] += row["total"]
+        return counts
+
     async def overview_chains(self, traces: list[str]) -> dict[tuple[str, str], dict[str, Any]]:
         if not traces:
             return {}
         async with self.acquire() as conn:
             records = await conn.fetch(
                 """
-                SELECT c.trace_id, c.event_id, c.risk, a.drill,
-                       c.stages @> '[{"note":"历史预警草稿，未发布"}]'::jsonb AS replay
+                SELECT c.trace_id, c.event_id, c.source_scope, a.drill
                 FROM chain_runs c LEFT JOIN assistant_alerts a USING (warning_id)
                 WHERE c.trace_id = ANY($1::text[])
                 """,
@@ -1096,7 +1130,7 @@ class PostgresStore:
         async with self.acquire() as conn:
             records = await conn.fetch(
                 """
-                SELECT c.trace_id, c.event_id, c.ok, c.acted, c.risk, c.warning_id, a.drill,
+                SELECT c.trace_id, c.event_id, c.ok, c.acted, c.risk, c.warning_id, a.drill, c.source_scope,
                        c.finished_at, c.degradations, c.task_unit_ids AS task_units,
                        CASE WHEN $5 THEN c.stages END AS stages, CASE WHEN $5 THEN c.errors END AS errors
                 FROM chain_runs c LEFT JOIN assistant_alerts a USING (warning_id)

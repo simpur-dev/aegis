@@ -8,9 +8,10 @@
 from __future__ import annotations
 
 import asyncio
+import heapq
 import math
 from collections import deque
-from collections.abc import AsyncGenerator, Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, Generic, Protocol, TypeVar, runtime_checkable
@@ -19,7 +20,7 @@ from aegis.domain.alert import ACTIONABLE_STATUSES, OPEN_STATUSES
 from aegis.domain.chain import ChainResult
 from aegis.domain.messages import StandardizedTaskUnit, TelemetryReading, WarningRecord, parse_iso
 from aegis.domain.operator import Operator
-from aegis.domain.overview_source import OverviewSource, chain_source, overview_source
+from aegis.domain.overview_source import OVERVIEW_SOURCES, OverviewSource, UrgentInbox, WaitingRef, chain_source
 from aegis.domain.provenance import is_field_observation_source
 from aegis.domain.site import SiteProfile
 from aegis.domain.task import ACKABLE_STATUSES, CLAIMABLE_STATUSES, OPEN_TASK_STATUSES
@@ -754,15 +755,16 @@ class AlertStore:
         return [row for row in self._rows.values() if row["status"] in OPEN_STATUSES]
 
     async def urgent_alert_counts(self, *, as_of: datetime) -> tuple[int, int]:
-        rows = self.urgent_rows(as_of)
-        return len(rows), sum(row["drill"] for row in rows)
+        count = drills = 0
+        for row in self.urgent_rows(as_of):
+            count += 1
+            drills += int(row["drill"])
+        return count, drills
 
-    def urgent_rows(self, as_of: datetime) -> list[dict[str, Any]]:
-        return [
-            row
-            for row in self._rows.values()
-            if row["level"] <= 2 and row["status"] in ACTIONABLE_STATUSES and (row["snooze_until"] is None or row["snooze_until"] <= as_of)
-        ]
+    def urgent_rows(self, as_of: datetime) -> Iterator[dict[str, Any]]:
+        for row in self._rows.values():
+            if row["level"] <= 2 and row["status"] in ACTIONABLE_STATUSES and (row["snooze_until"] is None or row["snooze_until"] <= as_of):
+                yield row
 
     async def ack_alert(self, alert_id: str, operator_id: str) -> dict[str, Any] | None:
         row = self._rows.get(alert_id)
@@ -1276,18 +1278,25 @@ class PlatformStore:
     async def get_alert(self, alert_id: str) -> dict[str, Any] | None:
         return await self.alerts.get_alert(alert_id)
 
-    def _alert_source(self, row: dict[str, Any], warning: WarningRecord | None) -> OverviewSource:
-        chain = self.get_chain(warning.trace_id) if warning else None
-        if chain and warning and chain.get("event_id") != warning.event_id:
-            chain = None
-        return chain_source(chain, drill=row["drill"])
+    def _alert_source(self, drill: bool, warning: WarningRecord | None) -> OverviewSource:
+        chain = self._chain_index.get(warning.trace_id) if warning else None
+        if not chain or not warning or chain.trace_id != warning.trace_id or chain.event_id != warning.event_id:
+            return chain_source(None, drill=drill)
+        return self._chain_source(chain, drill=drill)
+
+    @staticmethod
+    def _chain_source(chain: ChainResult, *, drill: bool) -> OverviewSource:
+        return chain_source(
+            {"risk": chain.verdict.as_payload() if chain.verdict else None, "stage_notes": chain.stage_notes},
+            drill=drill,
+        )
 
     async def list_alerts(self, **kwargs: Any) -> list[dict[str, Any]]:
         # 与持久化模式的 LEFT JOIN 一致。广播到达时可能还没有预警，查询时再取最新标题。
         rows = await self.alerts.list_alerts(**kwargs)
         for row in rows:
             warning = self.warnings.get(row["warning_id"])
-            row["source"] = self._alert_source(row, warning)
+            row["source"] = self._alert_source(row["drill"], warning)
             row["title"] = warning.title_zh if warning else ""
             row["hazard_type"] = warning.hazard_type if warning else ""
         return rows
@@ -1295,7 +1304,7 @@ class PlatformStore:
     async def open_alert_counts(self, *, as_of: datetime) -> dict[str, dict[str, int]]:
         result: dict[str, dict[str, int]] = {"open_counts": {}, "urgent_counts": {}}
         for row in self.alerts.open_rows():
-            source = self._alert_source(row, self.warnings.get(row["warning_id"]))
+            source = self._alert_source(row["drill"], self.warnings.get(row["warning_id"]))
             counts = result["open_counts"]
             counts[source] = counts.get(source, 0) + 1
             if row["status"] in ACTIONABLE_STATUSES and row["level"] <= 2 and (row["snooze_until"] is None or row["snooze_until"] <= as_of):
@@ -1306,27 +1315,65 @@ class PlatformStore:
     async def urgent_alert_counts(self, *, as_of: datetime) -> tuple[int, int]:
         return await self.alerts.urgent_alert_counts(as_of=as_of)
 
-    async def overview_urgent_alerts(self, as_of: datetime) -> AsyncGenerator[dict[str, Any], None]:
-        ordered = sorted(self.alerts.urgent_rows(as_of), key=lambda row: (row["created_at"], row["alert_id"]), reverse=True)
-        for row in ordered:
+    async def urgent_inbox(
+        self,
+        as_of: datetime,
+        *,
+        source: OverviewSource | None = None,
+        limit: int = 0,
+        region_code: str | None = None,
+        risk_level: int | None = None,
+    ) -> UrgentInbox:
+        summary = UrgentInbox()
+
+        # Use the unique alert ID as a tie breaker. Summary calls never build a sorted list.
+        latest: list[tuple[datetime, str, dict[str, Any], OverviewSource]] = []
+        for row in self.alerts.urgent_rows(as_of):
+            if (region_code and row["region_code"] != region_code) or (risk_level and row["level"] != risk_level):
+                continue
+            scope = self._alert_source(row["drill"], self.warnings.get(row["warning_id"]))
+            if source and source != scope:
+                continue
+            summary.counts[scope] += 1
+            if scope == "field":
+                summary.field_level = min(summary.field_level or 2, row["level"])
+            if limit > 0:
+                entry = (row["created_at"], row["alert_id"], row, scope)
+                if len(latest) < limit:
+                    heapq.heappush(latest, entry)
+                else:
+                    heapq.heappushpop(latest, entry)
+        for _, _, row, scope in sorted(latest, reverse=True):
             warning = self.warnings.get(row["warning_id"])
-            yield {
-                "warning_id": row["warning_id"],
-                "title": warning.title_zh if warning else "",
-                "region_code": row["region_code"],
-                "level": row["level"],
-                "status": row["status"],
-                "created_at": row["created_at"],
-                "source": self._alert_source(row, warning),
-            }
+            summary.items.append(
+                {
+                    "warning_id": row["warning_id"],
+                    "title": warning.title_zh if warning else "",
+                    "region_code": row["region_code"],
+                    "level": row["level"],
+                    "status": row["status"],
+                    "created_at": row["created_at"],
+                    "source": scope,
+                }
+            )
+        return summary
+
+    async def waiting_counts(self, refs: Mapping[WaitingRef, int]) -> dict[OverviewSource, int]:
+        counts = dict.fromkeys(OVERVIEW_SOURCES, 0)
+        chains = await self.overview_chains(list({ref.trace_id for ref in refs if ref.event_id and not ref.replay}))
+        for ref, n in refs.items():
+            counts[ref.source(chains)] += n
+        return counts
 
     async def overview_chains(self, traces: list[str]) -> dict[tuple[str, str], dict[str, Any]]:
         rows: dict[tuple[str, str], dict[str, Any]] = {}
         for trace in traces:
-            chain = self.get_chain(trace)
-            if chain and chain["trace_id"] == trace:
-                chain["drill"] = self.alerts.is_drill(chain.get("warning_id") or "")
-                rows[(trace, chain["event_id"])] = chain
+            chain = self._chain_index.get(trace)
+            if chain and chain.trace_id == trace:
+                rows[trace, chain.event_id] = {
+                    "source_scope": self._chain_source(chain, drill=False),
+                    "drill": bool(chain.warning and self.alerts.is_drill(chain.warning.warning_id)),
+                }
         return rows
 
     async def ack_alert(self, alert_id: str, operator_id: str) -> dict[str, Any] | None:
@@ -1407,11 +1454,7 @@ class PlatformStore:
 
     async def overview_warnings(self, region_code: str | None, limit: int) -> list[WarningRecord]:
         def priority(record: WarningRecord) -> tuple[bool, datetime, str]:
-            chain = self._chain_index.get(record.trace_id)
-            risk = chain.verdict.as_payload() if chain and chain.event_id == record.event_id and chain.verdict else None
-            source = chain_source(
-                {"risk": risk, "stage_notes": chain.stage_notes if chain else {}}, drill=self.alerts.is_drill(record.warning_id)
-            )
+            source = self._alert_source(self.alerts.is_drill(record.warning_id), record)
             active = source == "field" and bool(record.released_at) and not record.revoked_at
             return active, _to_utc_moment(record.released_at or record.generated_at) or datetime.min.replace(tzinfo=UTC), record.warning_id
 
@@ -1422,11 +1465,11 @@ class PlatformStore:
         scopes: dict[str, list[dict[str, Any]]] = {"field": [], "drill": [], "unverified": []}
         for chain in reversed(self.chains.snapshot()):
             verdict = chain.verdict
-            if verdict is None or chain.stage_notes.get("data.replay") or (region_code and verdict.region_code != region_code):
+            if verdict is None or (region_code and verdict.region_code != region_code):
                 continue
             risk = verdict.as_payload()
-            drill = bool(chain.stage_notes.get("data.drill")) or bool(chain.warning and self.alerts.is_drill(chain.warning.warning_id))
-            scope = overview_source(risk, drill=drill)
+            drill = bool(chain.warning and self.alerts.is_drill(chain.warning.warning_id))
+            scope = chain_source({"risk": risk, "stage_notes": chain.stage_notes}, drill=drill)
             if scope == "replay":
                 continue
             if len(scopes[scope]) < limit:
@@ -1582,9 +1625,19 @@ class StoreProtocol(Protocol):
 
     async def recent_risks(self, *, region_code: str | None, limit: int) -> list[dict[str, Any]]: ...
 
-    def overview_urgent_alerts(self, as_of: datetime) -> AsyncGenerator[dict[str, Any], None]: ...
+    async def urgent_inbox(
+        self,
+        as_of: datetime,
+        *,
+        source: OverviewSource | None = None,
+        limit: int = 0,
+        region_code: str | None = None,
+        risk_level: int | None = None,
+    ) -> UrgentInbox: ...
 
     async def overview_chains(self, traces: list[str]) -> dict[tuple[str, str], dict[str, Any]]: ...
+
+    async def waiting_counts(self, refs: Mapping[WaitingRef, int]) -> dict[OverviewSource, int]: ...
 
     async def warning_regions(self) -> list[str]: ...
 

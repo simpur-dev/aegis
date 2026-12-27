@@ -285,6 +285,39 @@ class TestChat路径写动作也要令牌:
             await ctn.shutdown()
 
 
+async def test_review_page_is_bounded_and_stable_during_edits(monkeypatch) -> None:
+    from aegis.services.review import store as reviews
+
+    store = reviews.ReviewStore()
+    monkeypatch.setattr(reviews, "_review_store", store)
+    monkeypatch.setattr(reviews, "_now", lambda: "2026-12-27T01:00:00+00:00")
+    ids = sorted(
+        (store.create(event_id="evt", hazard_type="landslide", region="波密", ai_analysis={}, ai_advice={})["review_id"] for _ in range(5)),
+        reverse=True,
+    )
+    ctn, _key = await _build(key_auth=True)
+    path = "/api/v1/hazards/reviews"
+    params = {"status": "ai_draft", "limit": 2}
+    try:
+        async with _client(ctn) as client:
+            first = (await client.get(path, params=params)).raise_for_status().json()
+            assert first["total"] == 5 and first["count"] == 2
+            assert [r["review_id"] for r in first["items"]] == ids[:2]
+            assert "ai_analysis" not in first["items"][0]
+            store.act(ids[1], action="approve", reviewer="audit")
+            params["after"] = first["next_after"]
+            second = (await client.get(path, params=params)).raise_for_status().json()
+            assert second["total"] == 4
+            assert [r["review_id"] for r in second["items"]] == ids[2:4]
+            last = (await client.get(path, params={**params, "after": second["next_after"]})).raise_for_status().json()
+            assert last["items"][0]["review_id"] == ids[-1] and last["next_after"] is None
+            for extra in ({"status": "published"}, {"after": "bad"}, {"limit": 101}):
+                assert (await client.get(path, params={**params, **extra})).status_code == 422
+    finally:
+        await ctn.shutdown()
+        store.close()
+
+
 async def test_review_requires_authenticated_actor_and_rejects_stale_revision(monkeypatch) -> None:
     from aegis.services.review import store as reviews
 

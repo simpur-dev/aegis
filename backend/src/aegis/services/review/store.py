@@ -55,6 +55,9 @@ class ReviewStore:
             "CREATE TABLE IF NOT EXISTS hazard_reviews ("
             "review_id TEXT PRIMARY KEY, status TEXT NOT NULL, created_at TEXT NOT NULL, item_json TEXT NOT NULL)"
         )
+        for columns in ("status, created_at DESC, review_id DESC", "created_at DESC, review_id DESC"):
+            prefix = "by_status" if columns.startswith("status") else "all"
+            self._db.execute(f"CREATE INDEX IF NOT EXISTS reviews_{prefix} ON hazard_reviews ({columns})")
 
     def close(self) -> None:
         with self._lock:
@@ -127,19 +130,47 @@ class ReviewStore:
         return [json.loads(row[0]) for row in rows]
 
     def summaries(self, *, status: str | None = None) -> builtins.list[dict]:
-        # 列表不回传 AI 原件、证据、审批意见或完整操作历史。
+        return self.summary_page(status=status, limit=None)["items"]
+
+    def summary_page(self, *, status: str | None, limit: int | None, after: str | None = None) -> dict:
+        """Read only the requested summaries. A cursor survives a status change of its boundary row."""
+        if limit is not None and not 1 <= limit <= 100:
+            raise ValueError("每页可读取 1 至 100 条审核单")
+        where = ["status = ?"] if status else []
+        args: builtins.list[str | int] = [status] if status else []
+        count_sql = "SELECT count(*) FROM hazard_reviews" + (" WHERE status = ?" if status else "")
+        if after:
+            scope, timestamp, review_id = after.split("|")
+            if scope != (status or "*") or not review_id.startswith("rev_") or len(review_id) != 20:
+                raise ValueError("审核游标与当前队列不符")
+            datetime.fromisoformat(timestamp)
+            where.append("(created_at, review_id) < (?, ?)")
+            args.extend((timestamp, review_id))
         query = (
             "SELECT review_id, status, created_at, "
             "json_extract(item_json, '$.run_id') AS run_id, json_extract(item_json, '$.kind') AS kind, "
             "json_extract(item_json, '$.hazard_type') AS hazard_type, json_extract(item_json, '$.region') AS region "
             "FROM hazard_reviews"
         )
-        if status:
-            query += " WHERE status = ?"
-        with self._lock:
-            cursor = self._db.execute(query + " ORDER BY created_at DESC", (status,) if status else ())
-            columns = [column[0] for column in cursor.description]
-            return [dict(zip(columns, row, strict=True)) for row in cursor]
+        if where:
+            query += " WHERE " + " AND ".join(where)
+        query += " ORDER BY created_at DESC, review_id DESC"
+        if limit is not None:
+            query += " LIMIT ?"
+            args.append(limit + 1)
+        with self._lock, self._db:
+            # Count and page share one read snapshot across worker processes.
+            self._db.execute("BEGIN")
+            total = self._db.execute(count_sql, (status,) if status else ()).fetchone()[0] if limit else None
+            cursor = self._db.execute(query, args)
+            columns = [col[0] for col in cursor.description]
+            items = [dict(zip(columns, row, strict=True)) for row in cursor]
+        next_after = None
+        if limit is not None and len(items) > limit:
+            items.pop()
+            last = items[-1]
+            next_after = f"{status or '*'}|{last['created_at']}|{last['review_id']}"
+        return {"count": len(items), "total": len(items) if total is None else total, "items": items, "next_after": next_after}
 
     def act(
         self,

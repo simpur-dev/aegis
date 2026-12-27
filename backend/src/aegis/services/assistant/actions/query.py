@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Mapping
-from contextlib import aclosing
 from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -15,7 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from aegis.domain.enums import HAZARD_CN, HazardType
 from aegis.domain.messages import StandardizedTaskUnit, WarningRecord, utc_now
 from aegis.domain.operator import OperatorRole
-from aegis.domain.overview_source import OVERVIEW_SOURCES, OverviewSource, chain_source
+from aegis.domain.overview_source import OverviewSource, chain_source
 from aegis.services.assistant.base import (
     Action,
     ActionContext,
@@ -181,7 +180,7 @@ class PendingParams(BaseModel):
 
 
 class PendingWarnings(Action):
-    """复用总览的有序台账流。全量统计，只把匹配的前 N 条带入会话。"""
+    """复用总览的分组计数和限量预览。全量统计，只把匹配的前 N 条带入会话。"""
 
     spec = ActionSpec(
         name="warning.pending",
@@ -198,30 +197,26 @@ class PendingWarnings(Action):
     async def execute(self, targets: ResolvedTargets, params: BaseModel, ctx: ActionContext) -> ActionResult:
         assert isinstance(params, PendingParams)
         as_of = utc_now()
-        counts = dict.fromkeys(OVERVIEW_SOURCES, 0)
-        items: list[dict[str, Any]] = []
-        async with aclosing(self._store.overview_urgent_alerts(as_of)) as rows:
-            async for row in rows:
-                if params.region_code and row["region_code"] != params.region_code:
-                    continue
-                if params.risk_level and row["level"] != params.risk_level:
-                    continue
-                source = row["source"]
-                if params.source and source != params.source:
-                    continue
-                counts[source] += 1
-                if len(items) < params.limit:
-                    items.append(
-                        {
-                            "warning_id": row["warning_id"],
-                            "title_zh": (row["title"] or "区域预警")[:144],
-                            "region_code": row["region_code"],
-                            "risk_level": row["level"],
-                            "created_at": row["created_at"].isoformat(),
-                            "status": row["status"],
-                            "scope": source,
-                        }
-                    )
+        inbox = await self._store.urgent_inbox(
+            as_of,
+            source=params.source,
+            limit=params.limit,
+            region_code=params.region_code,
+            risk_level=params.risk_level,
+        )
+        counts = inbox.counts
+        items = [
+            {
+                "warning_id": row["warning_id"],
+                "title_zh": (row["title"] or "区域预警")[:144],
+                "region_code": row["region_code"],
+                "risk_level": row["level"],
+                "created_at": row["created_at"].isoformat(),
+                "status": row["status"],
+                "scope": row["source"],
+            }
+            for row in inbox.items
+        ]
         total = sum(counts.values())
         labels = {"field": "现场", "drill": "演练", "replay": "回放", "unverified": "来源待核实"}
         breakdown = "、".join(
