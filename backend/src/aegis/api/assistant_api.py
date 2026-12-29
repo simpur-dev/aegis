@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import secrets
 from collections.abc import AsyncIterator, Callable
 from typing import Annotated, Any
 
@@ -40,6 +41,7 @@ class ChatRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     message: str = Field(min_length=1, max_length=2_000)
+    progressive: bool = False
     session_id: str | None = Field(default=None, pattern=_SESSION_PATTERN)
     reporter: str | None = Field(default=None, min_length=2, max_length=64)
     region_code: str | None = Field(default=None, pattern=r"^[0-9A-Z]{6,24}$")
@@ -166,6 +168,7 @@ def build_router() -> APIRouter:
         operator, identity_kind = await _identity(ctn, x_operator, x_operator_key)
         stream = service.respond(
             payload.message,
+            progressive=payload.progressive,
             session_id=payload.session_id,
             operator=operator,
             reporter=payload.reporter,
@@ -174,15 +177,28 @@ def build_router() -> APIRouter:
             identity_kind=identity_kind,
         )
 
+        turn_id = secrets.token_hex(12)
+        sequence = 0
+
+        def encode(frame: dict) -> str:
+            nonlocal sequence
+            if payload.progressive:
+                sequence += 1
+                frame.update(turn_id=turn_id, seq=sequence)
+                if frame.get("type") in ("result", "intent", "status"):
+                    frame["step_id"] = f"{turn_id}:{frame.get('step_index', 1)}"
+            return f"data: {json.dumps(frame, ensure_ascii=False)}\n\n"
+
         async def _gen() -> AsyncIterator[str]:
             """异常必须成为一帧 `error` 事件：SSE 半途断流时前端只会看到"一直转圈"。"""
             try:
                 async for event in stream:
-                    yield f"data: {json.dumps(event.as_dict(), ensure_ascii=False)}\n\n"
+                    # AccessMiddleware revalidates every non-empty streaming body before sending.
+                    yield encode(event.as_dict())
             except Exception as exc:  # pragma: no cover - 由 respond 内部降级兜住大多数路径
                 log.warning("助手流式响应异常", extra={"err": f"{type(exc).__name__}: {exc}"[:200]})
                 frame = {"type": "error", "code": "E_ASSISTANT_STREAM", "message": "助手未能完成本轮，请保留原消息重试。"}
-                yield f"data: {json.dumps(frame, ensure_ascii=False)}\n\n"
+                yield encode(frame)
             finally:
                 await stream.aclose()
 

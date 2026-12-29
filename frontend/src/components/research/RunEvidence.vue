@@ -1,41 +1,53 @@
 <script setup lang="ts">
-import { ref, shallowRef, watch } from 'vue'
+import { ref, shallowRef, watch, onBeforeUnmount } from 'vue'
 import { getRunEvidence, type RunEvidence } from '@/api/hazardsRuns'
-import { accessSignal } from '@/api/access'
+import { accessRevision, accessSignal } from '@/api/access'
 
-const props = defineProps<{ runId: string }>()
+const props = defineProps<{ runId: string; version?: string; batch?: string }>()
 const evidence = shallowRef<RunEvidence>()
 const error = ref('')
 const pending = ref(false)
 const labels = { verified: '已核验', partial: '部分可核验', unavailable: '无可核验记录' }
 
-watch(() => props.runId, () => {
+let request = 0
+onBeforeUnmount(() => { request++ })
+watch([() => props.runId, () => props.version, () => props.batch, accessRevision], () => {
+  request++
   error.value = ''
   evidence.value = undefined
   pending.value = false
-})
+  if (props.batch) void load()
+}, { immediate: true })
 
-async function open(event: Event) {
-  if (!(event.target as HTMLDetailsElement).open || evidence.value || pending.value) return
-  const { runId } = props
+async function load() {
+  if (evidence.value || pending.value) return
+  const { runId, version, batch } = props
+  const current = ++request
   const signal = accessSignal()
   pending.value = true
   error.value = ''
   try {
     const result = await getRunEvidence(runId)
-    if (signal.aborted || props.runId !== runId) return
+    if (signal.aborted || request !== current) return
     if (result.run_id !== runId || !Object.hasOwn(labels, result.status) || !Array.isArray(result.inputs) || !Array.isArray(result.outputs)) throw new Error()
+    if (batch || version) {
+      if (!batch || !version || version !== result.input_version || result.status !== 'verified' ||
+          !result.inputs.length || !result.inputs.every(row => row.batch_id === batch)) {
+        error.value = '任务、版本与批次无法同时核实，已停止展示。请回到研究任务核对。'
+        return
+      }
+    }
     evidence.value = result
   } catch {
-    if (!signal.aborted && props.runId === runId) error.value = '无法核对该任务的回执，请检查项目权限后重新展开。'
+    if (!signal.aborted && request === current) error.value = '无法核对该任务的回执，请检查项目权限后重新展开。'
   } finally {
-    if (!signal.aborted && props.runId === runId) pending.value = false
+    if (!signal.aborted && request === current) pending.value = false
   }
 }
 </script>
 
 <template>
-  <details class="evidence" data-testid="run-evidence" @toggle="open">
+  <details class="evidence" data-testid="run-evidence" :open="batch ? true : undefined" @toggle="($event.target as HTMLDetailsElement).open && load()">
     <summary>数据与处理回执<span v-if="evidence"> · {{ labels[evidence.status] }}</span></summary>
     <p v-if="pending" role="status">正在核对研究输入…</p>
     <p v-if="error" role="alert">{{ error }}</p>

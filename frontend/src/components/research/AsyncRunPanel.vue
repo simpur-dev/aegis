@@ -166,6 +166,7 @@ onBeforeUnmount(stopPolling)
         </span>
       </header>
 
+      <code v-if="runs[runId]" class="async-runs__id" data-testid="current-run-id">{{ runId }}</code>
       <p v-if="runs[runId]?.user_request" class="async-runs__request">{{ runs[runId]?.user_request }}</p>
       <p v-if="errors[runId]" class="async-runs__error">{{ errors[runId] }} <button type="button" @click="retry(runId)">重试</button></p>
       <p v-if="runs[runId]?.error" class="async-runs__error">{{ runs[runId]?.error }}</p>
@@ -190,6 +191,7 @@ onBeforeUnmount(stopPolling)
 </template>
 
 <style scoped>
+.async-runs__id { display: inline-block; padding-block: 5px; font-size: 13px; overflow-wrap: anywhere; user-select: all; }
 .async-runs {
   display: flex;
   flex-direction: column;

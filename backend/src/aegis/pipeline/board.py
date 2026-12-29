@@ -60,7 +60,7 @@ class ChainBoard:
 
     @property
     def reported(self) -> bool:
-        return self.intake == "report"
+        return self.intake == "report" or (self.intake == "replay" and self.preset_verdict is not None)
 
     def finish(self) -> ChainResult:
         """收尾口径与原固定链路逐字一致：只在"无触发命中"时把后四段补成 skipped。

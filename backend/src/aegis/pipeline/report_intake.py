@@ -18,6 +18,7 @@ from typing import Any
 
 from aegis.domain.chain import ChainResult
 from aegis.domain.messages import TriggerHit, now_iso
+from aegis.domain.verdict import RiskVerdict
 from aegis.observability.tracer import Tracer
 from aegis.pipeline.workflow_chain import WorkflowChain
 from aegis.services.interpret.semantic_parser import DisasterTextParser, ParsedDisaster
@@ -26,6 +27,44 @@ from aegis.workflow.engine import WorkflowEngine
 from aegis.workflow.templates import REPORT_REVIEW_TEMPLATE
 
 log = logging.getLogger("aegis.pipeline")
+
+
+def report_signal(
+    parsed: ParsedDisaster, *, region: str, reporter: str, location: tuple[float, float] | None
+) -> tuple[list[TriggerHit], RiskVerdict | None]:
+    """Translate an interpretation into traceable signals, without dispatch, review or writes."""
+    hits = list(parsed.hits)
+    verdict = parsed.to_verdict()
+    if verdict is not None and not hits:
+        # 没有阈值命中也要带证据进链路：rule_id 明写 R-REPORT-*，
+        # 让下游一眼看出这一条的等级来自申报值或建议值，不是测量值。
+        hits = [
+            TriggerHit(
+                rule_id=f"R-REPORT-{parsed.decided_by.upper()}",
+                hazard_type=parsed.hazard_type.value,
+                region_code=region,
+                evidence_refs=[f"reporter={reporter}", f"note={parsed.text[:120]}"],
+                score=max(0.05, min(1.0, parsed.confidence)),
+            )
+        ]
+    if location is not None and verdict is not None:
+        lon, lat = location
+        # 坐标只作证据，不参与判据：它进 evidence_refs，不进任何一条阈值。
+        hits = [
+            *hits,
+            TriggerHit(
+                rule_id="R-REPORT-LOC",
+                hazard_type=parsed.hazard_type.value,
+                region_code=region,
+                evidence_refs=[f"loc={round(lon, 6)},{round(lat, 6)}", f"reporter={reporter}"],
+                score=1.0,
+            ),
+        ]
+    if verdict is not None and not verdict.hits:
+        # 定级结论必须带上它自己的证据，否则状态面上的 `risk.evidence_refs` 是空的，
+        # 事后没人能回答"这条等级凭什么"——R-REPORT-* 前缀就是"非阈值测量"的标记。
+        verdict.hits = list(hits)
+    return hits, verdict
 
 
 class ReportIntake:
@@ -77,37 +116,7 @@ class ReportIntake:
         if parsed.needs_review:
             self.report_stats["review_required"] += 1
 
-        hits = list(parsed.hits)
-        verdict = parsed.to_verdict()
-        if verdict is not None and not hits:
-            # 没有阈值命中也要带证据进链路：rule_id 明写 R-REPORT-*，
-            # 让下游一眼看出这一条的等级来自申报值或建议值，不是测量值。
-            hits = [
-                TriggerHit(
-                    rule_id=f"R-REPORT-{parsed.decided_by.upper()}",
-                    hazard_type=parsed.hazard_type.value,
-                    region_code=region,
-                    evidence_refs=[f"reporter={reporter}", f"note={parsed.text[:120]}"],
-                    score=max(0.05, min(1.0, parsed.confidence)),
-                )
-            ]
-        if location is not None and verdict is not None:
-            lon, lat = location
-            # 坐标只作证据，不参与判据：它进 evidence_refs，不进任何一条阈值。
-            hits = [
-                *hits,
-                TriggerHit(
-                    rule_id="R-REPORT-LOC",
-                    hazard_type=parsed.hazard_type.value,
-                    region_code=region,
-                    evidence_refs=[f"loc={round(lon, 6)},{round(lat, 6)}", f"reporter={reporter}"],
-                    score=1.0,
-                ),
-            ]
-        if verdict is not None and not verdict.hits:
-            # 定级结论必须带上它自己的证据，否则状态面上的 `risk.evidence_refs` 是空的，
-            # 事后没人能回答"这条等级凭什么"——R-REPORT-* 前缀就是"非阈值测量"的标记。
-            verdict.hits = list(hits)
+        hits, verdict = report_signal(parsed, region=region, reporter=reporter, location=location)
         result = await self.chain.process(
             # 上报解析出的读数（雨量、位移等）随链路进去：它们是这次上报**带回来的观测**，
             # 此前只用来打规则轨，从不进证据包——于是"值班员报的雨"规则轨用得上、

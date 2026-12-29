@@ -60,7 +60,7 @@ export interface ProcessingIssue {
   samples: ProcessingValues[]
 }
 
-export type ProcessingStageKey = 'collect' | 'normalize' | 'store' | 'durability' | 'publish' | 'analytics' | 'live_chain'
+export type ProcessingStageKey = 'collect' | 'normalize' | 'store' | 'durability' | 'publish' | 'analytics' | 'live_chain' | 'drill_chain'
 
 export interface ProcessingStage {
   key: ProcessingStageKey

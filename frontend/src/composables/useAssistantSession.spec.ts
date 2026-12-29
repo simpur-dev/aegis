@@ -36,6 +36,28 @@ afterEach(() => {
 })
 
 describe('助手对话与重试', () => {
+  it('按轮次和序号去重，忽略其他轮次与结束后的帧', async () => {
+    const session = useAssistantSession()
+    const item: AssistantFrame = { type: 'result', action: 'chain.list', step_index: 2, step_count: 2,
+      turn_id: 'a', seq: 2, step_id: 'a:2', items: [] }
+    vi.spyOn(assistantApi, 'chat').mockReturnValueOnce(stream({ ...meta, turn_id: 'a', seq: 1 },
+      item, item, { ...item, turn_id: 'b', seq: 3, step_id: 'b:2' },
+      { ...answer, turn_id: 'a', seq: 3 }, { ...done, turn_id: 'a', seq: 4 }, { ...item, seq: 5 }))
+    session.draft.value = '查询最近两条预警，并查询最近四条链路'
+    await session.send()
+    expect(session.frames.value.map(f => f.seq)).toEqual([1, 2, 3, 4])
+  })
+
+  it('检测传输缺帧，不把不完整答案当成已完成', async () => {
+    const session = useAssistantSession()
+    vi.spyOn(assistantApi, 'chat').mockReturnValueOnce(stream({ ...meta, turn_id: 'a', seq: 1 },
+      { ...answer, turn_id: 'a', seq: 3 }, { ...done, turn_id: 'a', seq: 4 }))
+    session.draft.value = '查询任务'
+    await session.send()
+    expect(session.streamError.value).toContain('步骤不完整')
+    expect(session.frames.value).toHaveLength(1)
+  })
+
   it('刷新接回对应预警，清空对话或交接席位时不恢复旧任务', async () => {
     const session = useAssistantSession()
     vi.spyOn(assistantApi, 'chat').mockReturnValueOnce(stream(meta, answer, done))

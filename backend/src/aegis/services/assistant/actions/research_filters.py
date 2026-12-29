@@ -56,6 +56,8 @@ STUDY_WORDS = re.compile("|".join(sorted((term for terms in STUDY_TERMS.values()
 
 
 class ResearchQueryParams(BaseModel):
+    compare: bool = False
+    other_run_id: str | None = Field(default=None, pattern=r"^run_[a-f0-9]{16}$")
     study_kind: Literal["history", "terrain", "susceptibility", "reconstruction", "live"] | None = None
     model_config = ConfigDict(extra="forbid")
     run_id: str | None = Field(default=None, pattern=r"^run_[a-f0-9]{16}$")
@@ -68,6 +70,10 @@ class ResearchQueryParams(BaseModel):
 
     @model_validator(mode="after")
     def _valid_window(self) -> Self:
+        if self.other_run_id and (not self.compare or not self.run_id or self.run_id == self.other_run_id):
+            raise ValueError("仅在对比两个不同任务时指定第二个编号")
+        if self.compare and (self.limit != 2 or bool(self.run_id) != bool(self.other_run_id)):
+            raise ValueError("对比必须指定最近两项或两个不同的编号")
         if self.created_from and self.created_before and self.created_from >= self.created_before:
             raise ValueError("开始时间必须早于结束时间")
         return self
@@ -79,9 +85,22 @@ def _count(text: str) -> int:
 
 def query_args(text: str, region_code: str | None = None) -> tuple[dict, str]:
     args: dict[str, str | int] = {}
+    compare = bool(re.search("比较|对比", text))
+    if compare:
+        args.update(compare=True, limit=2)
+        text = re.sub(
+            r"(?:[，,。？?\s]*(?:哪(?:项|些)输入(?:变了|不同|发生了变化)|哪些环节的结果不同|有什(?:么|麽)区别|差异|有何不同))+[。？?]*$",
+            "",
+            text,
+        )
     if "run_" in text.lower():
         ids = _RUN_ID.findall(text)
-        if len(ids) != 1 or text.lower().count("run_") != 1:
+        if compare:
+            if len(ids) != 2 or text.lower().count("run_") != 2 or ids[0].lower() == ids[1].lower():
+                return {}, "请提供两个不同的完整研究任务编号。"
+            args["other_run_id"] = ids[1].lower()
+            text = re.sub(r"(?<=[a-fA-F0-9])\s*(?:和|与|及|、|vs)\s*(?=run_)", " ", text, flags=re.I)
+        elif len(ids) != 1 or text.lower().count("run_") != 1:
             return {}, "请提供一个完整的研究任务编号（run_ 后接 16 位字符）。"
         args["run_id"] = ids[0].lower()
         text = _RUN_ID.sub("", text)
@@ -103,8 +122,8 @@ def query_args(text: str, region_code: str | None = None) -> tuple[dict, str]:
             return {}, "请指定最近 1 至 50 项研究任务，或直接提供研究任务编号。"
         args["limit"] = n
         text = _LIMIT.sub("", text)
-    elif "比较" in text or "对比" in text:
-        args["limit"] = 2
+    if compare and args["limit"] != 2:
+        return {}, "每次可对比两次研究，请指定两个编号或最近两次。"
     kinds = {kind for term in STUDY_WORDS.findall(text) for kind, terms in STUDY_TERMS.items() if term in terms}
     if len(kinds) > 1:
         return {}, "请一次查询一个研究目标。"

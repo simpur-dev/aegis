@@ -391,6 +391,26 @@ describe('建议条：点一下填进输入框，不代发', () => {
     expect(mockedChat).toHaveBeenCalledTimes(1)
   })
 
+  it('第二步先返回时按提问顺序展示，来源链接绑定各自的编号', async () => {
+    const wrapper = await renderView()
+    mockedChat.mockReturnValue(framesOf([
+      { type: 'meta', session_id: 'sess_0001', llm_configured: false, actions: [] },
+      { type: 'result', step_index: 2, step_count: 2, action: 'chain.list', items: [
+        { trace_id: 'trc_0000000000000004', ok: true, scope: 'replay' },
+      ] },
+      { type: 'result', step_index: 1, step_count: 2, action: 'warning.list', evidence_requested: true,
+        items: [{ warning_id: 'wrn_abcdef12', title_zh: '演练预警', scope: 'drill' }] },
+      { type: 'answer', requested_steps: 2, completed_steps: 2, text: '两项已查询。' },
+    ]))
+    await sendMessage(wrapper, '查最近 2 条预警、4 条处置链路并打开各自依据')
+    const groups = wrapper.findAll('[data-testid="assistant-result"]')
+    expect(groups.map(group => group.attributes('data-action'))).toEqual(['warning.list', 'chain.list'])
+    expect(groups.map(group => group.getComponent(RouterLinkStub).props('to'))).toEqual([
+      { path: '/data-processing', query: { warning: 'wrn_abcdef12' }, hash: undefined },
+      { path: '/data-processing', query: { trace: 'trc_0000000000000004' }, hash: undefined },
+    ])
+  })
+
   it('双问逐项展示预警与链路，翻阅第二组不会覆盖第一组，刷新后仍可查看', async () => {
     const wrapper = await renderView()
     const answer = '1. 返回 2 条预警。\n2. 返回 4 条链路。'
@@ -518,6 +538,23 @@ describe('建议条：点一下填进输入框，不代发', () => {
     const links = result.findAllComponents(RouterLinkStub)
     expect(links[0].props('to')).toMatchObject({ path: '/warnings', query: { warning: 'wrn_abcdef12' } })
     expect(links[1].props('to')).toMatchObject({ path: '/data-processing', query: { warning: 'wrn_abcdef12' } })
+  })
+
+  it('历史推演草稿只回跳证据，不显示在案处置入口', async () => {
+    const wrapper = await renderView()
+    mockedChat.mockReturnValue(framesOf([
+      { type: 'meta', session_id: 'sess_0001', llm_configured: false, actions: [] },
+      { type: 'result', action: 'warning.explain', scope: 'replay', found: true, published: false,
+        trace_id: 'trc_0123456789abcdef', warning_id: 'wrn_0123456789abcdef1234',
+        brief: '历史推演 · 草稿未发布', facts: '档案 nasa-glc:668' },
+      { type: 'answer', text: '历史推演 · 草稿未发布' },
+    ]))
+    await sendMessage(wrapper, '解释预警 wrn_0123456789abcdef1234')
+    const result = byTestid(wrapper, 'assistant-result')
+    const links = result.findAllComponents(RouterLinkStub)
+    expect(links).toHaveLength(1)
+    expect(links[0].props('to')).toMatchObject({ path: '/data-processing', query: { trace: 'trc_0123456789abcdef' } })
+    expect(byTestid(wrapper, 'open-related-tasks').exists()).toBe(false)
   })
 
   it('预案按步骤显示责任人、准确时限与案例来源，并标明没有触发处置', async () => {

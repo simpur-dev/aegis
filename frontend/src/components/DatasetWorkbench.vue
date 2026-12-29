@@ -12,7 +12,7 @@ import { useRoute, useRouter } from 'vue-router'
 
 import {
   datasetApi, datasetError, type Asset, type Batch, type Catalog, type Detail,
-  type Operation, type ToolName, type ToolParameters, type ToolResult, type Usage,
+  type LineageReport, type Operation, type ToolName, type ToolParameters, type ToolResult, type Usage,
 } from '@/api/datasets'
 import { lookupOperatorSeat, operatorSeat, setOperatorSeat } from '@/api/operatorSeat'
 import { tokenHeaders } from '@/api/serviceToken'
@@ -26,6 +26,10 @@ const history = ref<Detail>()
 const batch = ref<Batch>()
 const usage = ref<Usage[]>([])
 const lineage = ref<Usage[]>([])
+const ledger = ref<LineageReport>()
+const linkedEvent = computed(() => ledger.value?.links?.length === 1 ? ledger.value.links[0] : undefined)
+const eventId = ref('')
+const eventOptions = computed(() => history.value?.archive_events?.filter(event => event.version === inputVersion.value) ?? [])
 const lineageLoaded = ref(false)
 const lineageError = ref('')
 let recordsRequest: AbortController | undefined
@@ -101,6 +105,7 @@ const canRunTool = computed(() => tools.value.length > 0 && previewFiles.value.l
 const cleanYears = computed(() => current.value?.kind === 'grid' || current.value?.kind === 'daily'
   ? (current.value.raw_paths ?? []).flatMap((path) => path.match(/_(\d{4})\.nc$/)?.[1] ?? []).map(Number) : [])
 const jobId = computed(() => typeof route.query.run === 'string' ? route.query.run : '')
+const linkedVersion = computed(() => route.query.batch_version)
 const requestedStep = computed(() => typeof route.query.step === 'string' ? route.query.step : '')
 const lineageQuery = computed(() => {
   if (typeof route.query.task === 'string') return { task_id: route.query.task }
@@ -179,6 +184,7 @@ const stepNames: Record<string, string> = {
   source: '登记原件', verify: '核对文件', transform: '执行清洗', quality: '质量校验', stage: '写入暂存',
   commit: '提交版本', embedding: '生成向量', 'index-commit': '提交索引', 'replay-query': '读取历史降水',
   'replay-frame': '选取峰值帧', 'replay-chain': '运行处置链', failure: '失败原因',
+  'archive-source': '核对事件原件', 'archive-interpret': '匹配参考案例',
 }
 const stageNames: Record<string, string> = { perceive: '感知', assess: '研判', plan: '计划', execute: '执行', feedback: '反馈' }
 const pending = computed(() => history.value?.jobs.some((item) => item.status === 'queued' || item.status === 'running'))
@@ -317,7 +323,15 @@ async function refreshJob(): Promise<void> {
   jobRequest = request
   try {
     const result = await datasetApi.batch(activeId.value, jobId.value, request.signal)
-    if (!request.signal.aborted) batch.value = result
+    if (request.signal.aborted) return
+    if (result.id !== jobId.value || (linkedVersion.value !== undefined &&
+      (typeof linkedVersion.value !== 'string' || !linkedVersion.value || result.status !== 'succeeded' ||
+        result.result?.version !== linkedVersion.value))) {
+      batch.value = undefined
+      error.value = '原批次编号或版本与处理回执不一致，请返回来源核对。'
+      return
+    }
+    batch.value = result
   } catch (cause) {
     if (!request.signal.aborted) error.value = datasetError(cause, '暂时无法读取步骤回执。')
   }
@@ -327,6 +341,11 @@ function matchesLineage(item: Usage) {
   const query = lineageQuery.value
   if (!query) return true
   if (query.trace_id !== undefined) return item.trace_id === query.trace_id
+  if (item.relation === 'chain') {
+    return ledger.value?.links?.some(link => link.trace_id === item.trace_id
+      && (!item.evidence?.event_id || item.evidence.event_id === link.event_id)
+      && (query.warning_id ? link.warning_id === query.warning_id : !!query.task_id && link.task_unit_ids.includes(query.task_id))) ?? false
+  }
   if (query.warning_id !== undefined) return item.evidence?.warning_id === query.warning_id
   const tasks = item.evidence?.task_unit_ids
   return Array.isArray(tasks) && tasks.includes(query.task_id)
@@ -341,6 +360,12 @@ async function refreshUsage(append = false): Promise<void> {
     const dataset = activeId.value
     const match = trace.value
     if (lineageQuery.value && (!match || !lineageLoaded.value)) return
+    if (lineageQuery.value) {
+      // The server has already disambiguated sibling events and task-level citations.
+      usage.value = lineage.value.filter(row => row.dataset_id === dataset)
+      usageBefore.value = undefined
+      return
+    }
     const page = await datasetApi.usage(dataset, request.signal, append ? usageBefore.value : undefined, match)
     if (!request.signal.aborted) {
       const items = page.items.filter(item => item.dataset_id === dataset && (!match || item.trace_id === match) && matchesLineage(item))
@@ -357,6 +382,7 @@ async function refreshLineage(): Promise<void> {
   lineageLoaded.value = false
   lineageError.value = ''
   lineage.value = []
+  ledger.value = undefined
   usageRequest?.abort()
   usage.value = []
   usageBefore.value = undefined
@@ -369,8 +395,14 @@ async function refreshLineage(): Promise<void> {
   try {
     const result = await datasetApi.lineage(query, request.signal)
     if (!request.signal.aborted) {
+      if (result.state === 'unavailable') {
+        lineageError.value = '数据使用台账暂不可查。'
+        return
+      }
+      ledger.value = result
       const matches = result.items.filter(matchesLineage)
       lineage.value = matches.filter(row => row.trace_id === matches[0]?.trace_id)
+        .sort((a, b) => Number(b.dataset_id === 'nasa-glc') - Number(a.dataset_id === 'nasa-glc'))
       lineageLoaded.value = true
     }
   } catch (cause) {
@@ -410,6 +442,7 @@ function chooseAction(action: Operation, retry?: Batch): void {
     requestKey.value = [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join('-')
   }
   taskError.value = ''
+  eventId.value = retry?.parameters?.record_id ?? ''
   inputVersion.value = action === 'index' || action === 'replay'
     ? current.value?.active?.version ?? ''
     : action === 'import' ? retry?.input_version ?? versions.value[0]?.version ?? current.value?.version ?? '' : current.value?.version ?? ''
@@ -437,7 +470,7 @@ async function submit(): Promise<void> {
       ...(action === 'clean' && cleanYears.value.length ? {
         clean: { years: cleaning.value.years, region_code: cleaning.value.region.trim() || null },
       } : {}),
-      ...(action === 'replay' ? { replay: {
+      ...(action === 'replay' ? { replay: asset.id === 'nasa-glc' ? { record_id: eventId.value } : {
         region_code: window.region_code.trim(),
         from_at: new Date(window.from_at + '+08:00').toISOString(),
         to_at: new Date(window.to_at + '+08:00').toISOString(),
@@ -456,7 +489,7 @@ async function submit(): Promise<void> {
 }
 
 function refreshAll(): void {
-  if (lineageQuery.value && !lineageLoaded.value) void refreshLineage()
+  if (lineageQuery.value) void refreshLineage()
   void refreshCatalog()
   void refreshDetail()
   if (jobId.value) void refreshJob()
@@ -493,7 +526,7 @@ watch([activeId, () => current.value?.version], () => {
   toolError.value = ''
   toolForm.value = { tool: tools.value[0], source: '', dateFrom: '', dateTo: '', region: '', missing: 'keep', deduplicate: true }
 }, { immediate: true })
-watch([activeId, jobId], () => {
+watch([activeId, jobId, linkedVersion], () => {
   batch.value = undefined
   void refreshJob()
 })
@@ -539,12 +572,23 @@ onBeforeUnmount(() => {
     <p v-if="error" class="notice danger" role="alert">{{ error }}</p>
     <div v-if="lineageAssets.length" v-glide class="data-workspace-panel lineage-strip">
       <strong><LinkOutlined /> 关联数据</strong>
-      <RouterLink v-for="asset in lineageAssets" :key="asset.id" :to="target(asset.id, 'storage', undefined, undefined, trace)"
+      <RouterLink v-for="asset in lineageAssets" :key="asset.id" :to="{ query: { ...route.query, dataset: asset.id } }"
         :aria-current="activeId === asset.id ? 'page' : undefined">{{ asset.title }}</RouterLink>
     </div>
     <p v-else-if="lineageQuery && lineageError" class="notice danger" role="alert">{{ lineageError }} <button class="text-action" @click="refreshLineage">重试</button></p>
     <p v-else-if="lineageQuery && !lineageLoaded" class="notice" role="status">正在核对关联回执…</p>
-    <p v-else-if="lineageQuery && lineageLoaded" class="notice">这条链路暂无已保存的数据使用回执。</p>
+    <div v-else-if="lineageQuery && lineageLoaded" class="notice">
+      <template v-if="linkedEvent?.recorded_triggers?.length">
+        <strong>原链路留有 {{ linkedEvent.recorded_triggers.length }} 条规则命中，缺少输入批次回执。</strong>
+        <p>链路 {{ linkedEvent.trace_id }} · 事件 {{ linkedEvent.event_id }}</p>
+        <p v-if="linkedEvent.workflow_receipt">原工作流 {{ linkedEvent.workflow_receipt.instance_id }} · v{{ linkedEvent.workflow_receipt.version }}</p>
+        <details><summary>核对原始命中</summary>
+          <p v-for="(hit, index) in linkedEvent.recorded_triggers" :key="index">{{ hit.rule_id }} · {{ hit.observed_at }}</p>
+        </details>
+      </template>
+      <template v-else>这条链路暂无已保存的数据使用回执。</template>
+    </div>
+    <p v-if="ledger?.truncated" class="notice">本页仅显示部分回执，请按具体预警或任务编号查看。</p>
     <p v-if="catalog?.receipts?.pending || catalog?.receipts?.disk_error" class="notice danger" role="status">
       {{ catalog.receipts.pending }} 条使用回执待补写 · 累计失败 {{ catalog.receipts.failures }} 次，系统将自动重试。
       <strong v-if="catalog.receipts.disk_error">本地暂存不可用，请检查磁盘和目录权限。</strong>
@@ -851,12 +895,24 @@ onBeforeUnmount(() => {
                   <code>xarray.DataArray.isel()</code> 取出逐日时间序列。</p>
                 <p v-else><code>xarray.open_dataset()</code> 读取格网，<code>xarray.DataArray.sel()</code> 裁切吉隆窗口。</p>
               </fieldset>
-              <div v-if="operation === 'replay'" class="replay-fields">
+              <template v-if="operation === 'replay' && current.id === 'nasa-glc'">
+                <label>西藏事件档案
+                  <select v-model="eventId" required>
+                    <option disabled value="">请选择已核验的历史事件</option>
+                    <option v-for="event in eventOptions" :key="event.record_id" :value="event.record_id">
+                      {{ event.event_date }} · {{ event.hazard_type === 'landslide' ? '滑坡' : '泥石流' }} · {{ event.record_id }}
+                    </option>
+                  </select>
+                </label>
+                <p v-if="!eventOptions.length" class="notice">此入库版本缺少通过核验的西藏事件，请先核对数据清洗与导入回执。</p>
+                <p v-else>核对 NASA 原件，按同灾种参考案例推演。只生成未发布草稿，不发送通知，不计入现场待办。</p>
+              </template>
+              <div v-else-if="operation === 'replay'" class="replay-fields">
                 <label>区划代码 <input v-model="replay.region_code" required placeholder="如 540121" /></label>
                 <label>开始时间（北京时间） <input v-model="replay.from_at" type="datetime-local" required /></label>
                 <label>结束时间（北京时间） <input v-model="replay.to_at" type="datetime-local" required /></label>
               </div>
-              <p v-if="operation === 'replay'">按时段内的峰值观测帧运行处置链。回放仅生成预览，预警不会发布。</p>
+              <p v-if="operation === 'replay' && current.id !== 'nasa-glc'">按时段内的峰值观测帧运行处置链。回放仅生成预览，预警不会发布。</p>
               <label>值班席位 <input v-model="seatEntry" :readonly="enforced" :required="!catalog.strong_auth" maxlength="32"
                 :placeholder="catalog.strong_auth ? '可由个人令牌确认身份' : '输入值班长或管理员席位编号'" /></label>
               <label v-if="catalog.strong_auth && !enforced">个人令牌 <input v-model="operatorKey" type="password" autocomplete="off" required /></label>
@@ -881,6 +937,20 @@ onBeforeUnmount(() => {
                   <div class="inspector-head"><h3>{{ operations[batch.operation] }}</h3><span class="pill" :class="batch.status">{{ stateNames[batch.status] }}</span></div>
                   <p class="meta">提交席位 {{ batch.requested_by }} · {{ batch.id.slice(0, 8) }}</p>
                   <p v-if="batch.error" class="notice danger">{{ batch.error }}</p>
+                  <div v-if="batch.result?.archive" class="archive-summary">
+                    <strong>历史推演 · 草稿未发布</strong>
+                    <p>{{ batch.result.archive.event_date }} · {{ batch.result.archive.record_id }} · 案例建议 {{ batch.result.archive.suggested_level }} 级</p>
+                    <p>依据案例适用等级推演，需人工复核。没有当年的实发预警或实测阈值依据。</p>
+                    <RouterLink v-if="batch.result.trace?.warning_id" :to="{query:{warning:batch.result.trace.warning_id}}">
+                      草稿 {{ batch.result.trace.warning_id }} · 查看证据 <ArrowRightOutlined />
+                    </RouterLink>
+                    <details v-if="batch.result.archive.tasks?.length">
+                      <summary>{{ batch.result.archive.tasks.length }} 个推演任务</summary>
+                      <RouterLink v-for="task in batch.result.archive.tasks" :key="task.task_unit_id" :to="{query:{task:task.task_unit_id}}">
+                        {{ task.objective }} · {{ task.task_unit_id }} <ArrowRightOutlined />
+                      </RouterLink>
+                    </details>
+                  </div>
                   <div v-if="batch.status === 'failed' && current.operations.includes(batch.operation)" class="actions">
                     <a-button size="small" @click="chooseAction(batch.operation, batch)">重新提交</a-button>
                   </div>
@@ -922,7 +992,19 @@ onBeforeUnmount(() => {
             </div>
           </template>
           <template v-else>
-            <div class="storage-grid">
+            <div v-if="lineageQuery" class="archive-summary">
+              <strong v-if="linkedEvent?.archive">历史推演 · 未发布 · {{ linkedEvent.archive.record_id }} · {{ linkedEvent.archive.event_date }}</strong>
+              <strong v-else>原链路处理批次</strong>
+              <p v-if="linkedEvent?.archive">案例建议 {{ linkedEvent.archive.suggested_level }} 级 · {{ linkedEvent.archive.notice }}</p>
+              <p>{{ trace }} · {{ linkedEvent?.event_id }}</p>
+              <template v-for="job in ledger?.batches" :key="job.batch_id">
+                <RouterLink v-if="job.dataset_id === current.id && job.operation !== 'ingest'"
+                  :to="{ query: { dataset: job.dataset_id, panel: 'runs', run: job.batch_id, batch_version: job.version } }">
+                  {{ operations[job.operation] }} · {{ job.version }} · {{ job.batch_id }} <ArrowRightOutlined />
+                </RouterLink>
+              </template>
+            </div>
+            <div v-else class="storage-grid">
               <div class="subpanel"><h3><FileTextOutlined /> 文件产物</h3><p>{{ current.files.filter((f) => f.present).length }} 份文件可用</p><button class="text-action" type="button" @click="goToPanel('source')">查看登记文件</button></div>
               <div class="subpanel"><h3><DatabaseOutlined /> 数据库提交</h3><p>{{ current.active ? 'PostgreSQL / PostGIS · ' + current.active.rows_count.toLocaleString() + ' 条' : '尚无数据库提交' }}</p>
                 <p v-if="current.active?.coverage?.from">{{ current.active.coverage.from }} 至 {{ current.active.coverage.to }}</p>
@@ -947,12 +1029,13 @@ onBeforeUnmount(() => {
                 :aria-expanded="selectedUsage === item" @click="selectedUsage = selectedUsage === item ? undefined : item">
                 <span><strong>{{ stageNames[item.stage] ?? item.stage }}</strong> · {{ item.agent || '平台' }}
                   <small>{{ item.evidence.record_id || item.trace_id }}</small></span>
-                <span class="pill" :class="{ succeeded: item.outcome === 'cited' }">{{ ({ cited: '任务已引用', answered: '已收到答复', linked: '已关联', failed: '失败' } as Record<string, string>)[item.outcome] || '平台处理' }}</span>
+                <span class="pill" :class="{ succeeded: (item.usage ?? item.outcome) === 'cited' }">{{ ({ cited: '任务已引用', answered: '已收到答复', linked: '仅关联', failed: '失败', platform: '平台处理' } as Record<string, string>)[item.usage ?? item.outcome] || '证据不足' }}</span>
               </button>
               <div v-if="selectedUsage" class="usage-detail">
                 <div class="actions">
-                  <RouterLink v-if="selectedUsage.batch_id && selectedUsage.version !== 'runtime'" :to="target(current.id, 'runs', selectedUsage.batch_id)">查看关联批次 <ArrowRightOutlined /></RouterLink>
-                  <RouterLink v-if="selectedUsage.batch_id && current.id === 'telemetry'" :to="{ query: { view: 'live', batch: selectedUsage.batch_id } }">查看实时批次 <ArrowRightOutlined /></RouterLink>
+                  <RouterLink v-if="selectedUsage.batch_id && selectedUsage.version !== 'runtime' && selectedUsage.batch_status !== 'missing'" :to="target(current.id, 'runs', selectedUsage.batch_id)">查看关联批次 <ArrowRightOutlined /></RouterLink>
+                  <RouterLink v-if="selectedUsage.batch_id && ['telemetry', 'drills'].includes(current.id) && selectedUsage.batch_status !== 'missing'"
+                    :to="{ query: { view: 'live', batch: selectedUsage.batch_id } }">查看{{ current.id === 'drills' ? '演练' : '实时' }}批次 <ArrowRightOutlined /></RouterLink>
                   <button v-if="!selectedUsage.evidence.replay" class="text-action" type="button" :disabled="auditBusy"
                     @click="readAudit(selectedUsage.trace_id)">{{ auditBusy ? '读取中…' : '查看链路审计' }} <LinkOutlined /></button>
                 </div>
@@ -1085,6 +1168,10 @@ small, .asset-arrow, .meta, .empty { color: var(--aeg-color-text-secondary); }
 .summary-table caption { text-align: left; caption-side: top; color: var(--aeg-color-text-secondary); padding: 5px 0; }
 .summary-table :is(th, td) { border-bottom: 1px solid var(--inner-edge); padding: 7px; text-align: left; }
 .replay-fields { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.archive-summary { display: grid; gap: 8px; padding: 14px; border-radius: 14px; background: var(--data-inset); overflow-wrap: anywhere; }
+.archive-summary p { margin: 0; color: var(--aeg-color-text-secondary); }
+.archive-summary a { display: block; padding: 6px 0; }
+.archive-summary summary { cursor: pointer; padding-block: 6px; }
 .notice { border: 1px solid var(--data-edge); background: var(--data-inset); padding: 9px 12px; border-radius: 9px; }
 .notice.danger { border-color: color-mix(in srgb, currentColor 35%, transparent); }
 .runs { display: grid; grid-template-columns: minmax(154px, .36fr) minmax(0, 1fr); gap: 10px; align-items: start; }

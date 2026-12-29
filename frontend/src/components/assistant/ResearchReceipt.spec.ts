@@ -8,6 +8,20 @@ const row = {
 }
 const global = { stubs: { RouterLink: RouterLinkStub } }
 describe('助手与研究任务', () => {
+  it('按编号关联版本和批次，零值保留，差异不推断原因', () => {
+    const batch = 'register_' + 'a'.repeat(32)
+    const version = 'b'.repeat(64)
+    const comparison = { state: 'verified', summary: '对比两项输入', stages: [
+      { agent: 'data_agent', changed: true, first: 'success', second: 'success', fields: ['processed_data'] },
+    ], runs: [{ run_id: row.run_id, version, batches: [batch], quality: { total_input: 2, total_output: 2, duplicates_removed: 0 } }] }
+    const wrapper = mount(ResearchReceipt, { props: { rows: [row], comparison }, global })
+    expect(wrapper.text()).toContain('去重 0')
+    expect(wrapper.text()).toContain('变化字段 · processed_data')
+    expect(wrapper.findAllComponents(RouterLinkStub).map(link => link.props('to'))).toContainEqual({
+      path: '/data-processing', query: { research_run: row.run_id, research_batch: batch, research_version: version },
+    })
+  })
+
   it('只给导入的验收任务标明归档来源', () => {
     const wrapper = mount(ResearchReceipt, { props: { rows: [
       { ...row, origin: 'acceptance', created_at: '2026-11-28T23:00:00Z' },

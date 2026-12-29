@@ -38,12 +38,17 @@ class ReplayWindow(BaseModel):
         return self
 
 
+class ArchiveReplay(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    record_id: str = Field(pattern=r"^nasa-glc:[0-9]{1,12}$")
+
+
 class JobRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     version: Version
     operation: Literal["validate", "clean", "import", "index", "replay"]
     request_key: UUID
-    replay: ReplayWindow | None = None
+    replay: ReplayWindow | ArchiveReplay | None = None
     clean: CleanSelection | None = None
 
     @model_validator(mode="after")

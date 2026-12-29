@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any, Literal, Protocol
 
@@ -15,6 +16,7 @@ from aegis.domain.enums import HAZARD_CN, HazardType
 from aegis.domain.messages import WarningRecord, utc_now
 from aegis.domain.operator import OperatorRole
 from aegis.domain.overview_source import OverviewSource, chain_source
+from aegis.domain.task import OPEN_TASK_STATUSES
 from aegis.services.assistant.base import (
     Action,
     ActionContext,
@@ -370,7 +372,20 @@ async def _lineage(datasets: _DutyEvidence | None, **key: str | None) -> dict[st
         warning=key.get("warning"),
         task=key.get("task"),
     )
-    fields = ("dataset_id", "version", "batch_id", "batch_refs", "batch_status", "trace_id", "stage", "agent", "usage", "relation", "href")
+    fields = (
+        "dataset_id",
+        "version",
+        "batch_id",
+        "batch_refs",
+        "batch_status",
+        "record_ids",
+        "trace_id",
+        "stage",
+        "agent",
+        "usage",
+        "relation",
+        "href",
+    )
     items = [{field: item.get(field) for field in fields} for item in report["items"]]
     return {"lineage": {**report, "items": items}}
 
@@ -379,12 +394,60 @@ def _receipt_text(data: dict[str, Any]) -> str:
     if not (report := data.get("lineage")):
         return ""
     result = "\n数据依据 · " + report["summary"]
+    if report["state"] == "missing" and len(report["links"]) == 1 and (triggers := report["links"][0].get("recorded_triggers")):
+        result += f"\n原链路保留 {len(triggers)} 条规则命中，未留存输入批次关联。"
     labels = {"replay": "回放", "clean": "清洗", "import": "导入", "index": "索引", "ingest": "接入"}
     for batch in report["batches"][:2]:
         result += f"\n{batch['dataset_id']} · 版本 {batch['version']} · {labels.get(batch['operation'], '处理')}批次 {batch['batch_id']}"
     if report["items"] and not report["batches"]:
         result += "。没有可核对的处理批次。"
     return result
+
+
+def _archive_answer(data: dict[str, Any], *, task: str | None = None) -> ActionResult | None:
+    links = data.get("lineage", {}).get("links", [])
+    if len(links) != 1 or links[0].get("source_scope") != "replay":
+        return None
+    link = links[0]
+    archive = link.get("archive")
+    if not archive or archive.get("published") is not False or not link.get("warning_id"):
+        return None
+    hazard = {"landslide": "滑坡", "debris_flow": "泥石流"}.get(archive["hazard_type"], "历史事件")
+    brief = (
+        f"历史回放 · {hazard} · 草稿未发布\n"
+        f"{archive['event_date']} · {archive['record_id']} · 案例建议 {archive['suggested_level']} 级，需人工复核\n"
+        "仅为情景推演，无实测阈值或当年发布记录。"
+    )
+    unit = None
+    if task:
+        if task not in link["task_unit_ids"]:
+            return None
+        objective = next((t["objective"] for t in archive["tasks"] if t["task_unit_id"] == task), "")
+        unit = {
+            "task_unit_id": task,
+            "objective": objective,
+            "scope": "replay",
+            "event_id": link["event_id"],
+            "region_code": archive["region_code"],
+        }
+        brief += f"\n回放任务 {task} · {objective or '未留存任务摘要'}"
+    facts = brief + f"\n草稿 {link['warning_id']} · {len(link['task_unit_ids'])} 个推演任务" + _receipt_text(data)
+    frame = {
+        **data,
+        **_duty_brief("历史回放", link, data),
+        **{k: link[k] for k in ("warning_id", "trace_id", "event_id", "task_unit_ids")},
+        "found": True,
+        "published": False,
+        "scope": "replay",
+        "region_code": archive["region_code"],
+        "hazard_type": archive["hazard_type"],
+        "facts": facts,
+        "text": facts,
+        "brief": brief + "\n" + data["lineage"]["summary"],
+    }
+    if unit:
+        frame["task"] = unit
+    return ActionResult(data=frame, summary=facts)
 
 
 def _duty_brief(scope: str, chain: dict[str, Any] | None, data: dict[str, Any], warning: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -394,6 +457,12 @@ def _duty_brief(scope: str, chain: dict[str, Any] | None, data: dict[str, Any], 
     if not chain or not result or not report:
         return result
     result["brief"] += "\n数据依据 · " + report["summary"]
+    if report["state"] == "missing" and len(report["links"]) == 1:
+        original = report["links"][0]
+        if original.get("recorded_triggers"):
+            result["brief"] += f"。已留存 {len(original['recorded_triggers'])} 条规则命中，缺少输入批次。"
+        if original.get("workflow_receipt"):
+            result["brief"] += f"\n原工作流实例 {original['workflow_receipt']['instance_id']}"
     link = next(
         (row for row in report["links"] if row["trace_id"] == chain.get("trace_id") and row["event_id"] == chain.get("event_id")), None
     )
@@ -407,6 +476,67 @@ def _duty_brief(scope: str, chain: dict[str, Any] | None, data: dict[str, Any], 
             datasets = dict.fromkeys(report["items"][index]["dataset_id"] for index in step["receipt_indexes"])
             display["note"] = " · ".join(filter(None, [display["note"], step["summary"], "、".join(datasets)]))
     return result
+
+
+def _verified_batches(report: dict) -> bool:
+    keys = ("dataset_id", "version", "batch_id")
+    batches = {tuple(item[key] for key in keys) for item in report.get("batches", []) if all(item.get(k) for k in keys)}
+    return (
+        report.get("state") == "ready"
+        and bool(report.get("items"))
+        and all(row.get("batch_status") == "verified" and tuple(row.get(k) for k in keys) in batches for row in report["items"])
+    )
+
+
+async def _check_tasks(store: Any, warning_id: str, chain: dict | None, evidence: dict, scope: str) -> dict:
+    """Intersect the exact event's STUs with its warning space. Never scan the global task list."""
+    unavailable = {"state": "unavailable", "summary": "缺少可核对的处置空间或事件关联，未结数量未知。"}
+    if not chain or not chain.get("event_id") or not chain.get("trace_id") or chain.get("warning_id") != warning_id:
+        return unavailable
+    ids = chain.get("task_units") if "task_units" in chain else chain.get("task_unit_ids")
+    if not isinstance(ids, list) or not all(isinstance(x, str) and x for x in ids) or len(set(ids)) != len(ids):
+        return unavailable
+    try:
+        async with asyncio.timeout(3):
+            space = await store.get_space(warning_id)
+            if not space or space.get("warning_id") != warning_id or space.get("space_id") != warning_id:
+                return unavailable
+            rows = await store.list_tasks(space_id=warning_id, limit=200)
+    except Exception:
+        return {"state": "unavailable", "summary": "任务台账暂不可读，未结数量未知。"}
+    buckets: dict[str, list] = {key: [] for key in ids}
+    for row in rows:
+        if row.get("space_id") == warning_id and row.get("stu_id") in buckets:
+            buckets[row["stu_id"]].append(row)
+    tasks = []
+    closed = 0
+    for key, matches in buckets.items():
+        if len(matches) != 1:
+            continue
+        status = matches[0].get("status")
+        if status == "closed":
+            closed += 1
+        elif status in OPEN_TASK_STATUSES:
+            tasks.append({"task_unit_id": key, "status": status})
+    unknown = len(ids) - len(tasks) - closed
+    report = evidence.get("lineage") or {}
+    linked = any(all(link.get(k) == chain[k] for k in ("trace_id", "event_id", "warning_id")) for link in report.get("links", []))
+    complete = linked and scope in {"field", "drill", "replay"} and _verified_batches(report)
+    summary = f"已核实未结 {len(tasks)} 项，已关闭 {closed} 项。"
+    if tasks:
+        summary += "未结编号：" + "、".join(t["task_unit_id"] for t in tasks[:5]) + "。"
+    if unknown:
+        summary += f"另有 {unknown} 项状态待核实。"
+    if not complete:
+        summary += "来源或批次证据不完整。"
+    return {
+        "state": "ready" if complete and not unknown else "partial",
+        "summary": summary,
+        "open": len(tasks),
+        "closed": closed,
+        "unknown": unknown,
+        "tasks": tasks,
+    }
 
 
 class WarningExplain(Action):
@@ -438,18 +568,65 @@ class WarningExplain(Action):
         record = self._warnings.get(params.warning_id)
         if record is None and hasattr(self._store, "load_warning"):
             record = await self._store.load_warning(params.warning_id)
+        try:
+            async with asyncio.timeout(4):
+                evidence = await _lineage(self._datasets, warning=params.warning_id)
+        except Exception:
+            evidence = {"lineage": {"state": "unavailable", "summary": "数据回执暂不可查。", "items": [], "links": [], "batches": []}}
+        check = any(term in ctx.utterance for term in ("任务", "未结", "未完成", "待办"))
         if record is None:
+            if (replay := _archive_answer(evidence)) and replay.data.get("warning_id") == params.warning_id:
+                if check:
+                    count = len(replay.data["task_unit_ids"])
+                    verified = _verified_batches(evidence["lineage"])
+                    replay.data["duty_check"] = {
+                        "state": "replay" if verified else "partial",
+                        "summary": f"这份草稿有 {count} 个推演任务，尚未发布，不计入现场未结任务。"
+                        + ("" if verified else "部分处理批次无法核实。"),
+                    }
+                    return ActionResult(data=replay.data, summary=replay.summary + "\n" + replay.data["duty_check"]["summary"])
+                return replay
+            if evidence.get("lineage", {}).get("state") == "unavailable":
+                return ActionResult(
+                    data={**evidence, "warning_id": params.warning_id, "found": False},
+                    summary="未查到在案预警，历史回放台账暂不可查，请稍后重试。",
+                )
             return ActionResult(data={"warning_id": params.warning_id, "found": False, "note": "未查到该预警，请核对编号"})
         dumped = record.model_dump(mode="json")
         chain = None
         trace_id = str(dumped.get("trace_id") or "")
         if trace_id:
             chain = await _lookup_chain(self._store, trace_id, event_id=dumped.get("event_id"))
+        if chain and (
+            chain.get("trace_id") != trace_id
+            or chain.get("event_id") != dumped.get("event_id")
+            or chain.get("warning_id") not in (None, params.warning_id)
+        ):
+            chain = None
+        links = evidence.get("lineage", {}).get("links") or []
+        if links and (
+            len(links) != 1
+            or links[0].get("trace_id") != trace_id
+            or links[0].get("event_id") != dumped.get("event_id")
+            or links[0].get("warning_id") != params.warning_id
+        ):
+            evidence = {
+                "lineage": {
+                    "state": "unavailable",
+                    "summary": "预警与事件关联不一致，未采用这份回执。",
+                    "items": [],
+                    "links": [],
+                    "batches": [],
+                }
+            }
         scope = chain_source(chain)
         if hasattr(self._store, "warning_sources"):
             scope = (await self._store.warning_sources([record])).get(params.warning_id, "unverified")
-        evidence = await _lineage(self._datasets, warning=params.warning_id)
         facts = f"{_SCOPE_LABEL[scope]} · {narrate_warning(dumped, chain)}" + _receipt_text(evidence)
+        if check:
+            verification = await _check_tasks(self._store, params.warning_id, chain, evidence, scope)
+            evidence["duty_check"] = verification
+            facts += "\n" + verification["summary"]
         regions = dumped.get("region_codes") or []
         return ActionResult(
             # hazard_type 带出来：会话级灾种承接要从这一轮实际涉及的对象取
@@ -460,7 +637,7 @@ class WarningExplain(Action):
                 **_duty_brief(_SCOPE_LABEL[scope], chain, evidence, dumped),
                 "trace_id": trace_id,
                 "event_id": dumped.get("event_id"),
-                "task_unit_ids": (chain or {}).get("task_units") or [],
+                "task_unit_ids": (chain or {}).get("task_units") or (chain or {}).get("task_unit_ids") or [],
                 "scope": scope,
                 "found": True,
                 "hazard_type": str(dumped.get("hazard_type") or ""),
@@ -625,6 +802,8 @@ class ChainExplain(Action):
                 data={"trace_id": wanted, "found": False, "note": "该标识匹配多条记录，请同时指定链路和事件编号。", **evidence},
             )
         if chain is None and links and links[0]["source_scope"] == "replay":
+            if replay := _archive_answer(evidence):
+                return replay
             chain = links[0]
         if chain is None:
             if evidence.get("lineage", {}).get("state") == "unavailable":
@@ -739,7 +918,12 @@ class TaskGet(Action):
             dumped["scope"] = pairs[0][1]
         elif dumped:
             await _attach_scope(self._store, [dumped])
-        evidence = await _lineage(self._datasets, task=params.task_unit_id) if dumped else {}
+        evidence = await _lineage(self._datasets, task=params.task_unit_id)
+        if dumped is None:
+            if replay := _archive_answer(evidence, task=params.task_unit_id):
+                return replay
+            if evidence.get("lineage", {}).get("state") == "unavailable":
+                return ActionResult(data=evidence, summary="未查到在案任务，历史回放台账暂不可查，请稍后重试。")
         return ActionResult(
             data={"task": dumped, **evidence},
             summary="未找到该任务单元" if dumped is None else str(dumped.get("objective", "")) + _receipt_text(evidence),

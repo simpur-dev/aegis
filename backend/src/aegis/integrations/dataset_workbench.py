@@ -15,6 +15,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 from aegis.connectors.trace import HISTORY_LIMIT, RoundDetail
+from aegis.integrations import archive_replay
 from aegis.integrations.dataset_catalog import (
     ROOT,
     Asset,
@@ -76,6 +77,7 @@ class DatasetWorkbench:
         self.unavailable = "内存模式：处理任务需要 PostgreSQL"
         self._memory_receipts: deque[dict[str, Any]] = deque(maxlen=300)
         self.replay: Callable[..., Awaitable[dict[str, Any]]] | None = None
+        self.replay_report: Callable[..., Awaitable[dict[str, Any]]] | None = None
 
     @property
     def configured(self) -> bool:
@@ -199,7 +201,9 @@ class DatasetWorkbench:
                 dataset_id,
                 self.research,
             )
+            events = await archive_replay.candidates(conn) if dataset_id == "nasa-glc" else []
         return {
+            "archive_events": events,
             "jobs": [dict(row) for row in jobs[:limit]],
             "versions": [dict(row) for row in versions],
             "next_before": jobs[limit - 1]["created_at"] if len(jobs) > limit else None,
@@ -214,6 +218,10 @@ class DatasetWorkbench:
         self, dataset_id: str, operation: str, version: str, *, requested_by: str, key: UUID, options: dict[str, Any]
     ) -> dict[str, Any]:
         asset = self.asset(dataset_id)
+        if operation == "replay":
+            expected = {"record_id"} if dataset_id == "nasa-glc" else {"from_at", "to_at", "region_code"}
+            if set(options) != expected:
+                raise DatasetError("事件回放需选择档案编号，降水回放需提供区域和时间窗")
         if operation == "clean":
             selection = CleanSelection.model_validate(options)
             selected_originals(asset, selection)
@@ -268,6 +276,12 @@ class DatasetWorkbench:
                 current = await conn.fetchval("SELECT version FROM dataset_active WHERE dataset_id=$1", dataset_id)
                 if not current or current != version:
                     raise DatasetError("请先导入该数据版本")
+                if (
+                    dataset_id == "nasa-glc"
+                    and operation == "replay"
+                    and options["record_id"] not in {e["record_id"] for e in await archive_replay.candidates(conn)}
+                ):
+                    raise DatasetError("仅可选择已核验的西藏子集事件")
             if operation == "import" and version != asset.version:
                 found = await conn.fetchval("SELECT version FROM dataset_versions WHERE dataset_id=$1 AND version=$2", dataset_id, version)
                 if not found:
@@ -541,6 +555,10 @@ class DatasetWorkbench:
             raise JobConflict("索引生成期间当前数据版本已变化")
 
     async def _replay(self, job: dict[str, Any], emit: Callable[[Step], None]) -> dict[str, Any]:
+        if job["dataset_id"] == "nasa-glc":
+            if self.replay_report is None:
+                raise WorkbenchUnavailable("历史事件回放入口未装配")
+            return await archive_replay.replay_event(self._store, self.root, job, emit, self.replay_report)
         if self.replay is None:
             raise WorkbenchUnavailable("历史回放入口未装配")
         dataset, version = job["dataset_id"], job["input_version"]
@@ -813,6 +831,29 @@ class DatasetWorkbench:
                 except Exception:
                     log.warning("遥测批次快照保存失败，将重试", exc_info=True)
             await asyncio.sleep(2)
+
+    async def save_drill(self, detail: RoundDetail) -> bool:
+        """Write once. Never retry a whole drill after its warnings have already been committed."""
+        if not self.ready:
+            return False
+        # The operational chain is buffered, but the drill batch is inserted
+        # directly. Ask the same writer to catch up before returning the IDs.
+        try:
+            await self._store.flush(timeout_ms=750)
+        except Exception:
+            log.warning("演练链路仍在等待后台写入，继续单独保存批次", exc_info=True)
+        try:
+            async with self._store.acquire() as conn:
+                await conn.execute(
+                    "INSERT INTO dataset_telemetry_rounds(id,started_at,detail) VALUES($1,$2,$3)",
+                    detail.id,
+                    datetime.fromisoformat(detail.started_at),
+                    detail.model_dump(mode="json"),
+                )
+            return True
+        except Exception:
+            log.warning("演练已执行，但原始批次未保存", exc_info=True)
+            return False
 
     async def telemetry_history(self, limit: int, *, batch_id: str | None = None) -> list[RoundDetail]:
         if not self.ready:

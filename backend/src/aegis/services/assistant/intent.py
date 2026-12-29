@@ -15,7 +15,7 @@ import asyncio
 import math
 import re
 from collections.abc import Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -232,6 +232,9 @@ class Intent:
     rejected: str | None = None
     #: “上报流程是什么”等工具用法问题只显示操作说明，不能进入业务动作执行。
     guidance: str = ""
+    # Only a reference to the immediately preceding warning list in this turn.
+    warning_position: int | None = None
+    evidence_requested: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -365,6 +368,15 @@ def resolve_followup(
         return text, ""
     if _PROPOSAL_CONTROL_RE.search(text) or _NEGATED_RE.search(text):
         return text, ""
+    if (
+        re.match(r"^(?:请|帮我)?(?:查询?|解释|查看)?(?:这条|该|这则|它的)(?:预警|告警)", text)
+        and re.search("为什么触发|未完成|未结任务|哪批数据|数据依据", text)
+        and not out_of_scope_action(text)
+    ):
+        warnings = (related or {}).get("warning", ()) if refs else ()
+        if len(warnings) != 1 or not warnings[0]:
+            return text, "请指定一条预警的编号，或先查看单条预警。"
+        return f"解释预警 {warnings[0]}", ""
     if proposal_id and re.search(r"(?:动作|提案|上次|刚才|这条|这个|它).*(?:状态|进度|结果|怎么样|执行|成功|通过)", text):
         return f"动作状态 {proposal_id}", ""
     if any(keyword in text for keyword in _PLAN_KEYWORDS):
@@ -476,12 +488,17 @@ class IntentClassifier:
         )
 
     def read_steps(self, text: str, *, region_code: str | None = None, hazard_hint: str | None = None) -> list[tuple[str, Intent]]:
-        """Recognize independent read clauses before classifying a whole turn.
+        """Recognize independent reads and explicit references to the preceding list.
 
         A blocked or unrecognized clause stays visible. Never send fragments to
         a model, inherit another clause's arguments, or propose a write here.
         """
-        parts = [s.strip() for s in _CLAUSE.split(text) if s.strip()]
+        without_links = re.sub(
+            r"[，,。；;\s]*(?:并且|并|再|然后)?(?:分别)?(?:打开|查看|给出)(?:各自|每条|它们|对应|各条)(?:的)?(?:数据)?依据[。？！?]*$",
+            "",
+            text,
+        )
+        parts = [s.strip() for s in _CLAUSE.split(without_links) if s.strip()]
         if len(parts) < 2:
             return []
         guarded = bool(re.fullmatch(r"(?:请|帮我)?(?:只读|仅查询|只看|只查询|只查|不执行)", parts[0]))
@@ -493,7 +510,7 @@ class IntentClassifier:
             return []
         if len(parts) > _MAX_QUERY_STEPS:
             return [(text, Intent(action=None, note=f"一次最多并列查询 {_MAX_QUERY_STEPS} 项，请分批查询。"))]
-        steps = []
+        steps: list[tuple[str, Intent]] = []
         for clause in parts:
             if (
                 _NEGATED_RE.search(clause)
@@ -501,6 +518,23 @@ class IntentClassifier:
                 or re.search(r"^(?:先)?(?:别|勿|不)(?:查|看|显示|列出)", clause)
             ):
                 intent = Intent(action=None, note="已跳过这项操作。")
+            elif (
+                steps
+                and steps[-1][1].action in ("warning.list", "warning.pending")
+                and (
+                    ref := re.fullmatch(
+                        rf"(?:再|并)?(?:查询?|查看|解释|解读|看看|分析|列出)?\s*(?:第\s*({_NUMBER})\s*[条个]|它|这条|该)"
+                        r"(?:预警|告警)?(?:的|为什么触发|触发原因|数据依据|依据|哪些|还有|未完成|未结|任务|和|用的是哪批数据|[，,？?。及\s])*",
+                        clause,
+                    )
+                )
+            ):
+                ordinal = _count(ref.group(1)) if ref.group(1) else None
+                intent = (
+                    Intent(action=None, warning_position=ordinal if ordinal is not None else 0, note="需要从上一项预警列表确认编号。")
+                    if ordinal is None or ordinal > 0
+                    else Intent(action=None, note="请从第一条开始指定序号。")
+                )
             elif _ORDINAL_RE.search(clause) or re.search(r"如果|若有|有的话|根据上|它的|上述|对应的|其中的", clause):
                 intent = Intent(action=None, note="这一步需要先确定具体记录，请先核对上一项的编号再查询。")
             else:
@@ -508,6 +542,8 @@ class IntentClassifier:
                 action = self._registry.get(intent.action) if intent.action else None
                 if action and (action.spec.writes or action.spec.needs_confirm):
                     intent = Intent(action=None, note="组合查询仅支持读取。未发起操作，如需执行请单独提交。")
+                elif without_links != text and intent.action in ("warning.list", "warning.pending", "chain.list"):
+                    intent = replace(intent, evidence_requested=True)
                 elif not intent.action and intent.decided_by == "none":
                     intent = Intent(action=None, note="无法识别这项查询，请补充查询对象。")
             steps.append((clause, intent))

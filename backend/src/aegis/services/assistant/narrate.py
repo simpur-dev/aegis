@@ -252,6 +252,8 @@ def narrate_result(action: str, result: dict[str, Any]) -> str:
             return "没有查到记录（读视图为空）"
         return f"共 {result.get('count', len(items))} 条，前 {len(items)} 条：" + "\n" + "\n".join(_brief(item) for item in items)
     if action == "task.get":
+        if result.get("scope") == "replay" and result.get("published") is False and result.get("facts"):
+            return str(result["facts"])
         task = result.get("task")
         return "未找到该任务单元" if task is None else _brief(task)
     if action == "drill.start":

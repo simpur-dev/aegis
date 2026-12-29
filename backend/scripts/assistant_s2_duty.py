@@ -163,10 +163,123 @@ async def replay(client: httpx.AsyncClient, row: dict[str, Any]) -> dict[str, An
     }
 
 
+async def replay_archives(client: httpx.AsyncClient, out: Path, *, check_s3: bool = False) -> list[dict[str, Any]]:
+    """Reconcile isolated drafts by all four IDs. Never count these as a past issuance."""
+    from scripts.external_data.core import read_csv_rows
+    from scripts.external_data.nasa_glc import TIBET_EXCLUSIONS, _normalize_rows
+
+    path = f"{PREFIX}/nasa-glc"
+    source = ROOT / "data/external/nasa-glc/raw/glc_export_rows.tibet_admin_labeled.csv"
+    originals = read_csv_rows(source.read_bytes())
+    expected = {r["record_id"]: r for r in _normalize_rows([r for r in originals if r["event_id"] not in TIBET_EXCLUSIONS])}
+    events = (await client.get(path)).raise_for_status().json()["archive_events"]
+    assert len(events) == len(expected) >= 10 and {e["record_id"] for e in events} == set(expected)
+    checked = []
+    for event in events:
+        key, version = event["record_id"], event["version"]
+        spec = {
+            "operation": "replay",
+            "version": version,
+            "request_key": str(uuid5(NAMESPACE_URL, f"s2:archive/{version}/{key}")),
+            "replay": {"record_id": key},
+        }
+        entry = (await client.post(path + "/jobs", json=spec)).raise_for_status().json()
+        assert (await client.post(path + "/jobs", json=spec)).raise_for_status().json()["id"] == entry["id"]
+        for _ in range(240):
+            job = (await client.get(path + "/jobs/" + entry["id"])).raise_for_status().json()
+            if job["status"] in ("succeeded", "failed"):
+                break
+            await asyncio.sleep(0.15)
+        assert job["status"] == "succeeded", job["error"]
+        a, t = job["result"]["archive"], job["result"]["trace"]
+        original = expected[key]
+        assert a["record_id"] == key and a["event_date"] == original["event"]["date"]
+        assert originals[a["csv_record"] - 1]["event_id"] == original["source"]["event_id"]
+        assert a["hazard_type"] == original["hazard"]["type"] == t["risk"]["hazard_type"]
+        assert a["published"] is False and t["stage_notes"]["data.replay"] and t["ok"] and t["warning_id"]
+        assert t["task_units"] and t["task_units"] == [u["task_unit_id"] for u in a["tasks"]]
+        assert t["risk"]["risk_level"] == a["suggested_level"] and t["reference_cases"] == a["case_ids"]
+        assert [s["name"] for s in t["stages"]] == STAGES and all(s["ok"] for s in t["stages"])
+        assert "未投递" in t["stages"][-1]["note"]
+        assert [s["id"] for s in job["steps"]] == ["archive-source", "archive-interpret", "replay-chain"]
+        report = await inspect_chain(client, "warning_id", t["warning_id"])
+        link = report["links"][0]
+        assert report["state"] == "ready" and link["archive"]["published"] is False
+        assert link["archive"]["record_id"] == key and link["source_scope"] == "replay"
+        assert link["task_unit_ids"] == t["task_units"]
+        assert {b["batch_id"] for b in report["batches"] if b["dataset_id"] == "nasa-glc"} == {
+            entry["id"],
+            a["source_batch_id"],
+            a["import_batch_id"],
+        }
+        for b in report["batches"]:
+            stored = (await client.get(b["href"])).raise_for_status().json()
+            assert b["version"] == stored["result"]["version"] and b["dataset_id"] == stored["dataset_id"]
+            assert b["steps"] and [s["id"] for s in b["steps"]] == [s["id"] for s in stored["steps"]]
+        assert {item["stage"] for item in report["items"] if item["dataset_id"] == "nasa-glc"} == set(STAGES)
+        for r in report["items"]:
+            assert r["batch_status"] == "verified" and r["trace_id"] == t["trace_id"] and r["evidence"]["event_id"] == t["event_id"]
+            if r["dataset_id"] == "nasa-glc":
+                assert r["record_ids"] == [key] and r["version"] == version
+            else:
+                assert r["dataset_id"] == "knowledge-cases" and r["version"] == a["case_version"] and r["record_ids"][0] in a["case_ids"]
+            assert (
+                r["usage"]
+                == {"assess": "platform", "perceive": "platform", "plan": "answered", "execute": "linked", "feedback": "linked"}[r["stage"]]
+            )
+        for field, ident in [("event_id", t["event_id"]), ("trace_id", t["trace_id"]), *[("task_id", u) for u in t["task_units"]]]:
+            result = await inspect_chain(client, field, ident)
+            assert result["links"] == [link] and result["batches"] == report["batches"]
+            assert [r["id"] for r in result["items"]] == [r["id"] for r in report["items"]]
+        for action, prefix, ident in [
+            ("warning.explain", "解释预警", t["warning_id"]),
+            ("chain.explain", "链路追踪", t["trace_id"]),
+            ("task.get", "查看任务单元", t["task_units"][0]),
+        ]:
+            answer = await ask(client, prefix + " " + ident, action)
+            assert answer["scope"] == "replay" and answer["found"] and answer["published"] is False
+            assert answer["lineage"]["batches"] == report["batches"] and key in answer["brief"] and "未发布" in answer["brief"]
+            assert answer["warning_id"] == t["warning_id"] and answer["event_id"] == t["event_id"]
+        if check_s3:
+            message = f"预警 {t['warning_id']} 为什么触发，还有哪些任务未完成？用的是哪批数据？"
+            response = (await client.post("/api/v1/assistant/chat", json={"message": message, "progressive": True})).raise_for_status()
+            frames = [json.loads(line[5:]) for line in response.text.splitlines() if line.startswith("data:")]
+            assert frames[-1]["type"] == "done" and not any(f["type"] in ("error", "proposal") for f in frames)
+            assert [f["seq"] for f in frames] == list(range(1, len(frames) + 1))
+            [answer] = [f for f in frames if f["type"] == "result"]
+            assert answer["action"] == "warning.explain" and answer["duty_check"]["state"] == "replay"
+            assert "open" not in answer["duty_check"] and answer["published"] is False
+            assert answer["task_unit_ids"] == t["task_units"] and answer["warning_id"] == t["warning_id"]
+            assert answer["lineage"]["batches"] == report["batches"] and answer["lineage"]["links"] == [link]
+        checked.append(
+            {
+                "record_id": key,
+                "date": a["event_date"],
+                "hazard": a["hazard_type"],
+                "csv_record": a["csv_record"],
+                "warning_id": t["warning_id"],
+                "trace_id": t["trace_id"],
+                "event_id": t["event_id"],
+                "tasks": t["task_units"],
+                "job": entry["id"],
+                "batches": report["batches"],
+                "usage": dict(Counter(r["usage"] for r in report["items"])),
+            }
+        )
+    for field in ("job", "warning_id", "trace_id", "event_id"):
+        assert len({x[field] for x in checked}) == len(checked)
+    (out / "archive-drafts.json").write_text(json.dumps(checked, indent=2, ensure_ascii=False), encoding="utf-8")
+    return checked
+
+
 async def check(ctn: Any, client: httpx.AsyncClient, out: Path) -> None:
     pool = ctn.bundle.durability
     counts = """SELECT (SELECT count(*) FROM warnings) AS warnings,(SELECT count(*) FROM chain_runs) AS chains,
-              (SELECT count(*) FROM standardized_task_units) AS tasks"""
+              (SELECT count(*) FROM standardized_task_units) AS tasks,
+              (SELECT count(*) FROM workflow_instances) AS workflows,
+              (SELECT count(*) FROM warning_receipts) AS deliveries,
+              (SELECT count(*) FROM handling_tasks) AS handling,
+              (SELECT count(*) FROM assistant_alerts) AS alerts"""
     async with pool.acquire() as conn:
         extensions = {
             r["extname"]: r["extversion"]
@@ -241,6 +354,7 @@ async def check(ctn: Any, client: httpx.AsyncClient, out: Path) -> None:
     print("Historical checks", dict(checked), flush=True)
     (out / "duty-gaps.json").write_text(json.dumps(gaps, indent=2, ensure_ascii=False), encoding="utf-8")
     replays = [await replay(client, dict(row)) for row in records]
+    drafts = await replay_archives(client, out)
     assert len({r["batch_id"] for r in replays}) == len({r["trace_id"] for r in replays}) == 10
     async with pool.acquire() as conn:
         after = dict(await conn.fetchrow(counts))
@@ -254,6 +368,8 @@ async def check(ctn: Any, client: httpx.AsyncClient, out: Path) -> None:
         "previous_replays": len(existing),
         "tools": dict(checked),
         "verified_replays": len(replays),
+        "verified_unpublished_drafts": len(drafts),
+        "draft_task_links": sum(len(row["tasks"]) for row in drafts),
         "records_by_dataset": dict(Counter(r["dataset_id"] for r in replays)),
         "new_warning_ids": sum(r["warning_generated"] for r in replays),
         "zero_values": sum(r["mm"] == 0 for r in replays),
@@ -263,7 +379,30 @@ async def check(ctn: Any, client: httpx.AsyncClient, out: Path) -> None:
     print(json.dumps(summary), flush=True)
 
 
-async def main(out: Path) -> None:
+async def verify_s3_archives(ctn: Any, client: httpx.AsyncClient, out: Path) -> None:
+    """Bootstrap only public offline cases in a new, empty test DB. No production clone required."""
+
+    async def process(dataset: str, operation: str, version: str) -> str:
+        path = f"{PREFIX}/{dataset}/jobs"
+        spec = {"operation": operation, "version": version, "request_key": str(uuid5(NAMESPACE_URL, f"s3:{dataset}/{operation}/{version}"))}
+        job = (await client.post(path, json=spec)).raise_for_status().json()
+        for _ in range(400):
+            job = (await client.get(path + "/" + job["id"])).raise_for_status().json()
+            if job["status"] == "succeeded":
+                return str(job["result"]["version"])
+            if job["status"] == "failed":
+                raise RuntimeError(job["error"])
+            await asyncio.sleep(0.15)
+        raise TimeoutError(f"{dataset} {operation}")
+
+    await process("knowledge-cases", "import", ctn.datasets.asset("knowledge-cases").version)
+    cleaned = await process("nasa-glc", "clean", ctn.datasets.asset("nasa-glc").version)
+    await process("nasa-glc", "import", cleaned)
+    verified = await replay_archives(client, out, check_s3=True)
+    print(f"S3 archive drafts {len(verified)}, tasks {sum(len(r['tasks']) for r in verified)}, no dispatch")
+
+
+async def main(out: Path, *, s3: bool = False) -> None:
     dsn = setup(out)
     from aegis.config import Settings
 
@@ -279,7 +418,7 @@ async def main(out: Path) -> None:
         agent_runtime="real",
         simulator_enabled=False,
         operator_key_auth_enabled=True,
-        pg_apply_migrations_on_start=False,
+        pg_apply_migrations_on_start=s3,
         delivery_mode="mock",
         retrieval_enabled=False,
     )
@@ -305,7 +444,10 @@ async def main(out: Path) -> None:
             transport = httpx.ASGITransport(app=create_app(config, container=ctn))
             headers = {"X-Aegis-Operator": ACTOR, "X-Aegis-Operator-Key": issued.plaintext}
             async with httpx.AsyncClient(transport=transport, base_url="http://local", headers=headers, trust_env=False) as client:
-                await check(ctn, client, out)
+                if s3:
+                    await verify_s3_archives(ctn, client, out)
+                else:
+                    await check(ctn, client, out)
         finally:
             await ctn.operator_auth.revoke_key(ACTOR, issued.key.key_id)
     finally:
@@ -313,6 +455,9 @@ async def main(out: Path) -> None:
 
 
 if __name__ == "__main__":
+    sys.path.insert(0, str(ROOT / "backend"))
     parser = argparse.ArgumentParser()
     parser.add_argument("--out", type=Path, required=True)
-    asyncio.run(main(parser.parse_args().out.resolve()))
+    parser.add_argument("--s3-archives", action="store_true", help="Only bootstrap NASA GLC and knowledge cases in a fresh test database")
+    args = parser.parse_args()
+    asyncio.run(main(args.out.resolve(), s3=args.s3_archives))

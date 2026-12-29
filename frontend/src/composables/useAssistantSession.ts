@@ -193,8 +193,23 @@ async function send(): Promise<void> {
     let ended = false
     let failed = false
     let replied = false
+    let turn: string | undefined
+    let sequence = 0
     for await (const frame of assistantApi.chat({ ...request, idempotency_key: attempt.key }, { signal: controller.signal })) {
       if (inflight !== controller) return
+      if (ended) break
+      if (turn || frame.turn_id !== undefined || frame.seq !== undefined) {
+        if (!turn && frame.type === 'meta' && !recorded) turn = frame.turn_id
+        if (turn && frame.turn_id && frame.turn_id !== turn) continue
+        const seq = frame.seq
+        if (typeof seq === 'number' && seq > 0 && seq <= sequence) continue
+        if (!turn || frame.turn_id !== turn || seq !== sequence + 1 ||
+          (frame.step_id && frame.step_id !== turn + ':' + ('step_index' in frame ? frame.step_index ?? 1 : 1))) {
+          streamError.value = '回复步骤不完整，请重新查询。'
+          return
+        }
+        sequence = seq
+      }
       // 核对回复归属后再替换待重试的记录。一次 POST 只对应一个问题。
       if (frame.type === 'meta') {
         if (!belongsToSeat(frame)) {

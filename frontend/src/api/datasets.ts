@@ -70,6 +70,34 @@ export interface Step {
   kept?: number | null
   rejected?: number | null
 }
+export interface ArchiveEvent {
+  record_id: string
+  event_date: string
+  hazard_type: 'landslide' | 'debris_flow'
+}
+export interface ArchiveReceipt extends ArchiveEvent {
+  published: false
+  case_ids: string[]
+  suggested_level: number
+  notice: string
+  tasks: {task_unit_id: string; objective: string}[]
+}
+export interface LineageReport {
+  items: Usage[]
+  state?: string
+  truncated?: boolean
+  links?: {
+    trace_id: string
+    event_id: string
+    warning_id?: string
+    source_scope: string
+    task_unit_ids: string[]
+    archive?: ArchiveReceipt
+    recorded_triggers?: {rule_id: string; observed_at: string}[]
+    workflow_receipt?: {instance_id: string; status: string; version: number}
+  }[]
+  batches?: {dataset_id: string; version: string; operation: Operation | 'ingest'; batch_id: string}[]
+}
 export interface Batch {
   id: string
   operation: Operation
@@ -80,8 +108,8 @@ export interface Batch {
   finished_at?: string
   error?: string
   steps?: Step[]
-  result?: { version: string; rows?: number; trace?: { trace_id: string } }
-  parameters?: { years?: number[]; region_code?: string }
+  result?: { version: string; rows?: number; trace?: { trace_id: string; warning_id?: string }; archive?: ArchiveReceipt }
+  parameters?: { years?: number[]; region_code?: string; record_id?: string }
 }
 export interface ToolParameters {
   version: string
@@ -111,6 +139,7 @@ export interface ToolStep {
   purpose: string
 }
 export interface Detail {
+  archive_events?: (ArchiveEvent & {version: string})[]
   jobs: Batch[]
   versions: { version: string; created_by: string; rows_count: number }[]
   next_before?: string
@@ -134,6 +163,9 @@ export interface Detail {
   } | null
 }
 export interface Usage {
+  relation?: 'direct' | 'chain'
+  usage?: string
+  batch_status?: string
   id?: number
   dataset_id: string
   batch_id?: string
@@ -149,7 +181,7 @@ const datasetPath = (id: string) => '/' + encodeURIComponent(id)
 export const datasetApi = {
   catalog: async (signal?: AbortSignal) => (await http.get<Catalog>('', { signal })).data,
   lineage: async (params: { trace_id?: string; warning_id?: string; task_id?: string }, signal?: AbortSignal) =>
-    (await http.get<{ items: Usage[] }>('/lineage', { params, signal })).data,
+    (await http.get<LineageReport>('/lineage', { params: { ...params, limit: 50 }, signal })).data,
   detail: async (id: string, signal?: AbortSignal, before?: string, version?: string) =>
     (await http.get<Detail>(datasetPath(id), { signal, params: { before, version } })).data,
   runTool: async (id: string, parameters: ToolParameters, signal: AbortSignal) =>

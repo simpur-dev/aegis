@@ -67,6 +67,7 @@ const displayTurns = computed(() => turns.value.map(turn => {
   })
   const process = turn.frames.filter(frame => quiet.has(frame))
   const results = turn.frames.filter((frame): frame is ResultFrame => frame.type === 'result')
+    .sort((a, b) => (a.step_index ?? 0) - (b.step_index ?? 0))
   // 缺参的步骤可能没有结果。不能拿唯一成功的结果覆盖整轮答复和失败原因。
   const compound = results.length > 1 || turn.frames.some(frame =>
     (frame.type === 'intent' || frame.type === 'result') && (frame.step_count ?? 0) > 1 ||
@@ -77,7 +78,8 @@ const displayTurns = computed(() => turns.value.map(turn => {
 
 function resultCaption(result: ResultFrame, index: number): string {
   const action = capabilities.value?.actions.find(spec => spec.action === result.action)
-  return `第 ${result.step_index ?? index + 1} 项 · ${action?.title || result.action}`
+  const dependency = result.depends_on ? ` · 来自第 ${result.depends_on} 项` : ''
+  return `第 ${result.step_index ?? index + 1} 项 · ${action?.title || result.action}${dependency}`
 }
 
 function conciseAnswer(result: ResultFrame | undefined, fallback: string): string {
@@ -172,7 +174,7 @@ watch(selectedWarning, (warningId) => {
 })
 // 只有明确查询成功才联动处置空间，不因选中示例、轮询或切换面板而切走当前任务。
 watch(() => frames.value.at(-1), (frame) => {
-  if (frame?.type !== 'result' || frame.found !== true || typeof frame.warning_id !== 'string' ||
+  if (frame?.type !== 'result' || frame.scope === 'replay' || frame.found !== true || typeof frame.warning_id !== 'string' ||
     (frame.action !== 'warning.explain' && frame.action !== 'chain.explain')) return
   handlingWarning.value = frame.warning_id
   selectWarning(frame.warning_id)
@@ -301,7 +303,7 @@ const frameLabels = {
 const progressText = computed(() => {
   const frame = turns.value.at(-1)?.frames.at(-1)
   if (pendingText.value || frame === undefined || frame.type === 'done' || frame.type === 'meta') return '正在理解问题'
-  if (frame.type === 'status') return frame.step_count ? `第 ${frame.step_index}/${frame.step_count} 项 · ${frame.text}` : frame.text
+  if (frame.type === 'status') return frame.step_count && frame.step_index ? `第 ${frame.step_index}/${frame.step_count} 项 · ${frame.text}` : frame.text
   return frameLabels[frame.type]
 })
 

@@ -77,7 +77,7 @@ def unavailable(run_id: str, reason: str) -> dict:
     }
 
 
-def _recorded_sources(result: dict) -> list[tuple[str, str, dict]]:
+def recorded_sources(result: dict) -> list[tuple[str, str, dict]]:
     """Read consumed files from the agents' own receipts, never from region or hazard labels."""
     data = result.get("data_result") or {}
     processed = data.get("processed_data") or {}
@@ -121,7 +121,7 @@ def build_receipt(run_id: str, result: dict, pinned: str) -> dict:
             registered_at=registry["registered_at"],
             outputs=[{"agent": k.removesuffix("_result") + "_agent", "sha256": v} for k, v in outputs.items()],
         )
-        for agent, tool, item in _recorded_sources(result):
+        for agent, tool, item in recorded_sources(result):
             match = _resolve_ref(registry, item)
             if not match or (agent == "research_agent" and study.get("version") != version):
                 missing += 1

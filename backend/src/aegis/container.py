@@ -12,6 +12,7 @@ import secrets
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
+from time import perf_counter
 from typing import TYPE_CHECKING, Any
 
 from aegis.agents.agentkit import AgentKit
@@ -29,12 +30,12 @@ from aegis.connectors.mqtt import MqttSource
 from aegis.connectors.precip_daily import PrecipDailySource
 from aegis.connectors.precip_hourly import PrecipHourlySource
 from aegis.connectors.simulator import HazardScenarioSimulator
-from aegis.connectors.trace import AnalyticsReceipt, Issue, Sample, Stage
+from aegis.connectors.trace import AnalyticsReceipt, Issue, RoundDetail, Sample, Stage, reading_sample
 from aegis.connectors.weather_api import WeatherApiSource
 from aegis.contracts import ContractRegistry
 from aegis.domain.chain import ChainResult
 from aegis.domain.enums import Channel
-from aegis.domain.messages import AgentMessage, TelemetryReading, new_trace_id, parse_iso, utc_now
+from aegis.domain.messages import AgentMessage, TelemetryReading, new_trace_id, now_iso, parse_iso, utc_now
 from aegis.domain.provenance import is_field_observation_source
 from aegis.integrations import (
     AnalyticsRecorder,
@@ -72,7 +73,7 @@ from aegis.observability.tracer import Tracer
 from aegis.pipeline.assess_input import AssessEvidenceBuilder
 from aegis.pipeline.evidence_export import EvidenceExporter
 from aegis.pipeline.publisher import WarningPublisher
-from aegis.pipeline.report_intake import ReportIntake
+from aegis.pipeline.report_intake import ReportIntake, report_signal
 from aegis.pipeline.stages import HazardStages
 from aegis.pipeline.workflow_chain import ChainStations, WorkflowChain
 from aegis.services.alerting import AlertService
@@ -123,7 +124,7 @@ from aegis.services.assistant.actions.workflow_control import (
     WorkflowStart,
 )
 from aegis.services.collab.tasks import CollabService
-from aegis.services.interpret.semantic_parser import DisasterTextParser
+from aegis.services.interpret.semantic_parser import DisasterTextParser, ParsedDisaster
 from aegis.services.llm.llm_gateway import LlmGateway, build_gateway_if_configured
 from aegis.services.memory.label_flywheel import LabelFlywheel
 from aegis.services.memory.memory import MemoryService
@@ -148,6 +149,7 @@ from aegis.storage.store import (
 )
 from aegis.workflow.drafts import DraftService, LineageLocks
 from aegis.workflow.engine import WorkflowEngine
+from aegis.workflow.nodes import WorkflowServices
 from aegis.workflow.outbound import OutboundCaller, OutboundPolicy
 from aegis.workflow.publishing import PublishingService
 from aegis.workflow.services_bridge import build_workflow_services
@@ -623,6 +625,7 @@ class PlatformContainer:
         if self.simulator is None:
             raise RuntimeError("模拟器未启用")
         simulator = HazardScenarioSimulator(scenario=scenario, seed=42)
+        batch_id, started = new_trace_id(), perf_counter()
         end_at = utc_now()
         interval = timedelta(seconds=self.settings.simulator_interval_seconds)
         grouped: dict[str, list[TelemetryReading]] = {}
@@ -634,8 +637,66 @@ class PlatformContainer:
             rounds.append(IngestReport(readings=len(readings), sources_ok=["drill_one_shot"]))
             for reading in readings:
                 grouped.setdefault(reading.region_code, []).append(reading)
-        results = await self.chain.process_many(grouped, intake="drill")
+        collected = perf_counter()
+        results = await self.chain.process_many(grouped, intake="drill", batch_id=batch_id)
+        finished = perf_counter()
+        # The drill bypasses the telemetry connector. Preserve its actual, bounded
+        # generator output and the IDs returned by each region, never a later re-simulation.
+        samples = [reading_sample(reading) for group in grouped.values() for reading in group]
+        outcomes: list[Sample] = [
+            {
+                "region_code": region,
+                "trace_id": result.trace_id,
+                "event_id": result.event_id,
+                "warning_id": result.warning.warning_id if result.warning else None,
+                "ok": result.ok,
+            }
+            if isinstance(result, ChainResult)
+            else {"region_code": region, "ok": False}
+            for region, result in zip(grouped, results, strict=True)
+        ]
+        failed = sum(not row["ok"] for row in outcomes)
+        stage = Stage(
+            key="drill_chain",
+            status="empty" if not outcomes else "ok" if not failed else "failed" if failed == len(outcomes) else "partial",
+            duration_ms=round((finished - collected) * 1000, 2),
+            inputs={"readings": len(samples)},
+            results={"regions": len(grouped), "failed": failed},
+            result_samples=outcomes,
+        )
+        detail = RoundDetail(
+            id=batch_id,
+            trace_id=batch_id,
+            started_at=now_iso(end_at),
+            duration_ms=round((finished - started) * 1000, 2),
+            status=stage.status,
+            sources=1,
+            readings=len(samples),
+            published=0,
+            source_details=[],
+            stages=[
+                Stage(
+                    key="collect",
+                    status="ok" if samples else "empty",
+                    duration_ms=round((collected - started) * 1000, 2),
+                    inputs={
+                        "source": "drill_one_shot",
+                        "scenario": scenario,
+                        "ticks": ticks,
+                        "region_code": region_code,
+                        "interval_seconds": interval.total_seconds(),
+                        "seed": 42,
+                    },
+                    results={"readings": len(samples)},
+                    result_samples=samples,
+                ),
+                stage,
+            ],
+        )
+        persisted = await self.datasets.save_drill(detail)
         return {
+            "batch_id": batch_id,
+            "batch_persisted": persisted,
             "ingest": IngestReport(readings=sum(row.readings for row in rounds), sources_ok=["drill_one_shot"]).as_dict(),
             "rounds": [row.as_dict() for row in rounds],
             "regions": len(grouped),
@@ -1062,6 +1123,14 @@ def create_container(
     # 演练与报表脚本、总线订阅）要的只是这个形状；改的是"段的先后由谁决定"。
     chain = WorkflowChain(stages, workflow, stations=stations, on_result=on_result)
 
+    async def historical_chain() -> WorkflowChain:
+        # Keep replay instances, node states and mutable boards out of the operational
+        # workflow repository. Only the pinned five-stage template is installed.
+        isolated = ChainStations(stages)
+        engine = WorkflowEngine(services=WorkflowServices(run_chain_stage=isolated), tracer=tracer, settings=cfg)
+        await register_standard_chain_template(engine, agent_txn_ms=int(cfg.sla_agent_txn_ms))
+        return WorkflowChain(stages, engine, stations=isolated)
+
     async def replay_dataset(rows: list[dict[str, Any]], dataset: str, version: str, batch_id: str, region: str) -> dict[str, Any]:
         readings = [
             TelemetryReading(
@@ -1076,7 +1145,8 @@ def create_container(
             )
             for row in rows
         ]
-        trace = await chain.process(
+        replay_chain = await historical_chain()
+        trace = await replay_chain.process(
             readings,
             trace_id=new_trace_id(),
             region_code=region,
@@ -1087,6 +1157,27 @@ def create_container(
         )
         return trace.as_dict()
 
+    async def replay_report(parsed: ParsedDisaster, refs: list[dict[str, Any]], archive: dict[str, Any]) -> dict[str, Any]:
+        region = archive["region_code"]
+        hits, verdict = report_signal(parsed, region=region, reporter=archive["record_id"], location=None)
+        if verdict is None or not hits:
+            raise ValueError("缺少事件推演依据")
+        hits[0].evidence_refs.extend([f"date={archive['event_date']}", *[f"case={key}" for key in archive["case_ids"]]])
+        verdict.data_provenance = verdict.data_provenance.model_copy(
+            update={
+                "data_kind": "derived",
+                "sources": [archive["record_id"], *archive["case_ids"]],
+                "disclaimer": archive["notice"],
+            }
+        )
+        replay_chain = await historical_chain()
+        trace = await replay_chain.process(
+            [], trace_id=new_trace_id(), region_code=region, intake="replay", preset_hits=hits, preset_verdict=verdict, data_inputs=refs
+        )
+        archive["tasks"] = [{"task_unit_id": u.task_unit_id, "objective": u.objective[:300]} for u in trace.task_units]
+        return trace.as_dict()
+
+    datasets.replay_report = replay_report
     datasets.replay = replay_dataset
     lineage_locks = LineageLocks()
     drafts = DraftService(workflow.repository, persistence=workflow_persistence, locks=lineage_locks)

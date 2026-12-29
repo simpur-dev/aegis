@@ -378,7 +378,7 @@ class HazardStages:
         intake: str = "telemetry",
     ) -> StageResult:
         """命中（规则 ⊕ 智能体扫描 ⊕ 智能体事件）写进 `result.hits`，返回感知段的账。"""
-        reported = intake == "report"
+        reported = intake == "report" or (intake == "replay" and preset_hits is not None)
         before = len(result.degradations)
         async with instrumentation.span("stage_perceive_ms", trace_id=trace) as span:
             with self._tracer.span("stage_perceive_ms", trace_id=trace) as sp:
@@ -429,7 +429,8 @@ class HazardStages:
         merged = list(local_hits)
         seen = {h.rule_id for h in merged}
         # 事件腿与扫描腿合并在同一张去重表上：同一条规则/同一条聚集命中只算一次。
-        adopted = self._adopt_agent_hits(merged, seen, self._drain_agent_hits(region, trace), trace)
+        # A replay must never consume a pending event from a live agent.
+        adopted = 0 if intake == "replay" else self._adopt_agent_hits(merged, seen, self._drain_agent_hits(region, trace), trace)
         reply_hits = await self._request_agent_hits(readings, region, trace, result, local_hits=local_hits, intake=intake)
         adopted += self._adopt_agent_hits(merged, seen, reply_hits, trace)
         return self._cap_hits(merged, adopted, trace, result)
@@ -597,13 +598,28 @@ class HazardStages:
         )
         local = preset_verdict or self._risk_engine.assess(hits, region_code=region, provenance=provenance)
         fallback_note = "采用上报解析定级" if preset_verdict is not None else "采用规则定级"
+        if intake == "replay" and not readings and preset_verdict is not None:
+            # No measurements and no time window. This grade is a case-based
+            # platform suggestion, never a sensor or model assessment.
+            await self._record_data(
+                result,
+                "assess",
+                result.stage_notes.get("data.inputs", []),
+                None,
+                {
+                    "input": {"basis": "case_applicability", "region": region, "hits": [h.model_dump(mode="json") for h in hits]},
+                    "output": {"risk_level": int(preset_verdict.risk_level), "requires_review": True, "published": False},
+                },
+            )
+            return _AssessOutcome(preset_verdict, False)
         if not self._agent_ready(AgentType.ASSESS, "risk_assess", result, stage="研判"):
             return _AssessOutcome(local, False)
 
         # 证据只在智能体腿真的要派单时才构建：纯本地部署不该为一次不会发生的请求多查一遍库。
         evidence = None
         historical: list[dict[str, Any]] = []
-        if self._assess_evidence is not None:
+        # A date-only archive report has no observation window. Never use today's observations.
+        if self._assess_evidence is not None and not (intake == "replay" and not readings):
             try:
                 historical_time = max(parse_iso(r.observed_at) for r in readings) if intake == "replay" and readings else None
                 evidence = await self._assess_evidence.build(
@@ -891,12 +907,18 @@ class HazardStages:
     async def _plan(self, verdict: RiskVerdict, result: ChainResult, trace: str) -> list[StandardizedTaskUnit]:
         # 召回放在取本地剧本之前：无论最终由智能体还是本地剧本产出任务单元，
         # "参考过哪些历史案例"都是这条链路的证据，不该只在智能体在线时才存在。
-        references = await self._recall_cases(verdict, result)
+        archive_refs = result.stage_notes.get("data.inputs", []) if result.stage_notes.get("data.replay") else []
+        pinned = [ref["archive_case"] for ref in archive_refs if "archive_case" in ref]
+        if pinned:
+            references = pinned
+            result.reference_cases = [case["case_id"] for case in pinned]
+        else:
+            references = await self._recall_cases(verdict, result)
         local = self._task_parser.parse(verdict, event_id=result.event_id)
         if not self._agent_ready(AgentType.PLAN, "task_decompose", result, stage="决策"):
             return local
         # 检索块只在智能体在场时取：本地剧本不消费正文块，为它付一次 CPU 推理不值。
-        context = await self._retrieve_context(verdict, result)
+        context = [] if pinned else await self._retrieve_context(verdict, result)
         try:
             response = await self._gateway.dispatch(
                 AgentType.PLAN,
@@ -951,15 +973,19 @@ class HazardStages:
         await self._record_data(
             result,
             "plan",
-            [*task_citations, *case_refs],
+            archive_refs if pinned else [*task_citations, *case_refs],
             response,
             {
-                "input": {"retrieved_context": context, "reference_cases": references},
+                "input": {
+                    "retrieved_context": context,
+                    "reference_cases": references,
+                    **({"evidence_refs": verdict.as_payload()["evidence_refs"]} if pinned else {}),
+                },
                 "output": {"task_units": [unit.task_unit_id for unit in units], "citations": used},
             },
             cited=used,
         )
-        if citations or case_refs:
+        if not pinned and (citations or case_refs):
             result.stage_notes.setdefault("data.references", []).extend([*citations, *case_refs])
         return units or local
 
@@ -1279,7 +1305,8 @@ class HazardStages:
         if not update:
             return record
         adopted = record.model_copy(update=update)
-        result.degradations.append("预警文案取自执行智能体（送达记录仍由平台交付腿产生）")
+        if not result.stage_notes.get("data.replay"):
+            result.degradations.append("预警文案取自执行智能体（送达记录仍由平台交付腿产生）")
         return adopted
 
     @staticmethod
@@ -1314,7 +1341,9 @@ class HazardStages:
             True,
             sp.finished_ms or 0.0,
             # 归因结论要点进台账：`chain_runs.stages` 是事后唯一还能查到的地方
-            self._feedback_note(attribution, suggestion_ledger),
+            "历史推演已结束，未投递，无实际触达回执"
+            if result.stage_notes.get("data.replay")
+            else self._feedback_note(attribution, suggestion_ledger),
             model_info=result.stage_models.get("feedback"),
         )
 

@@ -208,7 +208,7 @@ class Asset:
             ["validate", "import"]
             + (["clean"] if self.raw_paths else [])
             + (["index"] if self.kind in {"event", "knowledge"} and not self.research_only else [])
-            + (["replay"] if self.kind in {"daily", "hourly"} else [])
+            + (["replay"] if self.kind in {"daily", "hourly"} or self.id == "nasa-glc" else [])
         )
 
 

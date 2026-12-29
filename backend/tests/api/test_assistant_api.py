@@ -117,6 +117,23 @@ async def test_independent_queries_stream_in_order(container: PlatformContainer,
             assert frames[-2]["completed_steps"] == frames[-2]["requested_steps"] == 2
             assert "1. " in frames[-2]["text"] and "\n2. " in frames[-2]["text"]
 
+        # The progressive client may get results in either order. Match its
+        # arguments against independent single turns, never just the names.
+        single_args = {}
+        for prompt, action in SINGLES:
+            frames = _frames((await client.post("/api/v1/assistant/chat", json={"message": prompt})).text)
+            single_args[action] = next(f["args"] for f in frames if f["type"] == "intent")
+        for (q, a), (r, b) in permutations(SINGLES, 2):
+            frames = _frames((await client.post("/api/v1/assistant/chat", json={"message": q + "，并" + r, "progressive": True})).text)
+            turn = frames[0]["turn_id"]
+            assert all(f["turn_id"] == turn and f["seq"] == seq for seq, f in enumerate(frames, 1))
+            assert frames[-2]["completed_steps"] == 2 and frames[-1]["type"] == "done"
+            for index, action in enumerate((a, b), 1):
+                parts = [f for f in frames if f.get("step_id") == f"{turn}:{index}"]
+                [intent] = [f for f in parts if f["type"] == "intent"]
+                [result] = [f for f in parts if f["type"] == "result"]
+                assert result["action"] == intent["action"] == action and intent["args"] == single_args[action]
+
 
 @pytest.mark.asyncio
 async def test_read_steps_have_local_filters_and_never_create_proposals(container: PlatformContainer) -> None:

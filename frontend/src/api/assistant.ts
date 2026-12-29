@@ -455,6 +455,8 @@ export interface MetaFrame {
 
 /** 同一轮组合查询中的序号。缺参的步骤可能只有意图而没有结果帧。 */
 interface QueryStep {
+  step_status?: 'completed' | 'incomplete'
+  depends_on?: number
   step_index?: number
   step_count?: number
 }
@@ -543,7 +545,7 @@ export interface DoneFrame {
   rejected_count: number
 }
 
-export type AssistantFrame =
+export type AssistantFrame = { turn_id?: string; seq?: number; step_id?: string } & (
   | MetaFrame
   | IntentFrame
   | RejectedFrame
@@ -553,6 +555,7 @@ export type AssistantFrame =
   | AnswerFrame
   | ErrorFrame
   | DoneFrame
+)
 
 const FRAME_TYPES = new Set([
   'meta',
@@ -731,7 +734,7 @@ export async function* streamChat(
         'Content-Type': 'application/json', Accept: 'text/event-stream',
         ...tokenHeaders(), ...operatorHeaders(), ...personalHeaders(),
       },
-      body: JSON.stringify(toChatBody(request)),
+      body: JSON.stringify({ ...toChatBody(request), progressive: true }),
       signal: stream.signal,
       redirect: 'error',
     })

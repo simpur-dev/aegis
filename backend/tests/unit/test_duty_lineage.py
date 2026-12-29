@@ -50,6 +50,69 @@ def report(links, rows, **kwargs):
     return assemble(links, rows, **{"trace": None, "event": None, "warning": None, "task": None, "limit": 20, **kwargs})
 
 
+def test_legacy_rule_hits_and_execution_are_not_dataset_receipts():
+    hit = {"rule_id": "R-TEST", "evidence_refs": ["private"], "region_code": "540000"}
+    original = {"instance_id": "wfi_old", "status": "succeeded", "version": 1}
+    result = report([link(recorded_hits=[hit], executions=[original])], [], warning=WARN)
+    assert result["state"] == "missing" and not result["batches"] and not result["items"]
+    assert result["links"][0]["workflow_receipt"] == original
+    assert "private" not in str(result)
+    ambiguous = report([link(recorded_hits=[hit], executions=[original, original])], [], warning=WARN)
+    assert "workflow_receipt" not in ambiguous["links"][0]
+
+
+async def test_drill_receipt_requires_matching_region_chain_and_event():
+    class Connection:
+        async def fetch(self, query, ids):
+            if "dataset_telemetry_rounds" not in query:
+                return []
+            sample = {"trace_id": TRACE, "event_id": EVENT}
+            return [
+                {
+                    "id": "round",
+                    "detail": {"stages": [{"key": "drill_chain", "status": "ok", "duration_ms": 1, "result_samples": [sample]}]},
+                }
+            ]
+
+    item = {**receipt(event_id=EVENT), "dataset_id": "drills", "version": "runtime", "batch_id": "round"}
+    assert await _batches(Connection(), [item])
+    assert not await _batches(Connection(), [{**item, "evidence": {"event_id": OTHER}}])
+    assert not await _batches(Connection(), [{**item, "dataset_id": "telemetry"}])
+
+
+async def test_archive_replay_explanation_is_read_only_and_exact():
+    from aegis.services.assistant.actions.query import TaskGet, TaskGetParams, WarningExplain, WarningExplainParams
+
+    archive = {
+        "record_id": "nasa-glc:668",
+        "event_date": "2008-07-25",
+        "suggested_level": 2,
+        "hazard_type": "landslide",
+        "region_code": "540000",
+        "case_ids": ["x"],
+        "published": False,
+        "secret": "private",
+        "tasks": [{"task_unit_id": TASK, "objective": "核对原件"}, {"task_unit_id": "not-in-this-chain", "objective": "private"}],
+    }
+
+    class Ledger:
+        async def lineage_report(self, **keys):
+            return report([link(archive=archive, source_scope="replay")], [receipt(event_id=EVENT, input="private")], **keys)
+
+    ctx = ActionContext(session_id="s2")
+    for action, params in [
+        (WarningExplain({}, None, Ledger()), WarningExplainParams(warning_id=WARN)),
+        (TaskGet({}, None, Ledger()), TaskGetParams(task_unit_id=TASK)),
+    ]:
+        result = await action.execute(ResolvedTargets(), params, ctx)
+        assert result.data["scope"] == "replay" and result.data["published"] is False
+        assert "未发布" in result.summary and "nasa-glc:668" in result.data["brief"]
+        assert "private" not in str(result.data)
+    archive["published"] = True
+    value = await WarningExplain({}, None, Ledger()).execute(ResolvedTargets(), WarningExplainParams(warning_id=WARN), ctx)
+    assert not value.data["found"]
+
+
 def test_multi_stage_receipts_preserve_zero_missing_skip_and_failure():
     rows = [
         receipt("platform", agent=None),

@@ -12,11 +12,13 @@ import api, { ApiError } from '@/api/client'
 import type { ProcessingDetail, ProcessingList, ProcessingStageKey, ProcessingStatus } from '@/api/types'
 import DataWorkspaceHeader from '@/components/DataWorkspaceHeader.vue'
 import DatasetWorkbench from '@/components/DatasetWorkbench.vue'
+import RunEvidence from '@/components/research/RunEvidence.vue'
 import ProcessingPayload from '@/components/ProcessingPayload.vue'
 import { isLiveProcessingView } from '@/router'
 import { formatOperatingTime, operatingClock } from '@/utils/clock'
 
 const stageInfo = {
+  drill_chain: { label: '演练处置', icon: ExperimentOutlined, note: '模拟器输入独立留存。按区划核对实际执行的链路、事件与预警编号。' },
   collect: { label: '采集', icon: ApiOutlined, note: '连接器并行读取各自的数据源。单源超时或解析失败，其他源仍可继续。' },
   normalize: { label: '标准化', icon: FilterOutlined, note: '连接器解析原始字段，平台校验有限数值和带时区的时间戳。质量标记随读数保留。' },
   store: { label: '写入查询视图', icon: DatabaseOutlined, note: '标准读数写入平台查询视图，供监测页和下游读取。时延在读数可查时计算。' },
@@ -34,7 +36,15 @@ const sourceLabels: Record<string, string> = {
 }
 
 const route = useRoute()
-const liveView = computed(() => isLiveProcessingView(route.query))
+const research = computed(() => {
+  const { research_run: run, research_version: version, research_batch: batch } = route.query
+  if (run === undefined && version === undefined && batch === undefined) return null
+  if (typeof run !== 'string' || !/^run_[a-f0-9]{16}$/.test(run) ||
+    typeof version !== 'string' || !/^[0-9a-f]{64}$/.test(version) ||
+    typeof batch !== 'string' || !/^register_[0-9a-f]{32}$/.test(batch)) return false
+  return { run, version, batch }
+})
+const liveView = computed(() => research.value === null && isLiveProcessingView(route.query))
 const history = ref<ProcessingList | null>(null)
 const detail = ref<ProcessingDetail | null>(null)
 const selectedId = ref('')
@@ -48,7 +58,8 @@ const visibleRounds = computed(() => (history.value?.items ?? []).filter(
   (round) => !onlyIssues.value || round.status === 'partial' || round.status === 'failed',
 ))
 const stage = computed(() => detail.value?.stages.find((step) => step.key === selectedStage.value))
-const stageOrder: ProcessingStageKey[] = ['collect', 'normalize', 'store', 'publish', 'durability', 'analytics']
+const stageOrder: ProcessingStageKey[] = ['collect', 'normalize', 'store', 'publish', 'live_chain', 'drill_chain', 'durability', 'analytics']
+const isDrill = computed(() => detail.value?.stages.some(step => step.key === 'drill_chain'))
 const rail = computed(() => stageOrder.flatMap((key) => detail.value?.stages.find((step) => step.key === key) ?? []))
 const sharedTime = computed(() => detail.value ? formatOperatingTime(detail.value.started_at) : '')
 const isSourceStage = computed(() => selectedStage.value === 'collect' || selectedStage.value === 'normalize')
@@ -66,7 +77,10 @@ async function inspectRound(id: string): Promise<void> {
   detailError.value = ''
   try {
     const result = await api.processingRound(id, request.signal)
-    if (!request.signal.aborted) detail.value = result
+    if (!request.signal.aborted) {
+      detail.value = result
+      if (!result.stages.some(step => step.key === selectedStage.value)) selectedStage.value = 'collect'
+    }
   } catch (error) {
     if (request.signal.aborted) return
     detailError.value = error instanceof ApiError && error.status === 404
@@ -149,7 +163,17 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="processing data-workspace-content">
-    <DatasetWorkbench v-if="!liveView" />
+    <section v-if="research !== null" class="research-batch">
+      <h2>研究数据处理回执</h2>
+      <template v-if="research">
+        <p>登记批次 · {{ research.batch }}</p>
+        <RunEvidence :run-id="research.run" :version="research.version" :batch="research.batch" />
+        <RouterLink :to="{ name: 'workflow', query: { mode: 'research', run: research.run } }">回到研究任务 {{ research.run }} ↗</RouterLink>
+      </template>
+      <p v-else role="alert">研究链接缺少有效的任务编号、版本或批次。</p>
+      <RouterLink to="/assistant">返回助手</RouterLink>
+    </section>
+    <DatasetWorkbench v-else-if="!liveView" />
     <template v-else>
     <DataWorkspaceHeader
       title="数据处理流水线"
@@ -218,7 +242,8 @@ onBeforeUnmount(() => {
               <h2 id="processing-trace"><ApartmentOutlined aria-hidden="true" />批次过程 <span class="processing-status" :data-tone="detail.status">{{ statusLabels[detail.status] }}</span></h2>
               <p>{{ sharedTime }} <span aria-hidden="true">·</span> <code>{{ detail.trace_id }}</code></p>
             </div>
-            <span class="trace-count"><strong>{{ detail.published }}</strong> / {{ detail.readings }} 条已投递</span>
+            <span v-if="isDrill" class="trace-count">模拟演练 · <strong>{{ detail.readings }}</strong> 条输入</span>
+            <span v-else class="trace-count"><strong>{{ detail.published }}</strong> / {{ detail.readings }} 条已投递</span>
           </div>
 
           <ol v-glide class="stage-rail" aria-label="处理步骤">
@@ -314,6 +339,9 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.research-batch { max-width: 900px; margin: 16px auto; padding: clamp(14px, 3vw, 30px); border-radius: 18px;
+  background: var(--aeg-color-card); border: 1px solid var(--aeg-color-border-surface); overflow-wrap: anywhere; }
+.research-batch a { display: inline-block; padding: 14px 18px 4px 0; color: var(--aeg-color-overview-accent); }
 .processing {
   container-type: inline-size;
   display: grid;

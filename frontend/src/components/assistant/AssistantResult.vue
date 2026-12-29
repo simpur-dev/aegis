@@ -46,6 +46,9 @@ const metricLabels: Record<string, string> = {
 const text = (v: unknown) => typeof v === 'string' || typeof v === 'number' ? String(v) : ''
 const isItem = (v: unknown): v is Item => v !== null && typeof v === 'object' && !Array.isArray(v)
 const evidence = computed(() => isItem(frame.value?.evidence) ? frame.value.evidence : null)
+const duty = computed(() => isItem(frame.value.duty_check) ? frame.value.duty_check : null)
+const list = (value: unknown): Item[] => Array.isArray(value) ? value.filter(isItem) : []
+const taskLabels: Record<string, string> = { pending: '待认领', claimed: '已认领', in_progress: '进行中', acked: '已确认，待关闭' }
 const stages = computed(() => Array.isArray(evidence.value?.stages) ? evidence.value.stages.filter(isItem) : [])
 const comparisons = computed(() => Array.isArray(evidence.value?.comparisons) ? evidence.value.comparisons.filter(isItem) : [])
 const reviews = computed(() => Array.isArray(evidence.value?.reviews) ? evidence.value.reviews.map(text).filter(Boolean) : [])
@@ -127,7 +130,8 @@ function resultLine(action: string, row: Item): Line | undefined {
           Array.isArray(row.region_codes) ? row.region_codes.map(text).join('、') : region),
         category: RISK_LABELS[Number(row.risk_level) as RiskLevel],
         tone: row.scope === 'drill' || row.scope === 'replay' ? 'muted' : (['muted', 'red', 'warning', 'yellow', 'blue', 'muted'] as const)[Number(row.risk_level)],
-        question: warning && '解释预警 ' + warning, link: handling(warning),
+        question: warning && '解释预警 ' + warning,
+        link: frame.value.evidence_requested || row.scope === 'replay' ? lineage('warning', warning) : handling(warning),
       }
     case 'chain.list': {
       const risk = isItem(row.risk) ? row.risk : {}
@@ -192,6 +196,13 @@ const lines = computed<Line[]>(() => {
 const links = computed(() => {
   const f = frame.value
   if (!f || f.found === false) return []
+  if (f.scope === 'replay' && f.action !== 'task.get') {
+    const trace = text(f.trace_id)
+    if (f.action === 'warning.explain' && text(f.warning_id)) {
+      return [{ label: '数据溯源', path: '/data-processing', query: { trace, warning: text(f.warning_id) } }]
+    }
+    return [lineage('trace', trace)]
+  }
   if (f.action === 'warning.explain') return [handling(text(f.warning_id)), lineage('warning', text(f.warning_id))]
   if (f.action === 'chain.explain') return [lineage('trace', text(f.trace_id)), handling(text(f.warning_id))]
   if (f.action === 'history.query' && text(f.region_code)) return [{ label: '查看区域', path: '/dashboard', query: { region: text(f.region_code) } }]
@@ -200,7 +211,7 @@ const links = computed(() => {
 })
 const taskWarning = computed(() => {
   const f = frame.value
-  if (!f || f.found === false || (f.action !== 'warning.explain' && f.action !== 'chain.explain')) return ''
+  if (!f || f.scope === 'replay' || f.found === false || (f.action !== 'warning.explain' && f.action !== 'chain.explain')) return ''
   const warningId = text(f.warning_id)
   return /^wrn_[0-9a-f]{6,24}$/.test(warningId) ? warningId : ''
 })
@@ -211,7 +222,19 @@ const visible = computed(() => lines.value.slice(page.value * pageSize.value, (p
   <section v-if="lines.length || links.some(Boolean) || evidence || plan || frame.action === 'research.query'"
     class="result" data-testid="assistant-result" :aria-label="caption || '查询结果'" :data-action="frame.action">
     <h4 v-if="caption" class="result__heading">{{ caption }}</h4>
-    <ResearchReceipt v-if="frame.action === 'research.query'" :rows="frame.research_runs" @navigate="emit('navigate')" />
+    <ResearchReceipt v-if="frame.action === 'research.query'" :rows="frame.research_runs" :comparison="frame.comparison"
+      @navigate="emit('navigate')" @ask="emit('ask', $event)" />
+    <section v-if="duty" class="duty-status" aria-label="核对关联任务">
+      <strong>关联任务</strong>
+      <p>{{ duty.summary }}</p>
+      <details v-if="list(duty.tasks).length">
+        <summary>查看未结状态</summary>
+        <button v-for="task in list(duty.tasks)" :key="text(task.task_unit_id)" type="button"
+          @click="emit('ask', '查询任务 ' + text(task.task_unit_id))">
+          {{ taskLabels[text(task.status)] || '待核实' }} · {{ task.task_unit_id }} ↗
+        </button>
+      </details>
+    </section>
     <div v-if="taskWarning" class="result__context">
       <button type="button" data-testid="open-related-tasks" @click="emit('tasks', taskWarning)">查看关联任务 <span aria-hidden="true">↗</span></button>
     </div>
@@ -317,6 +340,10 @@ const visible = computed(() => lines.value.slice(page.value * pageSize.value, (p
 </template>
 
 <style scoped>
+.duty-status { padding: 12px 15px; line-height: 1.65; overflow-wrap: anywhere; }
+.duty-status p { margin: 4px 0; }
+.duty-status summary, .duty-status button { cursor: pointer; color: var(--aeg-color-overview-accent); }
+.duty-status button { display: block; padding: 9px 0; font: inherit; text-align: start; background: none; border: none; }
 .result {
   container-type: inline-size;
   min-width: 0;

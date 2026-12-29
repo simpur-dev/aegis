@@ -33,6 +33,9 @@ const clearingLinks = ref(false)
 const allowed = computed(() => {
   if (!enforced.value) return true
   if (route.name === 'assistant') return canChat.value
+  // This view loads only the project's frozen /hazards/runs/.../evidence.
+  // The general data workbench and job endpoints remain duty-only.
+  if (route.name === 'data-processing' && route.query.research_run !== undefined) return !!project.value
   if (route.name === 'reviews' || (route.name === 'workflow' && route.query.mode === 'research')) return !!project.value
   return projectResearch.value || isDuty.value
 })

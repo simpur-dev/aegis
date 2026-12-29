@@ -240,6 +240,7 @@ class AssistantService:
         region_code: str | None = None,
         idempotency_key: str | None = None,
         identity_kind: str = "declared",
+        progressive: bool = False,
     ) -> AsyncGenerator[AssistantEvent, None]:
         started = time.perf_counter()
         body = str(text or "").strip()[:2_000]
@@ -271,6 +272,7 @@ class AssistantService:
                 self._respond_turn(
                     session,
                     body,
+                    progressive=progressive,
                     operator=operator,
                     reporter=reporter,
                     region_code=region_code,
@@ -303,6 +305,7 @@ class AssistantService:
         session: AssistantSession,
         body: str,
         *,
+        progressive: bool,
         operator: Operator | None,
         reporter: str | None,
         region_code: str | None,
@@ -367,7 +370,9 @@ class AssistantService:
         if steps:
             session.clear_subject()
             async with contextlib.aclosing(
-                self._read_steps(session, steps, operator=operator, identity_kind=identity_kind, region_code=region_code)
+                self._read_steps(
+                    session, steps, operator=operator, identity_kind=identity_kind, region_code=region_code, progressive=progressive
+                )
             ) as events:
                 async for event in events:
                     if event.type == "answer":
@@ -386,7 +391,7 @@ class AssistantService:
             refs=() if changed_region else session.refs,
             proposal_id="" if changed_region else session.proposal_id,
             previous_action=session.last_action,
-            related=session.related,
+            related={} if changed_region else session.related,
             listing={} if changed_region else session.listing,
         )
         if reply_code and session.last_action in {
@@ -456,48 +461,109 @@ class AssistantService:
         operator: Operator | None,
         identity_kind: str,
         region_code: str | None,
+        progressive: bool,
     ) -> AsyncGenerator[AssistantEvent, None]:
-        """One turn, one final answer. Keep each lookup's arguments and references local."""
-        summaries: list[str] = []
+        """Bounded fan-out, one parent per dependent step. No write or model fallback."""
         total = len(steps)
+        tasks: list[asyncio.Task[tuple[int, list[AssistantEvent], str, bool]]] = []
+        summaries = [""] * total
         completed = 0
-        for index, (clause, intent) in enumerate(steps, start=1):
-            marker = {"step_index": index, "step_count": total}
-            yield AssistantEvent("intent", {**intent.as_dict(), "requires_confirmation": False, **marker})
-            # Never let "第二条" accidentally refer to another list or previous region.
-            scope = AssistantSession(session.session_id, session.trace_id, session.updated_at, session.owner)
-            result_seen = False
-            summary = ""
-            async with contextlib.aclosing(
-                self._run_intent(
-                    scope,
-                    intent,
-                    body=clause,
-                    operator=operator,
-                    reporter=None,
-                    region_code=region_code,
-                    idempotency_key=None,
-                    identity_kind=identity_kind,
-                )
-            ) as events:
-                async for event in events:
-                    if event.type == "answer":
-                        summary = str(event.data["text"])
-                    elif event.type == "error":
-                        # A failed lookup must not terminate other independent steps.
-                        yield AssistantEvent("status", {**marker, "text": event.data["message"], "code": event.data["code"]})
-                    else:
-                        result_seen |= event.type == "result"
-                        yield AssistantEvent(event.type, {**event.data, **marker})
-            completed += int(result_seen)
-            if not result_seen:
-                summary = f"未完成 · {summary or '没有收到查询结果，请重试。'}"
-            # Reserve space for every step, even if an earlier answer is lengthy.
-            budget = _ANSWER_LIMIT // total - 6
-            if len(summary) > budget:
-                summary = summary[: budget - 1] + "…"
-            summaries.append(f"{index}. {summary}")
-        yield AssistantEvent("answer", {"text": "\n".join(summaries), "requested_steps": total, "completed_steps": completed})
+
+        async def read(index: int, clause: str, intent: Intent) -> tuple[int, list[AssistantEvent], str, bool]:
+            position = intent.warning_position
+            if position is not None:
+                _, previous, _, ok = await tasks[index - 2]
+                parent = next((e.data for e in previous if e.type == "result"), {}) if ok else {}
+                items = parent.get("items") or []
+                if (
+                    parent.get("action") in ("warning.list", "warning.pending")
+                    and (position or len(items) == 1)
+                    and (position or 1) <= len(items)
+                ):
+                    row = items[(position or 1) - 1]
+                    if isinstance(row, dict) and row.get("warning_id"):
+                        intent = Intent(action="warning.explain", args={"warning_id": row["warning_id"]})
+                if intent.action is None:
+                    intent = Intent(action=None, note="上一项无法唯一确定这条预警，请核对序号或提供预警编号。")
+            action = self._registry.get(intent.action) if intent.action else None
+            if action and (action.spec.writes or action.spec.needs_confirm):
+                intent = Intent(action=None, note="组合查询仅支持读取。")
+            start = AssistantEvent("intent", {**intent.as_dict(), "requires_confirmation": False})
+            for attempt in range(2):
+                access = current_access()
+                if (attempt or position is not None) and access and not await access.valid():
+                    return index, [], "访问资格已变化，请重新选择身份。", False
+                scope = AssistantSession(session.session_id, session.trace_id, session.updated_at, session.owner)
+                frames = [start]
+                summary = ""
+                success = False
+                try:
+                    async with (
+                        asyncio.timeout(8),
+                        contextlib.aclosing(
+                            self._run_intent(
+                                scope,
+                                intent,
+                                body=clause,
+                                operator=operator,
+                                reporter=None,
+                                region_code=region_code,
+                                idempotency_key=None,
+                                identity_kind=identity_kind,
+                                parallel_read=True,
+                            )
+                        ) as stream,
+                    ):
+                        async for event in stream:
+                            if event.type == "answer":
+                                summary = str(event.data["text"])
+                            elif event.type == "error":
+                                frames.append(AssistantEvent("status", {"text": event.data["message"], "code": event.data["code"]}))
+                            else:
+                                if event.type == "result":
+                                    data = event.data
+                                    if intent.evidence_requested:
+                                        event = AssistantEvent("result", {**data, "evidence_requested": True})
+                                    success = (
+                                        (position is None or data.get("found") is not False)
+                                        and (data.get("comparison") or {}).get("state") != "incomplete"
+                                        and (data.get("duty_check") or {}).get("state") not in ("partial", "unavailable")
+                                    )
+                                frames.append(event)
+                    if intent.evidence_requested and success and any(f.type == "result" and f.data.get("items") for f in frames):
+                        summary += " 每条记录可点「数据溯源」核对依据。"
+                    return index, frames, summary, success
+                except (TimeoutError, ConnectionError):
+                    if not attempt:
+                        continue
+                    break
+                except Exception:
+                    return index, [start], "查询失败，请单独重试此项。", False
+            return index, [start], "读取超时或连接异常，已重试一次。", False
+
+        try:
+            for i, (clause, intent) in enumerate(steps, 1):
+                tasks.append(asyncio.create_task(read(i, clause, intent)))
+            if progressive:
+                yield AssistantEvent("status", {"text": f"正在核对 {total} 项查询", "step_count": total})
+            for future in asyncio.as_completed(tasks) if progressive else tasks:
+                index, frames, summary, success = await future
+                marker = {"step_index": index, "step_count": total, "step_status": "completed" if success else "incomplete"}
+                if steps[index - 1][1].warning_position is not None:
+                    marker["depends_on"] = index - 1
+                for frame in frames:
+                    yield AssistantEvent(frame.type, {**frame.data, **marker})
+                completed += int(success)
+                if not success:
+                    summary = f"未完成 · {summary or '没有收到查询结果，请重试。'}"
+                budget = _ANSWER_LIMIT // total - 6
+                summaries[index - 1] = f"{index}. " + (summary[: budget - 1] + "…" if len(summary) > budget else summary)
+            yield AssistantEvent("answer", {"text": "\n".join(summaries), "requested_steps": total, "completed_steps": completed})
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def confirm(
         self,
@@ -892,6 +958,7 @@ class AssistantService:
         region_code: str | None,
         idempotency_key: str | None,
         identity_kind: str,
+        parallel_read: bool = False,
     ) -> AsyncGenerator[AssistantEvent, None]:
         if intent.rejected:
             self._reject(session, action=intent.rejected, reason="建议的动作不在注册表内")
@@ -969,6 +1036,8 @@ class AssistantService:
         try:
             outcome = await self._executor.run(action, dict(intent.args), ctx, via_chat=True)
         except ActionError as exc:
+            if parallel_read and exc.code == "E_ACTION_EXECUTION_FAILED" and isinstance(exc.__cause__, (ConnectionError, TimeoutError)):
+                raise exc.__cause__ from None
             self._reject(session, action=action_name, reason=exc.message, detail={"code": exc.code})
             yield AssistantEvent("error", {"code": exc.code, "message": exc.message})
             yield AssistantEvent("answer", {"text": exc.message})
@@ -1021,7 +1090,14 @@ class AssistantService:
         if not text:
             text = narrate_result(action_name, data)
         # 简短的数量、状态、无命中结论和预案原文直接返回，避免等模型再说一遍。
-        if action_name in {"warning.explain", "chain.explain"} and data.get("found") and "evidence" not in data and "lineage" not in data:
+        if (
+            not parallel_read
+            and action_name in {"warning.explain", "chain.explain"}
+            and data.get("found")
+            and "evidence" not in data
+            and "lineage" not in data
+            and "duty_check" not in data
+        ):
             text = await self._polish(text, session)
         if action_name == "action.status" and "record" in frame_data:
             record = frame_data["record"]

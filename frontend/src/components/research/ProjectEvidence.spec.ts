@@ -31,6 +31,29 @@ afterEach(() => {
 })
 
 describe('科研产物边界', () => {
+  it('处理深链必须与任务冻结的版本及批次一致，切换后清除旧结果', async () => {
+    const version = 'a'.repeat(64)
+    const batch = 'register_' + '2'.repeat(32)
+    const load = vi.spyOn(runs, 'getRunEvidence').mockResolvedValue({
+      run_id: runId, input_version: version, status: 'verified', outputs: [], inputs: [{
+        batch_id: batch, version: 'manifest', dataset_id: 'file-a', file: 'archive.csv', sha256: 'f'.repeat(64),
+        agent: 'data_agent', step: 'load_real_events', artifact: 'index.sqlite', artifact_sha256: 'b'.repeat(64), steps: [],
+      }],
+    })
+    const wrapper = mount(RunEvidence, { props: { runId, version, batch } })
+    await flushPromises()
+    expect(wrapper.text()).toContain('archive.csv')
+    await wrapper.setProps({ version: 'b'.repeat(64) })
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('archive.csv')
+    expect(wrapper.text()).toContain('无法同时核实')
+    await wrapper.setProps({ version, batch: 'register_' + '3'.repeat(32) })
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('archive.csv')
+    expect(load).toHaveBeenCalledTimes(3)
+    wrapper.unmount()
+  })
+
   it('无编号或授权不展示导出；以已登记的任务编号获取报告，切换时丢弃旧响应', async () => {
     const download = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
     const raw = vi.spyOn(runs,'exportReportDocument')

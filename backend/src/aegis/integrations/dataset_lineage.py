@@ -28,13 +28,18 @@ OUTCOMES = {
 _CHAINS = """
 WITH matched AS (
     SELECT c.trace_id,c.event_id,c.warning_id,c.task_unit_ids,c.stages,c.ok,c.acted,
-           c.source_scope,a.drill,c.finished_at
+           c.source_scope,a.drill,c.finished_at,NULL::jsonb AS archive,c.hits AS recorded_hits
     FROM chain_runs c LEFT JOIN assistant_alerts a USING(warning_id)
     WHERE c.trace_id=$1 OR c.event_id=$2 OR c.warning_id=$3 OR $4=ANY(c.task_unit_ids)
     UNION ALL
     SELECT t->>'trace_id',t->>'event_id',t->>'warning_id',
            ARRAY(SELECT jsonb_array_elements_text(t->'task_units')),t->'stages',
-           (t->>'ok')::boolean,(t->>'acted')::boolean,'replay',false,j.finished_at
+           (t->>'ok')::boolean,(t->>'acted')::boolean,'replay',false,j.finished_at,
+           CASE WHEN j.dataset_id='nasa-glc' AND j.result#>'{archive,published}'='false'::jsonb
+                AND j.result#>>'{archive,record_id}'=j.input#>>'{options,record_id}'
+                AND t#>'{stage_notes,data.replay}'='true'::jsonb
+                AND t#>>'{stage_notes,data.preview,warning_id}'=t->>'warning_id'
+             THEN j.result->'archive' END,NULL::jsonb
     FROM dataset_jobs j
     JOIN dataset_versions v ON v.dataset_id=j.dataset_id AND v.version=j.input_version
     CROSS JOIN LATERAL (SELECT j.result->'trace' AS t) replay
@@ -42,7 +47,11 @@ WITH matched AS (
         AND j.dataset_id=ANY($5::text[]) AND (NOT v.research_only OR $6)
         AND (t->>'trace_id'=$1 OR t->>'event_id'=$2 OR t->>'warning_id'=$3 OR (t->'task_units') ? $4)
 )
-SELECT m.*, (SELECT count(*) FROM chain_runs x WHERE x.trace_id=m.trace_id)>1 AS shared_trace
+SELECT m.*, (SELECT count(*) FROM chain_runs x WHERE x.trace_id=m.trace_id)>1 AS shared_trace,
+    (SELECT jsonb_agg(jsonb_build_object('instance_id',w.instance_id,'version',w.workflow_version,'status',w.status))
+     FROM workflow_instances w WHERE m.source_scope <> 'replay' AND w.trace_id=m.trace_id
+       AND w.payload->>'source'='hazard_chain' AND w.payload->>'board_trace'=m.trace_id
+       AND w.results#>>'{execute,note}'=m.warning_id) AS executions
 FROM matched m
 WHERE ($1::text IS NULL OR m.trace_id=$1) AND ($2::text IS NULL OR m.event_id=$2)
 ORDER BY finished_at DESC,trace_id,event_id LIMIT 51
@@ -89,6 +98,32 @@ def _belongs(row: Row, link: Row) -> bool:
 
 def _summary(counts: Counter[str]) -> str:
     return "、".join(f"{label} {counts[key]} 条" for key, label in OUTCOMES.items() if counts[key])
+
+
+def _source_details(link: Row) -> Row:
+    archive = link.get("archive")
+    if link.get("source_scope") == "replay" and archive and archive.get("published") is False:
+        keys = ("record_id", "event_date", "hazard_type", "region_code", "case_ids", "suggested_level", "published", "notice")
+        tasks = [
+            {"task_unit_id": t["task_unit_id"], "objective": str(t.get("objective") or "")[:300]}
+            for t in archive.get("tasks", [])
+            if isinstance(t, dict) and t.get("task_unit_id") in link["task_unit_ids"]
+        ]
+        return {"archive": {**{k: archive.get(k) for k in keys}, "tasks": tasks}}
+    # A saved rule hit is useful even if its input batch is lost. Never
+    # populate dataset_consumption or infer a batch from its time or value.
+    hits = link.get("recorded_hits")
+    if not isinstance(hits, list) or not hits:
+        return {}
+    executions = link.get("executions") or []
+    return {
+        **({"workflow_receipt": executions[0]} if len(executions) == 1 else {}),
+        "recorded_triggers": [
+            {k: hit.get(k) for k in ("rule_id", "hazard_type", "region_code", "observed_at")}
+            for hit in hits[:64]
+            if isinstance(hit, dict) and hit.get("rule_id")
+        ],
+    }
 
 
 def _stage_rows(link: Row, items: list[Row]) -> list[Row]:
@@ -163,6 +198,7 @@ def assemble(
         {
             **{key: link.get(key) for key in ("trace_id", "event_id", "warning_id", "task_unit_ids", "ok", "acted")},
             "source_scope": chain_source(link),
+            **_source_details(link),
             "stages": _stage_rows(link, items),
         }
         for link in links
@@ -189,6 +225,7 @@ def _steps(steps: list[Row]) -> list[Row]:
 async def _batches(conn: Any, items: list[Row]) -> list[Row]:
     # Fetch once for all selected receipts. Only expose whitelisted step metadata.
     ids = {item.get(key) for item in items for key in ("batch_id", "source_batch_id") if item.get(key)}
+    ids.update(item["evidence"]["import_batch_id"] for item in items if item.get("evidence", {}).get("import_batch_id"))
     if not ids:
         return []
     job_ids = []
@@ -216,7 +253,8 @@ async def _batches(conn: Any, items: list[Row]) -> list[Row]:
     for item in items:
         dataset, version = item["dataset_id"], item["version"]
         item["batch_refs"] = []
-        for key in dict.fromkeys((item.get("batch_id"), item.get("source_batch_id"))):
+        imported = item.get("evidence", {}).get("import_batch_id")
+        for key in dict.fromkeys((item.get("batch_id"), item.get("source_batch_id"), imported)):
             if not key:
                 continue
             job = jobs.get(key)
@@ -224,7 +262,7 @@ async def _batches(conn: Any, items: list[Row]) -> list[Row]:
                 if job["operation"] == "replay":
                     if job["trace_id"] != item["trace_id"] or job["input_version"] != version:
                         continue
-                elif key != item.get("source_batch_id"):
+                elif key != item.get("source_batch_id") and not (key == imported and job["operation"] == "import"):
                     continue
                 batches[key] = {
                     "dataset_id": dataset,
@@ -238,8 +276,9 @@ async def _batches(conn: Any, items: list[Row]) -> list[Row]:
                 stages = rounds[key]
                 if not any(
                     sample.get("trace_id") == item["trace_id"]
+                    and (stage["key"] != "drill_chain" or sample.get("event_id") == item["evidence"].get("event_id"))
                     for stage in stages
-                    if stage["key"] == "live_chain"
+                    if stage["key"] == ("drill_chain" if dataset == "drills" else "live_chain")
                     for sample in stage["result_samples"]
                 ):
                     continue

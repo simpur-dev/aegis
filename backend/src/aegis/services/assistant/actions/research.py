@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import re
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from datetime import date
 from typing import Any, Literal
 
@@ -15,6 +16,7 @@ from aegis.agents.hazards.hazard_registry import HAZARD_CN_NAME
 from aegis.agents.hazards.study_kind import STUDIES, classify_study
 from aegis.domain.operator import OperatorRole
 from aegis.services.access import current_access
+from aegis.services.assistant.actions.research_compare import compare_runs
 from aegis.services.assistant.actions.research_filters import STUDY_WORDS, TOPIC, ResearchQueryParams, query_args, region_names
 from aegis.services.assistant.base import (
     Action,
@@ -110,6 +112,9 @@ def _summary(record: dict) -> dict:
         )
     }
     row["hazard_label"] = HAZARD_CN_NAME.get(row["hazard_type"] or "", "灾种未识别")
+    if kind := record.get("study_kind"):
+        row["study_kind"] = kind
+        row["study_label"] = STUDIES.get(kind, "研究类型待核实")
     row["status_label"] = _STATUS.get(row["status"] or "", "状态待核实")
     row["receipt_ref"] = f"/api/v1/hazards/runs/{row['run_id']}/evidence"
     version = record.get("input_version") or (record.get("request") or {}).get("input_version")
@@ -224,6 +229,36 @@ class ResearchQuery(Action):
             created_before=params.created_before,
         )
         service = get_run_service()
+        if params.compare:
+            if params.run_id:
+                records = [
+                    row
+                    for rid in (params.run_id, params.other_run_id)
+                    for row in service.list(limit=1, filters=replace(filters, run_id=rid))
+                ]
+            else:
+                records = service.list(limit=2, filters=filters)
+            comparison = await asyncio.to_thread(compare_runs, service.store, [r["run_id"] for r in records])
+            if (
+                len(records) == 2
+                and records[0].get("study_kind") != records[1].get("study_kind")
+                and records[0].get("region") == records[1].get("region")
+                and records[0].get("hazard_type") == records[1].get("hazard_type")
+                and re.fullmatch(r"[\u4e00-\u9fff]{2,24}", records[0].get("region") or "")
+            ):
+                hazard = HAZARD_CN_NAME.get(records[0]["hazard_type"])
+                if hazard:
+                    comparison["suggestions"] = [
+                        {
+                            "label": STUDIES[r["study_kind"]],
+                            "question": f"对比{r['region']}最近两次已完成的{hazard}{STUDIES[r['study_kind']]}研究任务",
+                        }
+                        for r in records
+                        if r.get("study_kind") in ("terrain", "history")
+                    ]
+            return ActionResult(
+                data={"research_runs": [_summary(row) for row in records], "comparison": comparison}, summary=comparison["summary"]
+            )
         records = service.list(limit=params.limit, filters=filters)
         if not params.run_id:
             rows = [_summary(item) for item in records]
