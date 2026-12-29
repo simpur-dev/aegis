@@ -462,8 +462,12 @@ def soil_hydraulic_parameters(latitude: float | None = None, longitude: float | 
             "reason": "质地或容重取不到，无法运行 ROSETTA",
             "inputs": inputs,
         }
-    fractions = [values.get(key) for key in ("sand", "silt", "clay")]
-    if not all(isinstance(v, (float, int)) and 0 <= v <= 100 for v in fractions) or not sum(fractions):
+    fractions = [
+        value
+        for key in ("sand", "silt", "clay")
+        if isinstance(value := values.get(key), (float, int)) and not isinstance(value, bool) and 0 <= value <= 100
+    ]
+    if len(fractions) != 3 or not sum(fractions):
         return {"parameter": "soil_hydraulic", "available": False, "reason": "砂粒、粉粒或黏粒缺测或无效", "inputs": inputs}
     # ROSETTA v3 支持单用质地的模型 2。元数据单位冲突时保留原件，但不猜测容重单位。
     texture_only = bool(density.get("unit_conflict"))

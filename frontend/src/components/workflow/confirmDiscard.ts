@@ -1,4 +1,6 @@
-import { Modal } from 'ant-design-vue'
+import { Button, Modal } from 'ant-design-vue'
+import { h, ref } from 'vue'
+import type { DocumentStore } from '@/stores/workflow/document'
 
 /**
  * 覆盖画布之前先问一句。
@@ -15,6 +17,71 @@ export function confirmDiscardUnsaved(what: string, onProceed: () => void, onCan
     cancelText: '取消，先回去保存',
     onOk: onProceed,
     onCancel,
+  })
+}
+
+/** 保存必须覆盖最后一次输入，保存失败或冲突时保持原画布。 */
+export function beforeDraftChange(
+  store: DocumentStore,
+  action: string,
+  proceed: (discarded: boolean) => void,
+  cancel?: () => void,
+): void {
+  if (!store.hasUnsavedChanges) {
+    proceed(false)
+    return
+  }
+  if (!store.canAutosave || store.saveState.kind === 'conflict') {
+    confirmDiscardUnsaved(action, () => proceed(true), cancel)
+    return
+  }
+  const busy = ref(false)
+  const failed = ref('')
+  let finished = false
+  function decide(discard: boolean | null) {
+    if (finished || busy.value) return
+    finished = true
+    dialog.destroy()
+    if (discard === null) cancel?.()
+    else proceed(discard)
+  }
+  async function save() {
+    if (busy.value || finished) return
+    busy.value = true
+    dialog.update({ keyboard: false })
+    try {
+      if (!(await store.flush()) || store.hasUnsavedChanges) {
+        failed.value = store.error ?? '仍有未保存的改动，请返回画布检查。'
+        return
+      }
+    } finally {
+      busy.value = false
+      dialog.update({ keyboard: true })
+    }
+    decide(false)
+  }
+  const dialog = Modal.confirm({
+    title: '保存当前画布再继续？',
+    content: () => failed.value
+      ? h('span', { role: 'alert' }, failed.value)
+      : `即将${action}。保存草稿会保留节点、连线和备注，不会发布或执行。`,
+    width: 450,
+    centered: true,
+    autoFocusButton: null,
+    onCancel: () => {
+      if (!finished && !busy.value) {
+        finished = true
+        cancel?.()
+      }
+    },
+    footer: () => h('div', {
+      style: { display: 'flex', gap: '8px', justifyContent: 'flex-end', flexWrap: 'wrap', marginTop: '20px' },
+    }, [
+      h(Button, { type: 'text', danger: true, disabled: busy.value, onClick: () => decide(true) }, () => '放弃更改'),
+      h(Button, { disabled: busy.value, onClick: () => decide(null) }, () => '留在画布'),
+      h(Button, { type: 'primary', loading: busy.value, disabled: store.saveState.kind === 'conflict', onClick: save },
+        () => failed.value ? '重试保存' : '保存并继续'),
+    ]),
   })
 }
 

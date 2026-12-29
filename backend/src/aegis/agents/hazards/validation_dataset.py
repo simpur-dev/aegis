@@ -363,7 +363,7 @@ def build_event_samples(hazard_type: str, *, scope: str = "china", limit: int | 
         )
 
     usable = [s for s in samples if s["quality"]["has_time"] and s["quality"]["has_coords"]]
-    years = sorted({_parse_time(s["time"]).year for s in usable if _parse_time(s["time"])})
+    years = sorted({ts.year for s in usable if (ts := _parse_time(s["time"])) is not None})
     from aegis.agents.hazards.negative_samples import (
         load_negative_samples,
         negative_availability,
@@ -581,7 +581,11 @@ def enrich_terrain(dataset: dict, *, max_samples: int = 20, radius_km: float = 1
             continue
 
         center = sub.value(sub.height // 2, sub.width // 2)
-        event_year = _parse_time(sample["time"]).year
+        event_time = _parse_time(sample.get("time"))
+        if event_time is None:
+            sample["match"]["terrain"] = "unmatched_invalid_time"
+            continue
+        event_year = event_time.year
         sample["covariates"].update(
             {
                 "elevation_m": int(center) if sub.valid(center) else None,

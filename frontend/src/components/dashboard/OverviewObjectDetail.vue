@@ -4,6 +4,7 @@ import { CloseOutlined, RightOutlined } from '@ant-design/icons-vue'
 import { OVERVIEW_SOURCE_LABELS, type OverviewReading, type OverviewRisk, type OverviewSelection, type OverviewWarning } from '@/api/overview'
 import { HAZARD_LABELS, RISK_LABELS, type HazardType } from '@/api/types'
 import { formatOperatingTime } from '@/utils/clock'
+import { metricLabels as metrics } from '@/utils/telemetryLabels'
 
 defineProps<{
   selection: NonNullable<OverviewSelection>
@@ -18,10 +19,6 @@ defineProps<{
 }>()
 defineEmits<{ clear: [] }>()
 const titles = { station: '站点详情', region: '区划详情', warning: '预警详情' }
-const metrics: Record<string, string> = {
-  rain_10min: '10 分钟降雨', debris_level: '沟道泥位', river_level: '河流水位',
-  precip_mm_h: '小时降水', rain_cumulative_24h: '24 小时降水',
-}
 const qualityText = (quality: string) => ({ ok: '正常', missing: '缺测' }[quality] ?? '待核验')
 const hasValue = (reading: OverviewReading): boolean =>
   reading.value !== null && Number.isFinite(reading.value) && reading.quality_flag !== 'missing'

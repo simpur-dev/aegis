@@ -2,6 +2,9 @@
 import { computed, nextTick, ref } from 'vue'
 import { RightOutlined } from '@ant-design/icons-vue'
 import type { ActionSpecDto, AssistantFrame, ResultFrame } from '@/api/assistant'
+import { HAZARD_LABELS, RISK_LABELS, type HazardType, type RiskLevel } from '@/api/types'
+import { OVERVIEW_SOURCE_LABELS, type OverviewSource } from '@/api/overview'
+import { RUN_STATUS_LABELS } from '@/api/hazardsRuns'
 import { frameText, resultText } from '@/utils/frameText'
 import { revealInChat } from '@/composables/useConversationModel'
 import { formatOperatingTime } from '@/utils/clock'
@@ -29,18 +32,38 @@ function toggleRaw(frame: ResultFrame, event: Event) {
   const row = (event.currentTarget as HTMLElement).parentElement
   if (raw.value) void nextTick(() => revealInChat(row))
 }
+// 只展示可核对的筛选条件，避免把用户原文、写操作参数等内容直接展开。
+function filters(frame: Extract<AssistantFrame, { type: 'intent' }>) {
+  const args = frame.args
+  if (!args || frame.requires_confirmation) return ''
+  const since = args.created_from ?? args.since
+  const until = args.created_before ?? args.until
+  return [
+    typeof args.region === 'string' && args.region,
+    typeof args.region_code === 'string' && '区划 ' + args.region_code,
+    typeof args.hazard_type === 'string' && HAZARD_LABELS[args.hazard_type as HazardType],
+    typeof args.source === 'string' && OVERVIEW_SOURCE_LABELS[args.source as OverviewSource],
+    typeof args.risk_level === 'number' && RISK_LABELS[args.risk_level as RiskLevel],
+    frame.action === 'research.query' && typeof args.status === 'string' && RUN_STATUS_LABELS[args.status],
+    typeof args.limit === 'number' && '最多 ' + args.limit + ' 条',
+    typeof since === 'string' && '起始 ' + formatOperatingTime(since),
+    typeof until === 'string' && '早于 ' + formatOperatingTime(until),
+  ].filter(Boolean).join(' · ')
+}
 function describe(frame: AssistantFrame) {
   if (frame.type !== 'intent' && frame.type !== 'result') return frameText(frame)
   const title = props.actions?.find(spec => spec.action === frame.action)?.title
   const name = title ? title + '（' + frame.action + '）' : frame.action || '未匹配指令'
+  const step = frame.step_index && '第 ' + frame.step_index + ' 项'
   if (frame.type === 'intent') {
     const by = frame.decided_by === 'rule' ? '规则识别' : frame.decided_by === 'llm' ? '模型识别' : frame.decided_by
-    return [name, by, Number.isFinite(frame.confidence) && '置信度 ' + frame.confidence.toFixed(2),
+    return [step, name, filters(frame), by, Number.isFinite(frame.confidence) && '置信度 ' + frame.confidence.toFixed(2),
       frame.requires_confirmation && '需人工确认', frame.note].filter(Boolean).join(' · ')
   }
-  return [name, frame.found === false && '未找到记录',
+  return [step, name, frame.found === false && '未找到记录',
     typeof frame.total === 'number' && '共 ' + frame.total + ' 条',
     Array.isArray(frame.items) && '返回 ' + frame.items.length + ' 条',
+    Array.isArray(frame.research_runs) && '返回 ' + frame.research_runs.length + ' 项',
     typeof frame.as_of === 'string' && '截至 ' + formatOperatingTime(frame.as_of)].filter(Boolean).join(' · ')
 }
 </script>

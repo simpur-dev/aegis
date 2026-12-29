@@ -580,7 +580,8 @@ def _projection_section(state: dict, evidence: dict, risk: dict) -> dict:
                 continue
             # 专业情景推演把完整情景放在 `qualitative` 里（标题/前提/演化/假设/缺口）；
             # 老格式直接放在条目上。两种都认，取不到就用"情景N"。
-            source = item.get("qualitative") if isinstance(item.get("qualitative"), dict) else item
+            qualitative = item.get("qualitative")
+            source = qualitative if isinstance(qualitative, dict) else item
             title = str(source.get("title") or item.get("title") or "").strip() or f"情景{index}"
             evolution = [str(line) for line in (source.get("evolution") or []) if str(line).strip()]
             assumptions = [str(line) for line in (source.get("assumptions") or []) if str(line).strip()]
@@ -697,6 +698,34 @@ def build_report_document(state: dict, report: dict, evidence: dict | None = Non
     advice = advice if advice is not None else (report.get("response_advice") or {})
     research = report.get("research_evidence") or {}
     risk = state.get("risk_result") or {}
+    if report.get("study"):
+        study = report["study"]
+        agents = _agent_records_section(state, report, evidence)
+        agents["records"] = [r for r in agents["records"] if r["attempts"]]
+        checks = study.get("audit", [])
+        summaries = {
+            "data_agent": f"核验研究资料 {len(study['sources'])} 份，空间补充清单命中 {len(study.get('inventory', []))} 份。",
+            "research_agent": study["summary"],
+            "feedback_agent": f"复核通过 {sum(bool(c['passed']) for c in checks)} / {len(checks)} 项。",
+        }
+        for record in agents["records"]:
+            if record["status"] == "completed":
+                record["summary"] = summaries.get(record["agent"], record["summary"])
+        sections = [{"id": "study", **study}]
+        if study.get("radius_km"):
+            area = _study_area_section(state, evidence)
+            area["map"]["static_image_url"] = ""
+            sections.append(area)
+        if agents["records"]:
+            sections.append(agents)
+        sections.append({"id": "export", "title": "导出"})
+        return {
+            "schema": SCHEMA,
+            "generated_at": report.get("finished_at", ""),
+            "sections": sections,
+            "disclaimer": "仅用于科研复核。现场实时研判已跳过，未生成预警。",
+            "capability_limits": report.get("capability_limits", []),
+        }
 
     overview = {
         "id": "overview",

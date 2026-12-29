@@ -18,8 +18,9 @@ import { useDocumentVisibility, useElementSize, useIntersectionObserver, usePref
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { useRoute, useRouter, type LocationQueryRaw } from 'vue-router'
 
-import mapApi, { isMissingResource, MAP_ASSET_PATHS, normalizeAnchors } from '@/api/map'
-import type { RegionAnchorDto, StationDto } from '@/api/map'
+import mapApi, { isMissingResource, MAP_ASSET_PATHS } from '@/api/map'
+import { useMapGeography } from '@/composables/useMapGeography'
+import type { StationDto } from '@/api/map'
 import { overviewSelection, selectionQuery, type OverviewSelection, type OverviewSnapshot } from '@/api/overview'
 import type { ChainSummary, RiskLevel, TelemetryReading, WarningRecord } from '@/api/types'
 import type { BBox, LayerVisibility, MapLayers, PlanLayer, RegionRisk } from '@/components/map/entities'
@@ -27,7 +28,6 @@ import PageHero from '@/components/PageHero.vue'
 import {
   bboxOfPoints,
   buildLayers,
-  buildHazardZoneLayer,
   buildRenderPlan,
   DEFAULT_LAYER_VISIBILITY,
   detailOf,
@@ -39,7 +39,6 @@ import {
   plottedCount,
   riskLevelCounts,
   TIBET_RECTANGLE,
-  toLngLat,
   toUnlocatedItems,
 } from '@/components/map/entities'
 import {
@@ -119,8 +118,7 @@ const readings = ref<TelemetryReading[]>([])
 const warnings = ref<WarningRecord[]>([])
 const chains = ref<ChainSummary[]>([])
 const stations = ref<StationDto[]>([])
-const anchors = ref<RegionAnchorDto[]>([])
-const hazardDocument = ref<unknown>(null)
+const { anchors, hazardDocument, geoState, geoHint, geography, updateGeography, clearGeography } = useMapGeography()
 
 const loading = ref(false)
 const autoRefresh = ref(true)
@@ -564,64 +562,6 @@ function probeNetwork(): Promise<void> {
 const lastLoaded = new Map<string, string>()
 const refreshErrors = ref<string[]>([])
 let loadedRegion: string | undefined
-let cachedAnchors: ReturnType<typeof mapApi.regionAnchors> | undefined
-let cachedZones: ReturnType<typeof mapApi.hazardZones> | undefined
-function geography() {
-  cachedAnchors ??= mapApi.regionAnchors().then(data => {
-    if (typeof data !== 'object' || !data) throw new Error('区域定位点未配置')
-    return data
-  }).catch(error => { cachedAnchors = undefined; throw error })
-  cachedZones ??= mapApi.hazardZones().then(data => {
-    if (typeof data !== 'object' || !data) throw new Error('灾害分区面未配置')
-    return data
-  }).catch(error => { cachedZones = undefined; throw error })
-  return [cachedAnchors, cachedZones] as const
-}
-
-const geoState = ref({ anchors: '读取中', zones: '读取中' })
-const geoHint = computed(() => {
-  const { anchors: points, zones } = geoState.value
-  if (points === '未配置' && zones === '未配置') return '定位点与分区未配置'
-  if (points === '未配置' || zones === '未配置') return points === '未配置' ? '定位点未配置' : '分区未配置'
-  return [points, zones].some(value => value.includes('异常')) ? '图层读取异常' : ''
-})
-
-function updateGeography(anchor: PromiseSettledResult<unknown>, zone: PromiseSettledResult<unknown>) {
-  function missing(result: PromiseSettledResult<unknown>): boolean {
-    if (result.status === 'rejected') return isMissingResource(result.reason)
-    return (result.value as { status?: string } | null)?.status === 'unconfigured'
-  }
-  const messages: string[] = []
-  const state = { anchors: '', zones: '' }
-  if (missing(anchor)) {
-    state.anchors = '未配置'
-    anchors.value = []
-  } else if (anchor.status === 'fulfilled') {
-    const raw = Array.isArray(anchor.value) ? anchor.value : (anchor.value as { items?: unknown[] })?.items
-    const points = normalizeAnchors(anchor.value).filter(point => toLngLat(point.lon, point.lat))
-    if (!Array.isArray(raw) || raw.length !== points.length || new Set(points.map(point => point.code)).size !== points.length) {
-      state.anchors = '格式异常'
-      cachedAnchors = undefined
-    } else {
-      anchors.value = points
-      state.anchors = points.length + ' 个'
-    }
-  } else state.anchors = '读取异常'
-  if (missing(zone)) {
-    state.zones = '未配置'
-    hazardDocument.value = { type: 'FeatureCollection', features: [] }
-  } else if (zone.status === 'fulfilled') {
-    const { polygons, rejected } = buildHazardZoneLayer(zone.value)
-    hazardDocument.value = zone.value
-    state.zones = polygons.length + ' 个' + (rejected.length ? '，' + rejected.length + ' 个异常' : '')
-    if (rejected.length) cachedZones = undefined
-  } else state.zones = '读取异常'
-  geoState.value = state
-  if (state.anchors === '未配置' || state.anchors.includes('异常')) messages.push('区域定位点' + state.anchors + '，已有站点坐标仍可使用。')
-  if (state.zones === '未配置' || state.zones.includes('异常')) messages.push('灾害分区' + state.zones + '，请以研判记录为准。')
-  return messages
-}
-
 /** 区域过滤走后端真实查询参数（`api/routers/` 的 telemetry/warnings 都收 region_code），不在前端假过滤。 */
 async function load(): Promise<void> {
   loading.value = true
@@ -679,8 +619,7 @@ async function loadOverviewGeography(): Promise<void> {
 }
 
 function refreshMap(): void {
-  cachedAnchors = undefined
-  cachedZones = undefined
+  clearGeography()
   if (overviewEmbedded.value) {
     emit('refresh')
     void loadOverviewGeography()

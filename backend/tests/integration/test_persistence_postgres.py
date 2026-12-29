@@ -346,6 +346,7 @@ class TestMigrations:
             "017_dataset_vector_index.sql",
             "018_receipt_recovery.sql",
             "019_overview_source.sql",
+            "020_workflow_drafts.sql",
         ]
         assert {r["name"]: r["checksum"] for r in ledger} == {
             path.name: checksum(path.read_text(encoding="utf-8")) for path in migration_files()
@@ -891,6 +892,31 @@ class TestWarningAndTaskPersistence:
 
 
 class TestWorkflowPersistence:
+    async def test_draft_survives_restart_and_rejects_stale_writers(self, store: PostgresStore) -> None:
+        from aegis.persistence.workflow_store import PostgresWorkflowPersistence
+        from aegis.workflow.drafts import DraftService
+        from aegis.workflow.errors import WorkflowAppError, WorkflowErrorCode
+        from aegis.workflow.store import WorkflowRepository
+
+        persistence = PostgresWorkflowPersistence(store)
+        writer = DraftService(WorkflowRepository(), persistence=persistence)
+        initial = await writer.create("现场研判")
+        document = initial.document.model_copy(update={"name": "区域降雨核对"})
+        saved = await writer.put(initial.lineage_id, document, base_revision=1)
+        fresh = PostgresStore(dsn=DSN)
+        try:
+            await fresh.connect(start_buffer=False)
+            other = DraftService(WorkflowRepository(), persistence=PostgresWorkflowPersistence(fresh))
+            assert await other.get(initial.lineage_id) == saved
+            with pytest.raises(WorkflowAppError) as stale:
+                await persistence.save_draft(saved)
+            assert stale.value.code == WorkflowErrorCode.REVISION_CONFLICT
+            assert stale.value.details["server_revision"] == 2
+            current = await other.put(saved.lineage_id, initial.document, base_revision=2)
+            assert await writer.get(initial.lineage_id) == current
+        finally:
+            await fresh.close()
+
     async def test_definition_and_instance_with_node_states_round_trip(self, store: PostgresStore) -> None:
         from aegis.workflow.model import EdgeDef, InstanceStatus, NodeDef, NodeRun, RetryPolicy, WorkflowDef, WorkflowInstance
 

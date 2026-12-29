@@ -59,6 +59,14 @@ class DraftStorePort(Protocol):
     def save(self, draft: WorkflowDraft) -> WorkflowDraft: ...
 
 
+class DraftPersistencePort(Protocol):
+    """持久化模式的读取和原子版本检查，写入完成后才能向用户确认。"""
+
+    async def load_draft(self, lineage_id: str) -> WorkflowDraft | None: ...
+
+    async def save_draft(self, draft: WorkflowDraft) -> None: ...
+
+
 class PreviewStorePort(Protocol):
     """批次 E 的试运行账本；先占住端口，实现不参与批次 A 的发布路径。"""
 
@@ -71,6 +79,7 @@ class PreviewStorePort(Protocol):
 
 __all__ = [
     "Clock",
+    "DraftPersistencePort",
     "DraftStorePort",
     "IdFactory",
     "PreviewStorePort",

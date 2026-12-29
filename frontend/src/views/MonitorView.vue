@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { metricLabels, qualityLabels, readingSources } from '@/utils/telemetryLabels'
 import {
   Alert as AAlert,
   Button as AButton,
@@ -162,18 +163,6 @@ const chartSources = computed(() => {
 })
 const activeSource = computed(() => chartSources.value.find((source) => source.id === chartSource.value) ?? chartSources.value[0])
 const chartReadings = computed(() => activeSource.value?.readings ?? [])
-const qualityLabels: Record<TelemetryReading['quality_flag'], string> = {
-  ok: '有效', suspect: '可疑', missing: '缺测', drift: '漂移',
-}
-const metricLabels: Record<string, string> = {
-  rain_10min: '10 分钟降雨', debris_level: '沟道泥位',
-  precip_mm_h: '小时降水', rain_cumulative_24h: '24 小时降水',
-}
-const readingSources: Record<string, string> = {
-  simulator: '模拟数据', mqtt: 'MQTT 遥测', weather_api: '气象接口',
-  'mqtt:time-missing': '缺少时刻 · 暂用接收时间', 'mqtt:timezone-unknown': '观测时区待核实',
-  precip_daily: '降水归档', precip_hourly: '降水归档',
-}
 const rowKey = (row: TelemetryReading) => JSON.stringify([row.station_id, row.metric, row.observed_at, row.ingested_at, row.source])
 
 /**

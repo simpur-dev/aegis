@@ -12,6 +12,7 @@
  * 跑法（与地图视觉门禁同一档：构建产物 + 本机 chromium）：
  *   npx playwright test e2e/ui-overlap.spec.ts
  */
+import { checkEmptyMonitor, stubOverview } from './emptyOverview'
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test'
 
 /**
@@ -30,7 +31,7 @@ const settle = async (page: Page): Promise<void> => {
  * 应用侧栏/顶栏/页脚整块不渲染（`App.vue:immersive`），页面自己的 56px 编辑器头部才是外壳。
  * 用一支联合选择器，让所有"等页面起来"的既有判据在两套外壳下都成立。
  */
-const READY = '.page-head, .map-atlas-title, [data-testid="editor-header"]'
+const READY = '[data-testid="dashboard-refresh"], .page-head, .map-atlas-title, [data-testid="editor-header"]'
 const immersivePath = (path: string): boolean => path === '/workflow'
 
 for (const [width, height] of [[1440, 900], [390, 844], [320, 640]] as const) {
@@ -126,19 +127,12 @@ for (const [width, height] of [[320, 640], [390, 844]]) {
     const requests: string[] = []
     page.on('request', request => requests.push(new URL(request.url()).pathname))
     const asOf = '2026-11-30T10:00:00Z'
-    const empty = { field: 0, drill: 0, replay: 0, unverified: 0 }
+    await stubOverview(page, 10)
     const section = (data: object) => ({ status: 'ready', as_of: asOf, data })
-    await page.route('**/api/v1/overview', route => route.fulfill({ json: {
-      scope: { region_code: null, metric: null, risk_window: 20 }, generated_at: asOf,
-      alerts: section({ urgent_count: 10, urgent_drill_count: 10, source_counts: { ...empty, drill: 10 } }),
-      workflows: section({ waiting_count: 0, source_counts: empty }),
-      risk: section({ items: [], field_regions_assessed: 0 }), warnings: section({ items: [] }),
-      monitor: section({ stations: [], readings: [], metrics: [], unlocated_count: 0 }),
-    } }))
     await page.route('**/api/v1/overview/inbox?*', route => route.fulfill({ json: section({
       total: 10, items: Array.from({ length: 5 }, (_, i) => ({
         id: `wrn_${i}`, title: '监测区域泥石流演练预警', status: 'raised', created_at: asOf,
-        source: 'drill', level: 1, region_code: '540121',
+        source: 'drill', level: 1, region_code: '540121', workflow_id: null,
       })),
     }) }))
     await page.goto('/dashboard')
@@ -568,7 +562,7 @@ for (const width of WIDTHS) {
         expect(r.overlapCount, `${name}@${width} 重叠明细：\n${r.overlap.join('\n')}`).toBe(0)
         expect(r.beyondCount, `${name}@${width} 有内容出屏：\n${r.beyond.join('\n')}`).toBe(0)
         expect(r.clippedCount, `${name}@${width} 有文字被裁：\n${r.clipped.join('\n')}`).toBe(0)
-        expect(r.foldedCount, `${name}@${width} 有按钮文字折行（"打/开"竖排）：\n${r.folded.join('\n')}`).toBe(0)
+        expect(r.foldedCount, `${name}@${width} 短标题、表头或按钮文字发生折行：\n${r.folded.join('\n')}`).toBe(0)
         expect(r.navClip, `${name}@${width} 外壳把内容裁掉了（列宽不够）：\n${r.navClip.join('\n')}`).toHaveLength(0)
         expect(
           r.navTruncated,
@@ -680,7 +674,7 @@ for (const width of [1440, 1280, 1100, 1000]) {
         expect(r.overlapCount, `${c.name}@${width} 弹层内重叠：\n${r.overlap.join('\n')}`).toBe(0)
         expect(r.beyondCount, `${c.name}@${width} 弹层内出屏：\n${r.beyond.join('\n')}`).toBe(0)
         expect(r.clippedCount, `${c.name}@${width} 弹层内文字被裁：\n${r.clipped.join('\n')}`).toBe(0)
-        expect(r.foldedCount, `${c.name}@${width} 弹层内按钮折行：\n${r.folded.join('\n')}`).toBe(0)
+        expect(r.foldedCount, `${c.name}@${width} 弹层短标题、表头或按钮折行：\n${r.folded.join('\n')}`).toBe(0)
         expect(r.lowContrastCount, `${c.name}@${width} 弹层内对比度不足：\n${r.lowContrast.join('\n')}`).toBe(0)
       })
     }
@@ -784,7 +778,7 @@ for (const width of [1440, 1100]) {
         expect(r.overlapCount, `${name}@${width} 故障态重叠：\n${r.overlap.join('\n')}`).toBe(0)
         expect(r.beyondCount, `${name}@${width} 故障态出屏：\n${r.beyond.join('\n')}`).toBe(0)
         expect(r.clippedCount, `${name}@${width} 故障态文字被裁：\n${r.clipped.join('\n')}`).toBe(0)
-        expect(r.foldedCount, `${name}@${width} 故障态按钮折行：\n${r.folded.join('\n')}`).toBe(0)
+        expect(r.foldedCount, `${name}@${width} 故障态短标题、表头或按钮折行：\n${r.folded.join('\n')}`).toBe(0)
         expect(r.lowContrastCount, `${name}@${width} 故障态对比度不足：\n${r.lowContrast.join('\n')}`).toBe(0)
         expect(r.heroLowCount, `${name}@${width} 故障态页头按钮读不清：\n${r.heroLow.join('\n')}`).toBe(0)
         expect(r.navClip, `${name}@${width} 故障态顶栏静默裁字：\n${r.navClip.join('\n')}`).toHaveLength(0)
@@ -807,20 +801,10 @@ ${r.navTruncated.join('\n')}`,
 test.describe('空数据态不变量 @1440', () => {
   test.beforeEach(async ({ page }) => {
     await page.setViewportSize({ width: 1440, height: 900 })
-    await page.route('**/api/v1/overview', (route) => {
-      const asOf = '2026-11-30T10:00:00Z'
-      const empty = <T,>(data: T) => ({ status: 'empty', as_of: asOf, data })
-      return route.fulfill({ json: {
-        scope: { region_code: null, metric: null, risk_window: 20 }, generated_at: asOf,
-        alerts: empty({ urgent_count: 0, urgent_drill_count: 0 }), workflows: empty({ waiting_count: 0 }),
-        risk: empty({ items: [] }), warnings: empty({ items: [] }),
-        monitor: empty({ stations: [], readings: [], metrics: [], unlocated_count: 0 }),
-      } })
-    })
+    await stubOverview(page)
     await page.route('**/api/v1/warnings*', (route) => route.fulfill({ json: { items: [], total: 0, count: 0 } }))
     await page.route('**/api/v1/events*', (route) => route.fulfill({ json: { items: [], count: 0 } }))
     await page.route('**/api/v1/telemetry*', (route) => route.fulfill({ json: { items: [], count: 0 } }))
-    await page.route('**/api/v1/agents*', (route) => route.fulfill({ json: { items: [], count: 0, online: 0 } }))
     await page.route('**/api/v1/collaboration*', (route) => route.fulfill({ json: { items: [], count: 0 } }))
     await page.route('**/api/v1/stations*', (route) => route.fulfill({ json: { items: [], count: 0 } }))
   })
@@ -838,22 +822,29 @@ test.describe('空数据态不变量 @1440', () => {
       const empty = await page.evaluate(() => {
         /* 只认 .empty-hero：上一版写了 '.empty-hero, .ant-empty'，于是态势页其实是
            匹配到了风险网格那块 a-empty 才过的——空态判据不能认"页面上随便哪块空态" */
-        const heroes = [...document.querySelectorAll('.empty-hero')].map((el) => ({
+        const visible = (selector: string) => Array.from(document.querySelectorAll<HTMLElement>(selector))
+          .filter(el => {
+            const box = el.getBoundingClientRect()
+            return el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) &&
+              box.width > 0 && box.height > 0 && box.bottom > 0 && box.top < innerHeight &&
+              box.right > 0 && box.left < innerWidth
+          })
+        const heroes = visible('.empty-hero').map((el) => ({
           text: (el.textContent ?? '').replace(/\s+/g, ' ').trim().slice(0, 30),
           action: !!el.querySelector('.empty-hero__action'),
         }))
         /* antd 那句默认的"暂无数据"不算空态：它只说"这里没有东西"，
            不说为什么没有、下一步去哪。地图页真机就量到过它和"全部要素均已落到图上"叠在一起。 */
-        const bare = [...document.querySelectorAll('.ant-empty-description')].filter(
+        const bare = visible('.ant-empty-description').filter(
           (el) => (el.textContent ?? '').trim() === '暂无数据',
         ).length
         /* 自己写了说明的那类空态（地图的"未选中要素"）也算空态，只是它不需要"下一步去哪"——
            它是选择提示，不是"数据缺席"。 */
-        const custom = [...document.querySelectorAll('.ant-empty')].filter((el) => {
+        const custom = visible('.ant-empty').filter((el) => {
           const d = (el.querySelector('.ant-empty-description')?.textContent ?? '').trim()
           return d !== '' && d !== '暂无数据'
         }).length
-        return { heroes, bare, custom, overviewEmpty: document.querySelectorAll('.overview-empty').length, inCard: document.querySelectorAll('.ant-card .ant-empty').length }
+        return { heroes, bare, custom, overviewEmpty: visible('.overview-empty').length, inCard: visible('.ant-card .ant-empty').length }
       })
       console.log(
         `EMPTY ${name} leaves=${r.leafCount} overlap=${r.overlapCount} clipped=${r.clippedCount} folded=${r.foldedCount} lowContrast=${r.lowContrastCount} heroes=${empty.heroes.length} withAction=${empty.heroes.filter((h) => h.action).length} bare=${empty.bare} custom=${empty.custom} inCard=${empty.inCard}`,
@@ -878,12 +869,11 @@ test.describe('空数据态不变量 @1440', () => {
       }
       if (name === 'dashboard') {
         await expect(page.locator('#risk-map').getByRole('link', { name: '全屏查看' })).toHaveAttribute('href', '/map?view=tibet&basemap=amap&style=satellite')
-        await page.getByRole('button', { name: '展开监测' }).click()
-        await expect(page.locator('#monitor').getByRole('link', { name: '查看数据摄取批次' })).toBeVisible()
+        await checkEmptyMonitor(page)
       }
       expect(r.overlapCount, `${name} 空态重叠：\n${r.overlap.join('\n')}`).toBe(0)
       expect(r.clippedCount, `${name} 空态文字被裁：\n${r.clipped.join('\n')}`).toBe(0)
-      expect(r.foldedCount, `${name} 空态按钮折行：\n${r.folded.join('\n')}`).toBe(0)
+      expect(r.foldedCount, `${name} 空态短标题、表头或按钮折行：\n${r.folded.join('\n')}`).toBe(0)
       expect(r.lowContrastCount, `${name} 空态对比度不足：\n${r.lowContrast.join('\n')}`).toBe(0)
       expect(r.englishEmptyCount, `${name} 空态出现纯英文文案：\n${r.englishEmpty.join('\n')}`).toBe(0)
     })
@@ -2698,29 +2688,7 @@ test.describe('减动效与动画中的可读性 @1440', () => {
    * 与 `getAnimations 里还有 9 条 running`——**reduce 名单原先只列了我们自己写的三条，antd 那几支没进去**。
    * 状态类缺陷要显式制造（延迟接口让加载态常驻），不然这条判据只在碰巧有请求在飞时才有效。
    */
-  test('antd 的加载态（按钮转圈 / Spin 点）在减动效下也不许转', async ({ page }) => {
-    await page.setViewportSize({ width: 1440, height: 900 })
-    await page.emulateMedia({ reducedMotion: 'no-preference' })
-    await page.route('**/api/**', async (route) => {
-      await new Promise((resolve) => setTimeout(resolve, 6_000))
-      await route.continue()
-    })
-    await page.goto('/dashboard')
-    await page.waitForSelector(READY, { timeout: 45_000 })
-    await page.waitForTimeout(1_500)
-    const normal = await page.evaluate(scanMotion)
-    const spinNames = normal.infinite.filter((line) => /loading|spin|ant/i.test(line))
-    await page.emulateMedia({ reducedMotion: 'reduce' })
-    await page.waitForTimeout(600)
-    const reduced = await page.evaluate(scanMotion)
-    console.log(
-      `REDUCED-LOADING normal-infinite=${normal.infinite.length} spin=${spinNames.length} running=${normal.running} reduced=${reduced.infinite.length} reducedRunning=${reduced.running}`,
-    )
-    expect(spinNames.length, '没造出加载态动画——route 延迟没生效，判据在空跑').toBeGreaterThanOrEqual(1)
-    expect(reduced.infinite, `减动效下还在转：\n${reduced.infinite.join('\n')}`).toHaveLength(0)
-    expect(reduced.running, `减动效下 getAnimations 仍有 ${reduced.running} 条无限动画在跑`).toBe(0)
-    await page.screenshot({ path: 'test-results/ui-audit/reduced-motion-loading.png' })
-  })
+  // 请求中的按钮与减动效切换由 layout-contracts.spec.ts 在指标页验证。
 
   const motionContrast = (): Array<{ where: string; need: number; worst: number; samples: string }> => {
     type RGBA = { r: number; g: number; b: number; a: number }
@@ -3204,7 +3172,7 @@ test.describe('深色主题换肤', () => {
       expect(r.overlapCount, `${name} 深色重叠：\n${r.overlap.join('\n')}`).toBe(0)
       expect(r.beyondCount, `${name} 深色出屏：\n${r.beyond.join('\n')}`).toBe(0)
       expect(r.clippedCount, `${name} 深色文字被裁：\n${r.clipped.join('\n')}`).toBe(0)
-      expect(r.foldedCount, `${name} 深色按钮折行：\n${r.folded.join('\n')}`).toBe(0)
+      expect(r.foldedCount, `${name} 深色主题短标题、表头或按钮折行：\n${r.folded.join('\n')}`).toBe(0)
       expect(r.lowContrastCount, `${name} 深色对比度不足：\n${r.lowContrast.join('\n')}`).toBe(0)
       await page.screenshot({ path: `test-results/ui-audit/dark-${name}.png` })
     })

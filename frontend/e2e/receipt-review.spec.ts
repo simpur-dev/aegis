@@ -61,7 +61,7 @@ test('预警追溯在失败、未命中和响应不匹配时都不展示其他�
 })
 
 for (const width of [320, 390]) {
-  test(`告警与任务在 ${width}px 可搜索且页头助手可用`, async ({ page }) => {
+  test(`告警与任务在 ${width}px 可搜索且底栏助手可用`, async ({ page }) => {
     await page.setViewportSize({ width, height: width === 320 ? 640 : 844 })
     await page.goto('/warnings')
     await expect(page).toHaveURL(/\/warnings$/)

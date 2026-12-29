@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from itertools import permutations
 from typing import Any
 
 import httpx
@@ -90,6 +91,66 @@ def _frames(body: str) -> list[dict[str, Any]]:
             continue  # `: keep-alive` 一类的注释帧不是业务事件
         rows.append(json.loads(line[len("data: ") :]))
     return rows
+
+
+@pytest.mark.asyncio
+async def test_independent_queries_stream_in_order(container: PlatformContainer, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A single SSE turn must preserve both typed results in either order."""
+    from scripts.assistant_s0 import SINGLES
+
+    from aegis.services.assistant.actions import research
+
+    class NoRuns:
+        def list(self, **kwargs: Any) -> list[Any]:
+            return []
+
+    monkeypatch.setattr(research, "get_run_service", NoRuns)
+    async with _client(container) as client:
+        for (q, a), (r, b) in permutations(SINGLES, 2):
+            message = q + "，并" + r
+            frames = _frames((await client.post("/api/v1/assistant/chat", json={"message": message})).text)
+            assert [f["type"] for f in frames] == ["meta", "intent", "status", "result", "intent", "status", "result", "answer", "done"], (
+                message
+            )
+            assert [f["action"] for f in frames if f["type"] == "result"] == [a, b]
+            assert [frames[3]["step_index"], frames[6]["step_index"]] == [1, 2]
+            assert frames[-2]["completed_steps"] == frames[-2]["requested_steps"] == 2
+            assert "1. " in frames[-2]["text"] and "\n2. " in frames[-2]["text"]
+
+
+@pytest.mark.asyncio
+async def test_read_steps_have_local_filters_and_never_create_proposals(container: PlatformContainer) -> None:
+    async with _client(container) as client:
+
+        async def ask(message: str) -> list[dict[str, Any]]:
+            response = await client.post("/api/v1/assistant/chat", json={"message": message}, headers=DUTY_HEADERS)
+            frames = _frames(response.text)
+            assert not any(f["type"] in {"proposal", "error", "rejected"} for f in frames)
+            assert frames[-1]["type"] == "done"
+            return frames
+
+        for phrase in ("查询最近 2 条预警，并查询最近 4 条处置链路", "查两条预警和四条链路", "先查两条预警，再查四条链路"):
+            frames = await ask(phrase)
+            assert [f["args"] for f in frames if f["type"] == "intent"] == [{"limit": 2}, {"limit": 4}], phrase
+            assert frames[-2]["completed_steps"] == 2
+        frames = await ask("查询 540121 昨天 2 条演练滑坡预警，并查询 540221 最近4条回放链路")
+        first, second = (f["args"] for f in frames if f["type"] == "intent")
+        assert first["limit"] == 2 and first["region_code"] == "540121" and first["source"] == "drill"
+        assert first["hazard_type"] == "landslide" and first["since"] < first["until"]
+        assert second == {"limit": 4, "region_code": "540221", "source": "replay"}
+        for text in (
+            "只查预警，并发起演练",
+            "查询预警，并不要通知值班长",
+            "查预警，并提交人工上报 540121 泥位抬升",
+            "查询预警，并查询 0 条链路",
+        ):
+            frames = await ask(text)
+            assert [f["action"] for f in frames if f["type"] == "result"] == ["warning.list"], text
+            assert frames[-2]["completed_steps"] == 1 and "未完成" in frames[-2]["text"]
+        frames = await ask("查询预警，并查询四条链路，并查询站点台账")
+        assert frames[-2]["completed_steps"] == 3
+        frames = await ask("查询 540121 的预警，并查询 540221 的预警")
+        assert [f["args"]["region_code"] for f in frames if f["type"] == "intent"] == ["540121", "540221"]
 
 
 @pytest.mark.asyncio

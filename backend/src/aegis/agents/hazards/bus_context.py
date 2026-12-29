@@ -135,7 +135,7 @@ class BusContext:
     def ensure_budget(self) -> int:
         """派腿前先看预算还在不在；耗尽就快速失败，不发起注定超期的请求。"""
         remaining = self.remaining_budget_ms()
-        if remaining is not None and remaining <= _MIN_USABLE_BUDGET_MS:
+        if self.outer_deadline_ms is not None and remaining is not None and remaining <= _MIN_USABLE_BUDGET_MS:
             raise AegisError(
                 f"闭环预算已耗尽（外层 {self.outer_deadline_ms}ms，已用 {int(self.outer_deadline_ms - remaining)}ms）：不再派腿",
                 detail={"caller": self.caller_id, "outer_deadline_ms": self.outer_deadline_ms},

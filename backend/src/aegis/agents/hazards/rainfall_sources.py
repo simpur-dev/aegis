@@ -288,7 +288,7 @@ def nearest_isd_station(latitude: float, longitude: float, *, stations=None, max
         )
         if best_km is None or distance < best_km:
             best, best_km = station, distance
-    if best is None or best_km > max_km:
+    if best is None or best_km is None or best_km > max_km:
         return None
     return {**best, "distance_km": round(best_km, 2)}
 

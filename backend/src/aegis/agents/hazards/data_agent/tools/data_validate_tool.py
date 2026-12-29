@@ -16,6 +16,26 @@
 """
 
 from datetime import UTC, datetime
+from typing import TypedDict
+
+
+class QualityAnomaly(TypedDict):
+    event_id: str | None
+    field: str
+    value: object
+    reason: str
+
+
+class QualityReport(TypedDict):
+    total_records: int
+    complete_records: int
+    incomplete_records: int
+    missing_fields_summary: dict[str, int]
+    anomalies: list[QualityAnomaly]
+    completeness_ratio: float
+    is_valid: bool
+    expired_records: int
+    validation_reason: str
 
 
 def data_validate_tool(
@@ -25,7 +45,7 @@ def data_validate_tool(
     allowed_values: dict | None = None,
     max_age_hours: float | None = None,
     as_of: datetime | None = None,
-) -> dict:
+) -> QualityReport:
     """检查数据质量（灾种无关）。
 
     参数:
@@ -43,7 +63,7 @@ def data_validate_tool(
     events = processed_data.get("events", [])
     total_count = len(events)
 
-    quality_report = {
+    quality_report: QualityReport = {
         "total_records": total_count,
         "complete_records": 0,
         "incomplete_records": 0,
@@ -52,6 +72,7 @@ def data_validate_tool(
         "completeness_ratio": 0.0,
         "is_valid": False,
         "expired_records": 0,
+        "validation_reason": "",
     }
 
     # ---------- 逐记录检查 ----------

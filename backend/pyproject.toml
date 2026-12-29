@@ -171,16 +171,7 @@ disallow_untyped_defs = true
 warn_return_any = true
 no_implicit_optional = true
 
-# 外部交付的智能体模块（并入自 hazard-landslide-agent，2026-11-09）：**精确到错误码**地豁免，
-# 不是整模块 ignore_errors —— 下面这些错误码全部来自"她的代码用松散的 `dict` 注解"与
-# "langgraph 1.x 的泛型收紧"，不是真缺陷；真缺陷类（name-defined / return-value / call-arg /
-# assignment / attr-defined 之外的语法与契约错误）照常会被抓到。
-#   type-var   —— langgraph 的 `add_node` 要求节点入参类型与 State 一致，她的节点签名是 `(state: dict)`；
-#   arg-type   —— 同源（TypedDict 与 dict 参数互传）；
-#   attr-defined / index / operator —— `dict` 无参数注解导致值被推成 `object`；
-#   union-attr —— `sys.stdout` 的静态类型是 TextIO，`reconfigure` 是 TextIOWrapper 的方法；
-#   abstract   —— 仿真模型的抽象基类在测试替身里被直接实例化。
-# 记录在案：这不是"降低质量"，而是把外部交付代码的类型债**记在明处**而不是混进全仓口径。
+# 对灾种研究的节点、数据解析与报告构建一并检查函数体。
 [[tool.mypy.overrides]]
 module = ["aegis.agents.hazards.*"]
-disable_error_code = ["type-var", "arg-type", "attr-defined", "index", "operator", "union-attr", "abstract"]
+check_untyped_defs = true

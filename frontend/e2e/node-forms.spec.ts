@@ -132,13 +132,17 @@ test('通报内容清空后必填红字落在它下面；上游候选与变量�
   await expect(page.locator('[data-testid="node-ref-empty"]')).toContainText('先在画布上连线')
   const judgeBox = await page.locator('.wf-node', { hasText: '阈值判断' }).first().boundingBox()
   expect(judgeBox, '阈值判断量不到盒子').not.toBeNull()
-  if (source && judgeBox) {
-    await page.mouse.move(source.x + source.width / 2, source.y + source.height / 2)
+  // 打开右栏时画布会平移以避开面板，不能沿用第一条连线时的屏幕坐标。
+  const fetchHandle = await page.locator(`[data-id="${fetchId}"] .vue-flow__handle.source`).boundingBox()
+  expect(fetchHandle, '第二次连线时数据接入没有出线圆点').not.toBeNull()
+  if (fetchHandle && judgeBox) {
+    await page.mouse.move(fetchHandle.x + fetchHandle.width / 2, fetchHandle.y + fetchHandle.height / 2)
     await page.mouse.down()
     await page.mouse.move(judgeBox.x + 8, judgeBox.y + 16, { steps: 12 })
     await page.mouse.up()
     await page.waitForTimeout(700)
   }
+  await expect(page.locator('.vue-flow__edge-path'), '第二次拖线应保留两条连线').toHaveCount(2)
   await selectNode(page, '阈值判断')
   await page.locator('[data-testid="panel-node"]').click()
   const upstream = page.locator('[data-testid="field-upstream"] select')

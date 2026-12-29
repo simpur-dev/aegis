@@ -446,7 +446,13 @@ export interface MetaFrame {
   context_reset?: boolean
 }
 
-export interface IntentFrame {
+/** 同一轮组合查询中的序号。缺参的步骤可能只有意图而没有结果帧。 */
+interface QueryStep {
+  step_index?: number
+  step_count?: number
+}
+
+export interface IntentFrame extends QueryStep {
   type: 'intent'
   action: string | null
   args: Record<string, unknown>
@@ -467,7 +473,7 @@ export interface RejectedFrame {
   action?: string
 }
 
-export interface StatusFrame {
+export interface StatusFrame extends QueryStep {
   type: 'status'
   text: string
 }
@@ -494,7 +500,7 @@ export interface ProposalFrame {
 }
 
 /** `result` 帧是 `{action, ...payload}` 平铺的（services/assistant.py:511），payload 形状随动作而变。 */
-export interface ResultFrame {
+export interface ResultFrame extends QueryStep {
   type: 'result'
   action: string
   [key: string]: unknown
@@ -513,6 +519,8 @@ export function hasPlanSteps(result?: ResultFrame): result is ResultFrame & {
 export interface AnswerFrame {
   type: 'answer'
   text: string
+  requested_steps?: number
+  completed_steps?: number
 }
 
 export interface ErrorFrame {

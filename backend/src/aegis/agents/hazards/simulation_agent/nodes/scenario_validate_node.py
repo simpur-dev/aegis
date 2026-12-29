@@ -25,6 +25,7 @@ from pydantic import BaseModel, Field
 from aegis.agents.core.meta import llm_call_meta
 from aegis.agents.core.prompts import build_prompt
 from aegis.agents.hazards.simulation_agent.llm_setup import get_simulation_llm
+from aegis.agents.hazards.simulation_agent.state import SimulationAgentState
 from aegis.agents.hazards.simulation_agent.tools.scenario_validate_tool import validate_scenarios_tool
 
 log = logging.getLogger("aegis.agents.hazards.simulation_agent.nodes.scenario_validate_node")
@@ -38,7 +39,7 @@ class ScenarioReview(BaseModel):
     recommendation: str = Field(description="proceed / retry / fail")
 
 
-def scenario_validate_node(state: dict) -> dict:
+def scenario_validate_node(state: SimulationAgentState) -> dict:
     """情景校验节点。"""
     configs = state.get("scenario_configs", []) or []
     hazard_raw = state.get("hazard_type", "") or ""

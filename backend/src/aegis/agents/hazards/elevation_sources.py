@@ -270,6 +270,7 @@ def resolution_statement(source_id: str, processed_resolution_m: float | None = 
         return {"source_id": source_id, "available": False, "reason": "来源未登记"}
     original = source.get("resolution_m") or []
     finest_original = min(original) if original else None
+    claims: list[str] = []
     statement = {
         "source_id": source_id,
         "name": source.get("name"),
@@ -277,14 +278,12 @@ def resolution_statement(source_id: str, processed_resolution_m: float | None = 
         "finest_original_resolution_m": finest_original,
         "processed_resolution_m": processed_resolution_m,
         "resampled": bool(processed_resolution_m and finest_original and processed_resolution_m != finest_original),
-        "claims": [],
+        "claims": claims,
     }
     if processed_resolution_m and finest_original and processed_resolution_m < finest_original:
-        statement["claims"].append(
-            f"处理后 {processed_resolution_m} m 网格**不改变**原始 {finest_original} m 分辨率；不得把它宣称为更高分辨率数据"
-        )
+        claims.append(f"处理后 {processed_resolution_m} m 网格**不改变**原始 {finest_original} m 分辨率；不得把它宣称为更高分辨率数据")
     if finest_original is not None and finest_original > 10.0:
-        statement["claims"].append(f"原始分辨率 {finest_original} m 不满足 ≤10 m；不得据此输出场地级危险性结论")
+        claims.append(f"原始分辨率 {finest_original} m 不满足 ≤10 m；不得据此输出场地级危险性结论")
     statement["supports_site_level_hazard"] = bool(finest_original is not None and finest_original <= 10.0)
     statement["unresolved_constraint"] = None if statement["supports_site_level_hazard"] else "高分辨率 DEM 仍是未解决的数据约束"
     return statement

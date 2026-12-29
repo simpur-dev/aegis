@@ -223,7 +223,9 @@ def assess_model(method_id: str) -> ModelReadiness:
 
     if software is None:
         verdict, reason = VERDICT_RESEARCH_ONLY, "软件侧档案缺失"
-    elif software.install_status == "installed_and_ran" or (substitute and substitute.get("status") == "installed_and_ran"):
+    elif software.install_status == "installed_and_ran":
+        verdict, reason = VERDICT_RUNNABLE_NOW, "该软件已安装并实际运行"
+    elif substitute and substitute.get("status") == "installed_and_ran":
         verdict = VERDICT_RUNNABLE_NOW
         reason = f"开源替代已安装并实际运行：{substitute['substitute']}（{substitute['evidence']}）"
     elif software.install_status == "implementable_in_house":

@@ -8,7 +8,8 @@ import { computed, ref } from 'vue'
 import { ApartmentOutlined, SearchOutlined } from '@ant-design/icons-vue'
 
 import FreshnessBar from '@/components/FreshnessBar.vue'
-import { confirmDiscardUnsaved } from './confirmDiscard'
+import { formatOperatingTime } from '@/utils/clock'
+import { beforeDraftChange } from './confirmDiscard'
 import { confirmArchive } from './confirmArchive'
 
 import type { DefinitionSummary } from '@/api/workflow'
@@ -18,9 +19,17 @@ import { useEditorContext } from './editor/context'
 
 const { catalog, document: documentStore, run } = useEditorContext()
 
+const emit = defineEmits<{ resume: [id: string] }>()
+
 const STANDARD_CHAIN_NAME = '标准五段处置链路'
 const query = ref('')
 const showArchived = ref(false)
+const recent = computed(() => {
+  const keyword = query.value.trim().toLocaleLowerCase()
+  return documentStore.recentDrafts.filter(row =>
+    !keyword || row.name.toLocaleLowerCase().includes(keyword) || row.id.includes(keyword),
+  )
+})
 const archivedCount = computed(() => catalog.definitions.filter((row) => row.status === 'archived').length)
 const visibleDefinitions = computed(() => {
   const keyword = query.value.trim().toLocaleLowerCase()
@@ -39,8 +48,7 @@ function open(row: DefinitionSummary): void {
       run.leaveInstance({ kind: 'draft' })
     }
   }
-  if (documentStore.hasUnsavedChanges) confirmDiscardUnsaved('打开这份定义', proceed)
-  else void proceed()
+  beforeDraftChange(documentStore, '打开这份定义', proceed)
 }
 
 /** 版本恢复会把那一版写成草稿（服务端状态），画布上有改动时先确认。 */
@@ -48,8 +56,7 @@ function restore(row: { workflow_id: string; version: number }): void {
   const proceed = async (): Promise<void> => {
     if (await documentStore.restoreVersion(row.workflow_id)) run.leaveInstance({ kind: 'draft' })
   }
-  if (documentStore.hasUnsavedChanges) confirmDiscardUnsaved(`恢复 v${row.version}`, proceed)
-  else void proceed()
+  beforeDraftChange(documentStore, `恢复 v${row.version}`, proceed)
 }
 
 /** 归档要确认（改了服务端状态、会停掉按名字取用的自动化）；取消归档是安全的反向动作，直接做。 */
@@ -109,6 +116,23 @@ function onDescription(event: Event): void {
         <SearchOutlined aria-hidden="true" />
         <input v-model="query" type="search" class="wf-def__input" aria-label="搜索工作流" placeholder="搜索流程名称或 ID" />
       </label>
+      <template v-if="recent.length">
+        <h4 class="wf-def__subtitle">最近草稿 · 本机</h4>
+        <ul class="wf-recents" aria-label="最近草稿">
+          <li v-for="row in recent" :key="row.id">
+            <button type="button" class="wf-recents__open" :title="row.name"
+              :disabled="documentStore.loading || (row.id === documentStore.lineageId && documentStore.autoSaveEnabled)"
+              @click="emit('resume', row.id)">
+              <strong>{{ row.name }}</strong>
+              <small>{{ row.nodes }} 个节点 · {{ formatOperatingTime(row.updatedAt).slice(5,16) }} 保存</small>
+              <span>{{ row.id === documentStore.lineageId && documentStore.autoSaveEnabled ? '当前' : '继续' }}</span>
+            </button>
+            <button type="button" class="wf-recents__remove" title="从本机列表移除，保留服务端草稿"
+              :aria-label="'从最近列表移除 ' + row.name" @click="documentStore.forgetDraft(row.id)">×</button>
+          </li>
+        </ul>
+      </template>
+      <h4 v-if="recent.length && visibleDefinitions.length" class="wf-def__subtitle">已发布流程</h4>
       <ul v-if="visibleDefinitions.length" class="wf-def__list">
         <li v-for="row in visibleDefinitions" :key="row.workflow_id" class="wf-def__list-item"
           :class="{ 'is-standard': row.name === STANDARD_CHAIN_NAME }">
@@ -127,8 +151,8 @@ function onDescription(event: Event): void {
           </button>
         </li>
       </ul>
-      <p v-else class="wf-def__empty">
-        {{ catalog.definitions.length === 0 ? '尚无已保存定义。' : (query.trim() ? '没有匹配的工作流。' : '当前没有启用的工作流。') }}
+      <p v-else-if="!recent.length" class="wf-def__empty">
+        {{ catalog.definitions.length === 0 && !query.trim() ? '尚无已发布流程。' : (query.trim() ? '没有匹配的工作流。' : '当前没有启用的工作流。') }}
       </p>
       <FreshnessBar
         :fetched-at="catalog.definitionsUpdatedAt"
@@ -212,6 +236,45 @@ function onDescription(event: Event): void {
 </template>
 
 <style scoped>
+.wf-recents {
+  display: grid;
+  gap: 5px;
+  max-height: 188px;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+.wf-recents li {
+  display: grid;
+  grid-template-columns: minmax(0,1fr) 34px;
+  align-items: center;
+  border: 1px solid var(--aeg-color-border);
+  border-radius: 11px;
+  background: var(--aeg-color-editor-panel);
+}
+.wf-recents button {
+  background: none;
+  color: var(--aeg-color-text);
+  border: none;
+  cursor: pointer;
+  font: inherit;
+  border-radius: 10px;
+}
+.wf-recents button:enabled:hover { background: var(--aeg-color-brand-soft); }
+.wf-recents button:disabled { cursor: default; }
+.wf-recents__open {
+  display: grid;
+  grid-template-columns: minmax(0,1fr) auto;
+  align-items: center;
+  gap: 4px;
+  text-align: left;
+  padding: 8px 10px;
+}
+.wf-recents strong { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; font-size: 13px; }
+.wf-recents small { color: var(--aeg-color-text-secondary); font-size: 12px; }
+.wf-recents span { grid-area: 1 / 2 / 3 / 3; font-size: 12px; color: var(--aeg-color-brand-hover); }
+.wf-recents .wf-recents__remove { min-height: 36px; font-size: 18px; color: var(--aeg-color-text-muted); }
 .wf-def {
   display: flex;
   flex-direction: column;

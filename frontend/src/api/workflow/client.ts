@@ -46,8 +46,8 @@ function normalizeError(error: unknown): WorkflowError {
   if (axios.isAxiosError(error)) {
     const status = error.response?.status ?? 0
     if (status === 0) {
-      const reason = error.code === 'ECONNABORTED' ? '请求超时' : error.message
-      return new WorkflowError('network_error', 0, `接口调用失败（网络）：${reason}`)
+      const reason = error.code === 'ECONNABORTED' ? '工作流请求超时' : '暂时无法连接工作流服务'
+      return new WorkflowError('network_error', 0, reason)
     }
     const decoded = decodeWorkflowError(error.response?.data, status)
     return new WorkflowError(decoded.code, status, decoded.message, decoded.details)

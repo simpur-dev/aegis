@@ -47,6 +47,7 @@ export interface ReviewAnalysis {
 }
 
 export interface ReviewItem {
+  archived?: boolean
   revision_of?: string
   review_id: string
   run_id?: string

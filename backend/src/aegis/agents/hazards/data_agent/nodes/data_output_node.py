@@ -115,33 +115,57 @@ def data_output_node(state: DataAgentState) -> dict[str, Any]:
         log.warning("[DataOutput] 用户数据解析失败: %s", exc)
         user_provided = {"provided": False, "is_simulated": False, "fields": {}, "notes": [], "caveats": []}
     events = processed_data_out.get("events") or []
+    kind = intent.get("study_kind")
+    terrain_options: dict[str, Any] = {}
+    if kind:
+        from aegis.agents.hazards.offline_assets import cached_dem, local_environment
+
+        environment = local_environment(processed_data_out, intent, hazard_type, str(state.get("region") or ""))
+        terrain_options["loader"] = cached_dem
     # 历史案例聚合放到地形之后做：跨区域相似案例要用本区地形做可比条件（见下方聚合块）。
 
-    try:
-        from aegis.agents.hazards.data_agent.tools.environment_probe import probe_current_environment
+    if not kind:
+        try:
+            from aegis.agents.hazards.data_agent.tools.environment_probe import probe_current_environment
 
-        environment = probe_current_environment(
-            str(state.get("region") or ""),
-            window_hours=min(int(intent.get("time_window_days") or 0) * 24, 720),
-        )
-    except Exception as exc:
-        environment = {
-            "region": str(state.get("region") or ""),
-            "available": False,
-            "factors": {},
-            "sources": [],
-            "unavailable": [],
-            "notes": [f"环境探测失败：{type(exc).__name__}: {exc}"],
-        }
-        log.warning("[DataOutput] 环境探测失败: %s", exc)
+            environment = probe_current_environment(
+                str(state.get("region") or ""),
+                window_hours=min(int(intent.get("time_window_days") or 0) * 24, 720),
+            )
+        except Exception as exc:
+            environment = {
+                "region": str(state.get("region") or ""),
+                "available": False,
+                "factors": {},
+                "sources": [],
+                "unavailable": [],
+                "notes": [f"环境探测失败：{type(exc).__name__}: {exc}"],
+            }
+            log.warning("[DataOutput] 环境探测失败: %s", exc)
 
     # ---------- 共享地形：同一份 SRTM DEM，按灾种只返回所需指标 ----------
     terrain_enabled = os.environ.get("AEGIS_TERRAIN_ENABLED", "1").strip().lower() not in ("0", "false", "off", "no")
-    if terrain_enabled:
+    if kind and not (environment.get("offline") or {}).get("dem"):
+        terrain = {
+            "available": False,
+            "reason": "本地没有对应的已核验地形瓦片" if kind in ("terrain", "susceptibility") else "当前研究不需要地形计算",
+            "is_mock": False,
+        }
+    elif terrain_enabled:
         try:
             from aegis.agents.hazards.data_agent.tools.terrain_features import build_terrain
 
-            terrain = build_terrain(str(state.get("region") or ""), hazard_type, intent)
+            options = dict(terrain_options)
+            if kind:
+                area = (processed_data_out.get("region_filter") or {})["study_area"]
+                options["study_point"] = {
+                    "latitude": area["center_latitude"],
+                    "longitude": area["center_longitude"],
+                    "name": state.get("region"),
+                    "adcode": area.get("adcode"),
+                    "source_name": area.get("source_name"),
+                }
+            terrain = build_terrain(str(state.get("region") or ""), hazard_type, intent, **options)
         except Exception as exc:  # 地形失败不阻断历史/环境链路：如实标记不可用
             terrain = {"available": False, "reason": f"地形处理失败：{type(exc).__name__}: {exc}", "is_mock": False}
             log.warning("[DataOutput] 地形处理失败: %s", exc)
@@ -150,7 +174,9 @@ def data_output_node(state: DataAgentState) -> dict[str, Any]:
 
     # ---------- 重点危险区域识别：历史事件 + DEM + 可用空间数据 ----------
     zones_enabled = os.environ.get("AEGIS_ZONES_ENABLED", "1").strip().lower() not in ("0", "false", "off", "no")
-    if zones_enabled:
+    if kind and (kind != "susceptibility" or not terrain.get("available")):
+        danger_zones = {"available": False, "zones": [], "reason": "未开展候选区计算", "is_mock": False}
+    elif zones_enabled:
         try:
             from aegis.agents.hazards.data_agent.tools.danger_zones import identify_danger_zones
 
@@ -162,6 +188,7 @@ def data_output_node(state: DataAgentState) -> dict[str, Any]:
                 terrain,
                 environment,
                 max_event_distance_km=float(_area.get("radius_km") or 0) or None,
+                **terrain_options,
             )
         except Exception as exc:
             danger_zones = {"available": False, "zones": [], "reason": f"重点区域识别失败：{type(exc).__name__}: {exc}", "is_mock": False}
@@ -175,7 +202,8 @@ def data_output_node(state: DataAgentState) -> dict[str, Any]:
     try:
         from aegis.agents.hazards.data_agent.tools.real_data_source import load_analog_candidates
 
-        analog_pool = load_analog_candidates(hazard_type)
+        if not kind:
+            analog_pool = load_analog_candidates(hazard_type)
     except Exception as exc:  # 候选池失败不阻断链路：如实记一条说明
         analog_pool = {"candidates": [], "unavailable": [{"name": "analog_pool", "reason": f"{type(exc).__name__}: {exc}"}]}
         log.warning("[DataOutput] 跨区域候选池加载失败: %s", exc)
@@ -206,6 +234,10 @@ def data_output_node(state: DataAgentState) -> dict[str, Any]:
     # 定量路径可用性：真实监测因子齐备才允许；历史目录本身永远不含监测矩阵字段。
     real_factor_count = len(environment.get("factors") or {})
     quantitative_ready = bool(real_factor_count) and not bool(processed_data_out.get("is_mock"))
+    if kind and status != "failed" and data_source == "historical_catalog" and not processed_data_out.get("is_mock"):
+        # 历史记录按目录字段评价，单独保留监测矩阵缺口。
+        data_sufficiency = {"sufficient": True, "reason": "已按研究范围检索目录，现场观测不参与本次数据质量评价。", "scope": "research"}
+        status = "success" if processed_data_out.get("catalog_status") == "ok" else "partial"
 
     log.info(
         f"[DataOutput] status={status} hazard_type={hazard_type} sufficient={data_sufficiency['sufficient']} "

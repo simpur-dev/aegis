@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /** 选中节点的定义编辑器：名称/失败策略/SLA/超时/重试 + 类型参数 + 参数体检。运行中操作见 RuntimeActions。 */
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 
 import { useUpstreamVariables } from '@/composables/workflow/useUpstreamVariables'
 import {
@@ -19,6 +19,7 @@ import {
 } from '@/utils/graph'
 
 import ConfigFields from './ConfigFields.vue'
+import ReadingPicker from './ReadingPicker.vue'
 import RuntimeActions from './RuntimeActions.vue'
 import ValidationList from './ValidationList.vue'
 import { nodeConfigIssues, referenceIssues } from './configValidation'
@@ -133,6 +134,23 @@ function onRetry(event: Event, key: 'max_attempts' | 'backoff_ms'): void {
   patch({ retry: { ...current, [key]: bounded } })
 }
 
+const parameterBox = ref<HTMLElement | null>(null)
+
+function revealField(key: string): void {
+  const field = [...(parameterBox.value?.querySelectorAll<HTMLElement>('[data-field]') ?? [])]
+    .find(el => el.dataset.field === key)
+  if (!field) return
+  field.scrollIntoView?.({ block: 'nearest' })
+  const control = field.querySelector<HTMLElement>('input:enabled, textarea:enabled, select:enabled, button:enabled')
+  const target = control ?? field
+  target.focus({ preventScroll: true })
+}
+
+function pickReading(region: string, metric: string): void {
+  if (!node.value || node.value.type !== 'data_fetch') return
+  patch({ config: { ...node.value.config, region_code: region, metric } })
+}
+
 function onConfig(next: Record<string, JsonValue>): void {
   patch({ config: next })
 }
@@ -155,70 +173,11 @@ function onConfig(next: Record<string, JsonValue>): void {
         <input class="wf-inspector__input" type="text" :maxlength="MAX_NODE_NAME_CHARS" :value="node.name" @input="onName" />
       </label>
 
-      <div class="wf-inspector__grid">
-        <label class="wf-inspector__row">
-          <span>SLA（毫秒）</span>
-          <input
-            class="wf-inspector__input"
-            type="number"
-            :min="SLA_MIN_MS"
-            :max="SLA_MAX_MS"
-            :value="node.sla_ms"
-            @change="onBudget($event, 'sla_ms')"
-          />
-        </label>
-        <label class="wf-inspector__row">
-          <span>超时（毫秒，上限＝SLA）</span>
-          <input
-            class="wf-inspector__input"
-            type="number"
-            :min="SLA_MIN_MS"
-            :max="node.sla_ms"
-            :value="node.timeout_ms"
-            @change="onBudget($event, 'timeout_ms')"
-          />
-        </label>
-      </div>
-      <p class="wf-inspector__hint">超时是单次执行硬上限，必须不大于 SLA。</p>
-
-      <label class="wf-inspector__row">
-        <span>失败策略</span>
-        <select class="wf-inspector__input" :value="node.on_failure" @change="onFailure">
-          <option v-for="[value, label] in failureOptions" :key="value" :value="value">{{ label }}</option>
-        </select>
-      </label>
-
-      <div class="wf-inspector__grid">
-        <label class="wf-inspector__row">
-          <span>重试次数（不含首次）</span>
-          <input
-            class="wf-inspector__input"
-            type="number"
-            min="0"
-            :max="MAX_ATTEMPTS"
-            :value="node.retry.max_attempts"
-            @change="onRetry($event, 'max_attempts')"
-          />
-        </label>
-        <label class="wf-inspector__row">
-          <span>重试退避（毫秒）</span>
-          <input
-            class="wf-inspector__input"
-            type="number"
-            min="0"
-            :max="MAX_BACKOFF_MS"
-            :value="node.retry.backoff_ms"
-            @change="onRetry($event, 'backoff_ms')"
-          />
-        </label>
-      </div>
-      <p class="wf-inspector__hint">
-        重试 0 表示不重试，修改会随草稿自动保存。
-      </p>
-
-      <fieldset class="wf-inspector__config">
+      <fieldset ref="parameterBox" class="wf-inspector__config">
         <legend>节点参数</legend>
-        <ValidationList :issues="issues" />
+        <ValidationList :issues="issues" :keys="meta?.fields.map(field => field.key)" @reveal="revealField" />
+        <ReadingPicker v-if="node.type === 'data_fetch' && documentStore.canEdit"
+          :region="node.config.region_code" :metric="node.config.metric" @pick="pickReading" />
         <ConfigFields
           :def="node"
           :disabled="!documentStore.canEdit"
@@ -228,6 +187,75 @@ function onConfig(next: Record<string, JsonValue>): void {
           @update:config="onConfig"
         />
       </fieldset>
+
+      <details :key="node.node_id" class="wf-settings" data-testid="node-settings">
+        <summary>
+          <span>执行设置</span>
+          <small>超时 {{ node.timeout_ms / 1000 }} 秒 · {{ ON_FAILURE_LABELS[node.on_failure] }}</small>
+        </summary>
+        <div class="wf-settings__body">
+          <div class="wf-inspector__grid">
+            <label class="wf-inspector__row">
+              <span>SLA（毫秒）</span>
+              <input
+                class="wf-inspector__input"
+                type="number"
+                :min="SLA_MIN_MS"
+                :max="SLA_MAX_MS"
+                :value="node.sla_ms"
+                @change="onBudget($event, 'sla_ms')"
+              />
+            </label>
+            <label class="wf-inspector__row">
+              <span>超时（毫秒，上限＝SLA）</span>
+              <input
+                class="wf-inspector__input"
+                type="number"
+                :min="SLA_MIN_MS"
+                :max="node.sla_ms"
+                :value="node.timeout_ms"
+                @change="onBudget($event, 'timeout_ms')"
+              />
+            </label>
+          </div>
+          <p class="wf-inspector__hint">超时是单次执行硬上限，必须不大于 SLA。</p>
+
+          <label class="wf-inspector__row">
+            <span>失败策略</span>
+            <select class="wf-inspector__input" :value="node.on_failure" @change="onFailure">
+              <option v-for="[value, label] in failureOptions" :key="value" :value="value">{{ label }}</option>
+            </select>
+          </label>
+
+          <div class="wf-inspector__grid">
+            <label class="wf-inspector__row">
+              <span>重试次数（不含首次）</span>
+              <input
+                class="wf-inspector__input"
+                type="number"
+                min="0"
+                :max="MAX_ATTEMPTS"
+                :value="node.retry.max_attempts"
+                @change="onRetry($event, 'max_attempts')"
+              />
+            </label>
+            <label class="wf-inspector__row">
+              <span>重试退避（毫秒）</span>
+              <input
+                class="wf-inspector__input"
+                type="number"
+                min="0"
+                :max="MAX_BACKOFF_MS"
+                :value="node.retry.backoff_ms"
+                @change="onRetry($event, 'backoff_ms')"
+              />
+            </label>
+          </div>
+          <p class="wf-inspector__hint">
+            重试 0 表示不重试，修改会随草稿自动保存。
+          </p>
+        </div>
+      </details>
     </fieldset>
 
     <p v-else class="wf-inspector__unknown" role="status">
@@ -251,14 +279,14 @@ function onConfig(next: Record<string, JsonValue>): void {
 .wf-inspector {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  padding: 12px;
-  overflow-y: auto;
+  gap: 10px;
+  min-width: 0;
+  padding: 10px;
 }
 .wf-inspector__editable {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 14px;
   min-width: 0;
   margin: 0;
   padding: 0;
@@ -277,11 +305,11 @@ function onConfig(next: Record<string, JsonValue>): void {
 }
 .wf-inspector__title {
   margin: 0;
-  font-size: 14px;
+  font-size: 16px;
 }
 .wf-inspector__id {
   color: var(--aeg-color-text-secondary);
-  font-size: 11px;
+  font-size: 12px;
 }
 .wf-inspector__desc {
   margin: 0;
@@ -299,51 +327,105 @@ function onConfig(next: Record<string, JsonValue>): void {
 .wf-inspector__row {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 5px;
   color: var(--aeg-color-text-secondary);
   font-size: 12px;
 }
 .wf-inspector__grid {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px;
 }
 .wf-inspector__input {
-  padding: 2px 6px;
-  border: 1px solid #d9d9d9;
-  border-radius: 4px;
-  font-size: 12px;
+  min-width: 0;
+  min-height: 36px;
+  padding: 6px 10px;
+  border: 1px solid var(--aeg-color-border-strong);
+  border-radius: 9px;
+  background: var(--aeg-color-sunken);
+  color: var(--aeg-color-text);
+  font-size: 13px;
+}
+.wf-inspector__input:focus-visible,
+.wf-inspector__config :deep(:focus-visible) {
+  outline: 2px solid var(--aeg-color-brand);
+  outline-offset: 1px;
 }
 .wf-inspector__hint {
   margin: 0;
   color: var(--aeg-color-text-secondary);
-  font-size: 11px;
-}
-.wf-inspector__config {
-  margin: 4px 0 0;
-  padding: 8px;
-  border: 1px solid #f0f0f0;
-  border-radius: 4px;
-}
-.wf-inspector__config legend {
-  padding: 0 4px;
-  color: var(--aeg-color-text-secondary);
   font-size: 12px;
 }
+.wf-inspector__config,
+.wf-settings {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.wf-inspector__config legend {
+  padding: 0 0 8px;
+  color: var(--aeg-color-text);
+  font-weight: 600;
+  font-size: 13px;
+}
+.wf-inspector__config :deep(.wf-issues) { margin-bottom: 10px; }
+.wf-settings {
+  border: 1px solid var(--aeg-color-border);
+  border-radius: 12px;
+  background: var(--aeg-color-editor-panel);
+}
+.wf-settings summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  padding: 8px 12px;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.wf-settings summary::-webkit-details-marker { display: none; }
+.wf-settings summary::after {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(45deg);
+}
+.wf-settings[open] summary::after { transform: rotate(225deg); }
+.wf-settings small {
+  margin-left: auto;
+  font-size: 12px;
+  color: var(--aeg-color-text-secondary);
+  font-weight: 400;
+}
+.wf-settings__body { display: grid; gap: 10px; padding: 0 12px 12px; }
 .wf-inspector__actions {
   display: flex;
+  flex-wrap: wrap;
+  align-items: center;
   gap: 8px;
 }
 .wf-inspector__button {
-  padding: 2px 8px;
-  border: 1px solid #d9d9d9;
-  border-radius: 4px;
-  background: #fff;
+  min-height: 36px;
+  padding: 4px 10px;
+  border: 1px solid var(--aeg-color-border);
+  border-radius: 9px;
+  background: var(--aeg-color-editor-panel);
+  color: var(--aeg-color-text);
   font-size: 12px;
   cursor: pointer;
 }
 .wf-inspector__button--danger {
-  border-color: #ffa39e;
-  color: #cf1322;
+  margin-inline-start: auto;
+  border-color: transparent;
+  color: var(--aeg-tag-red-text);
+  background: transparent;
+}
+.wf-inspector__button--danger:hover {
+  background: var(--aeg-tag-red-bg);
+  border-color: var(--aeg-tag-red-line);
 }
 </style>

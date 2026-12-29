@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import re
 from collections.abc import Awaitable, Callable
+from datetime import date
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from aegis.agents.hazards.hazard_inference import infer_hazards
 from aegis.agents.hazards.hazard_registry import HAZARD_CN_NAME
+from aegis.agents.hazards.study_kind import STUDIES, classify_study
 from aegis.domain.operator import OperatorRole
+from aegis.services.assistant.actions.research_filters import STUDY_WORDS, TOPIC, ResearchQueryParams, query_args, region_names
 from aegis.services.assistant.base import (
     Action,
     ActionContext,
@@ -22,11 +25,13 @@ from aegis.services.assistant.base import (
     ResolvedTargets,
 )
 from aegis.services.runs.service import get_run_service
+from aegis.services.runs.store import RunFilters
 from aegis.services.runs.submission import HazardWorkflowRequest
 
-_START = re.compile(r"^(?:请)?(?:帮我|替我)?(?:发起|启动|创建|提交|运行|开展)(?:一次|一个|一项)?")
-_RUN_ID = re.compile(r"(?<![a-zA-Z0-9_])run_[a-f0-9]{16}(?![a-zA-Z0-9_])", re.I)
-_TOPIC = re.compile(r"(?:多智能体|智能体)?(?:研究|研判)(?:任务|报告|进度|结果)|多智能体(?:研究|研判)|智能体研究|灾种闭环")
+_START = re.compile(
+    r"^(?:请)?(?:帮我|替我)?(?:发起|启动|创建|提交|运行|开展)"
+    r"(?!\s*(?:中|过|了|的|失败|成功|完成|状态|进度|结果|记录))(?:一次|一个|一项)?"
+)
 _STATUS = {"pending": "等待执行", "running": "执行中", "completed": "已完成", "partial": "部分完成", "failed": "执行失败"}
 _EXAMPLE = "请明确一个区域和一个灾种，例如「发起多智能体研究 西藏波密 泥石流」。多灾种请在研究页选择。"
 
@@ -34,19 +39,16 @@ _EXAMPLE = "请明确一个区域和一个灾种，例如「发起多智能体�
 def match_research(text: str) -> str | None:
     if "run_" in text.lower():
         return "research.query"
-    if _START.match(text) and (_TOPIC.search(text) or "研究" in text):
+    if _START.match(text) and (TOPIC.search(text) or "研究" in text):
         return "research.start"
-    if _TOPIC.search(text):
+    if TOPIC.search(text) or (("研究" in text or "科研" in text) and re.search(r"最近|最新|比较|对比|查询|查看", text)):
         return "research.query"
     return None
 
 
-def research_args(action: str, text: str) -> tuple[dict, str]:
+def research_args(action: str, text: str, *, region_code: str | None = None) -> tuple[dict, str]:
     if action == "research.query":
-        ids = _RUN_ID.findall(text)
-        if "run_" in text.lower() and (len(ids) != 1 or text.lower().count("run_") != 1):
-            return {}, "请提供一个完整的研究任务编号（run_ 后接 16 位字符）。"
-        return ({"run_id": ids[0].lower()} if ids else {}), ""
+        return query_args(text, region_code)
     # 只有明确命令才生成提案，区域不能从历史会话里猜。
     if not _START.match(text) or match_research(text) != action or len(text) > 500:
         return {}, _EXAMPLE
@@ -56,7 +58,17 @@ def research_args(action: str, text: str) -> tuple[dict, str]:
     hazard = inferred["hazards"][0]
     # 目标说明可以跟在逗号后面。它保留在研究请求里，不能拼入地名。
     scope = re.split(r"[，,；;。]\s*(?=评估|分析|研判|考虑|关注|对比|调查|模拟|研究目的)", text, maxsplit=1)[0]
-    region = _TOPIC.sub("", _START.sub("", scope))
+    region = STUDY_WORDS.sub("", TOPIC.sub("", _START.sub("", scope)))
+    if classify_study(text) == "reconstruction":
+        dates = list(re.finditer(r"(?<!\d)(\d{4})[-/年](\d{1,2})[-/月](\d{1,2})(?!\d)日?", text))
+        if len(dates) > 1:
+            return {}, "事件复原请一次指定一个日期。"
+        if dates:
+            try:
+                date(*map(int, dates[0].groups()))
+            except ValueError:
+                return {}, "请核对复原日期。"
+            region = region.replace(dates[0].group(), "")
     for term in sorted(inferred["matched_terms"][hazard], key=len, reverse=True):
         region = re.sub(re.escape(term), "", region, flags=re.I)
     region = re.sub(r"多智能体|研究|风险研判|风险评估|风险|灾种|区域|区划|[\s：:，,。]", "", region).strip("对的")
@@ -74,11 +86,6 @@ class ResearchStartParams(BaseModel):
     user_request: str = Field(min_length=1, max_length=500)
 
 
-class ResearchQueryParams(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    run_id: str | None = Field(default=None, pattern=r"^run_[a-f0-9]{16}$")
-
-
 def _summary(record: dict) -> dict:
     row = {
         key: record.get(key)
@@ -94,6 +101,12 @@ def _summary(record: dict) -> dict:
     }
     row["hazard_label"] = HAZARD_CN_NAME.get(row["hazard_type"] or "", "灾种未识别")
     row["status_label"] = _STATUS.get(row["status"] or "", "状态待核实")
+    if record.get("study_kind") == "live" and row["task_status"] == "insufficient_data":
+        row["status_label"] = "已跳过"
+    if record.get("origin"):
+        row["origin"] = record["origin"]
+    if record.get("outcome"):
+        row["outcome"] = record["outcome"]
     return row
 
 
@@ -126,6 +139,13 @@ class ResearchStart(Action):
 
     async def preview(self, targets: ResolvedTargets, params: BaseModel, ctx: ActionContext) -> ImpactPreview:
         assert isinstance(params, ResearchStartParams)
+        kind = classify_study(params.user_request)
+        if kind in STUDIES:
+            return ImpactPreview(
+                channels=("多智能体研究",),
+                warnings=(f"{self._region(params)} · {HAZARD_CN_NAME[params.hazard_type]} · {STUDIES[kind]}",),
+                irreversible=("现场实时研判已跳过。" if kind == "live" else "确认后仅核验本地资料，生成研究报告，不发送现场预警。",),
+            )
         return ImpactPreview(
             channels=("多智能体研究",),
             warnings=(f"研究区域 {self._region(params)} · {HAZARD_CN_NAME[params.hazard_type]} · 不发送现场预警",),
@@ -154,16 +174,47 @@ class ResearchQuery(Action):
         example="查询最近的多智能体研究任务",
     )
 
+    def __init__(self, resolve_code: Callable[[str], str | None] | None = None) -> None:
+        self._resolve_code = resolve_code
+
     async def execute(self, targets: ResolvedTargets, params: BaseModel, ctx: ActionContext) -> ActionResult:
         assert isinstance(params, ResearchQueryParams)
+        region = params.region
+        if region and region.isdigit():
+            region = self._resolve_code(region) if self._resolve_code else None
+            if not region:
+                raise ActionError("E_RESEARCH_REGION", "站点表无法确认该区划，请改用明确的地名。")
+        filters = RunFilters(
+            unscoped_only=True,
+            include_outcome=not params.run_id,
+            run_id=params.run_id,
+            regions=region_names(region) if region else None,
+            hazard_type=params.hazard_type,
+            study_kind=params.study_kind,
+            status=params.status,
+            created_from=params.created_from,
+            created_before=params.created_before,
+        )
         service = get_run_service()
+        records = service.list(limit=params.limit, filters=filters)
         if not params.run_id:
-            rows = [_summary(item) for item in service.list(limit=5)]
+            rows = [_summary(item) for item in records]
+            labels = [
+                region,
+                HAZARD_CN_NAME.get(params.hazard_type or ""),
+                STUDIES.get(params.study_kind or ""),
+                _STATUS.get(params.status or ""),
+            ]
+            if params.created_from or params.created_before:
+                labels.append("指定创建时段")
+            scope = " · ".join(label for label in labels if label)
             summary = f"最近 {len(rows)} 项研究任务，点开可查看进度和报告。" if rows else "暂无后台研究任务。"
+            if scope:
+                summary = f"{scope} · {summary}" if rows else f"{scope} · 暂无符合条件的研究任务。"
             return ActionResult(data={"research_runs": rows}, summary=summary)
-        record = service.status(params.run_id)
-        if record is None:
-            return ActionResult(data={"research_runs": []}, summary="未找到指定的研究任务，请核对编号。")
+        record = service.status(params.run_id) if records else None
+        if record is None or (params.status and record["status"] != params.status):
+            return ActionResult(data={"research_runs": []}, summary="未找到指定的研究任务，请核对编号和筛选条件。")
         row = _summary(record)
         row["agents"] = [{"agent": a["agent"], "status": a.get("status")} for a in record["agents"]]
         summary = f"{row['region']} · {row['hazard_label']}研究{row['status_label']}。"
@@ -171,7 +222,9 @@ class ResearchQuery(Action):
             report = service.report(params.run_id) or {}
             final = report.get("final_report") or {}
             row["outcome"] = (final.get("assessment_outcome") or {}).get("label")
-            if row["outcome"]:
+            if final.get("study"):
+                summary += f"{row['outcome']}。{final['study']['summary']}"
+            elif row["outcome"]:
                 summary += f"研判结论：{row['outcome']}。"
             row["reviews"] = [
                 {"label": label, "review_id": detail["review_id"], "status": detail.get("review_status")}

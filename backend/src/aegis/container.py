@@ -1033,9 +1033,10 @@ def create_container(
     # 持久层实现延迟导入：内存后端部署不必把 asyncpg/pgvector 的依赖树拖进装配路径。
     from aegis.persistence.workflow_store import build_workflow_persistence
 
+    workflow_persistence = build_workflow_persistence(bundle.durability)
     workflow = WorkflowEngine(
         # 定义写穿 + 实例检查点：内存后端返回 None，引擎按纯内存运行（P1-5）。
-        persistence=build_workflow_persistence(bundle.durability),
+        persistence=workflow_persistence,
         services=build_workflow_services(
             store=store,
             rule_engine=rule_engine,
@@ -1085,7 +1086,7 @@ def create_container(
 
     datasets.replay = replay_dataset
     lineage_locks = LineageLocks()
-    drafts = DraftService(workflow.repository, locks=lineage_locks)
+    drafts = DraftService(workflow.repository, persistence=workflow_persistence, locks=lineage_locks)
     publishing = PublishingService(
         workflow.repository,
         drafts,
@@ -1249,7 +1250,7 @@ def _build_assistant_registry(
         TaskGet(store.tasks, store),
         StationList(store, container.datasets.station_references),
         AgentList(registry, gateway),
-        ResearchQuery(),
+        ResearchQuery(lambda code: resolve_duty_region(settings, code)),
         ResearchStart(
             lambda request: submit_research_run(container, request),
             lambda code: resolve_duty_region(settings, code),

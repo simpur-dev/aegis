@@ -48,15 +48,19 @@ const INDICATOR_LABELS: Record<string, string> = {
   stage_feedback_ms: '反馈段耗时',
   warning_generation_ms: '预警生成耗时',
   warning_reach_ms: '预警触达耗时',
-  ingest_end_to_end_seconds: '数据接入端到端时延（秒制）',
+  ingest_end_to_end_seconds: '数据接入端到端（秒）',
   ingest_store_ms: '观测→入库',
   ingest_publish_ms: '入库→上总线',
   ingest_store_to_query_ms: '入库→可查询',
   // 人工上报是第四条接入腿，语义交互另有一项：缺标签就会在表里露出裸埋点名，
   // 而"阈值 300"那一列对秒制指标的含义只能靠标签说清楚
-  report_intake_seconds: '人工上报接入端到端时延（秒制）',
+  report_intake_seconds: '人工上报端到端（秒）',
   assistant_reply_ms: '语义交互一轮耗时',
   mcp_tool_ms: 'MCP 工具面单次调用',
+  workflow_instance_ms: '流程实例耗时',
+  workflow_schedule_ms: '节点调度时延',
+  workflow_reschedule_ms: '节点重调度时延',
+  workflow_node_ms: '节点执行耗时',
 }
 
 const collaboration = computed(() => report.value?.collaboration)
@@ -161,9 +165,9 @@ onBeforeUnmount(() => {
     >
       <template #icon><DashboardOutlined /></template>
       <template #actions>
-        <a-button :loading="loading" @click="load">
+        <a-button data-testid="metrics-reload" :loading="loading" :aria-busy="loading" :disabled="loading" @click="load">
           <template #icon><ReloadOutlined aria-hidden="true" /></template>
-          重新获取
+          {{ loading ? '正在读取指标' : '重新获取' }}
         </a-button>
       </template>
     </DataWorkspaceHeader>
@@ -316,18 +320,23 @@ onBeforeUnmount(() => {
           size="small"
           :columns="[
             { title: '指标', dataIndex: 'label', key: 'label' },
-            { title: '埋点名', dataIndex: 'name', key: 'name' },
-            { title: '样本', dataIndex: 'count', key: 'count' },
-            { title: 'P50', dataIndex: 'p50', key: 'p50' },
-            { title: 'P95', dataIndex: 'p95', key: 'p95' },
-            { title: '最大', dataIndex: 'max', key: 'max' },
-            { title: '阈值', dataIndex: 'budget', key: 'budget' },
+            { title: '埋点名', dataIndex: 'name', key: 'name', className: 'metric-name' },
+            { title: '样本', dataIndex: 'count', key: 'count', className: 'metric-value', align: 'right' },
+            { title: 'P50', dataIndex: 'p50', key: 'p50', className: 'metric-value', align: 'right' },
+            { title: 'P95', dataIndex: 'p95', key: 'p95', className: 'metric-value', align: 'right' },
+            { title: '最大', dataIndex: 'max', key: 'max', className: 'metric-value', align: 'right' },
+            { title: '阈值', dataIndex: 'budget', key: 'budget', className: 'metric-value', align: 'right' },
             { title: '判定', key: 'pass' },
           ]"
         >
           <template #emptyText>{{ loading ? '正在读取指标…' : '当前筛选没有可显示的指标。' }}</template>
           <template #bodyCell="{ column, record }">
-            <template v-if="column.key === 'pass'">
+            <template v-if="column.key === 'name'">
+              <template v-for="(part, index) in record.name.split('_')" :key="index">
+                <template v-if="index">_<wbr /></template>{{ part }}
+              </template>
+            </template>
+            <template v-else-if="column.key === 'pass'">
               <a-tag v-if="!record.count" color="default">未测得</a-tag>
               <a-tag v-else-if="record.pass === null" color="default">未设阈值</a-tag>
               <a-tag v-else :color="record.pass ? 'green' : 'red'">{{ record.pass ? '达标' : '超标' }}</a-tag>
@@ -556,7 +565,22 @@ onBeforeUnmount(() => {
   line-height: 1.45;
   overflow-wrap: anywhere;
 }
+.metrics-table :deep(.ant-table.ant-table-small .metric-value) {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.metrics-table :deep(.ant-table.ant-table-small .metric-name) {
+  word-break: normal;
+  overflow-wrap: break-word;
+}
+@media (max-width: 1100px) {
+  .metrics-table :deep(.ant-table.ant-table-small .ant-table-cell) { padding-inline: 8px; }
+}
 .metrics-table :deep(.ant-table-thead .ant-table-cell) {
+  /* 表格可局部横滚，短表头至少留出两个汉字与两侧内边距。 */
+  min-inline-size: calc(2em + 26px);
+  overflow-wrap: normal;
+  word-break: keep-all;
   white-space: nowrap;
   color: var(--aeg-color-text);
   background: var(--aeg-color-overview-tile);

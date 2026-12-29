@@ -137,9 +137,12 @@ export const HAZARD_TASK_TYPES = [
 ] as const
 export type HazardTaskType = (typeof HAZARD_TASK_TYPES)[number]
 
-export type HazardAgentId = 'data_agent' | 'risk_agent' | 'simulation_agent' | 'warning_agent' | 'feedback_agent'
+export type HazardAgentId = 'data_agent' | 'research_agent' | 'risk_agent' | 'simulation_agent' | 'warning_agent' | 'feedback_agent'
+
+export type StudyKind = 'auto' | 'history' | 'terrain' | 'susceptibility' | 'reconstruction' | 'live' | 'standard'
 
 export interface HazardWorkflowBody {
+  study_kind?: StudyKind
   hazard_type: string
   task_type: HazardTaskType
   region: string
@@ -180,6 +183,7 @@ export const HAZARD_DEFAULTS: HazardWorkflowBody = {
 
 /** 表单草稿：文本格清空给空串、布尔格给布尔、超时给数字；收敛只在 `toHazardWorkflowBody` 一处。 */
 export type HazardDraft = {
+  study_kind?: StudyKind
   hazard_type: string
   task_type: string
   region: string
@@ -210,6 +214,7 @@ export function emptyHazardDraft(): HazardDraft {
 export function toHazardWorkflowBody(draft: HazardDraft): HazardWorkflowBody {
   const text = (value: string | undefined, max: number): string => (value ?? '').trim().slice(0, max)
   const body: HazardWorkflowBody = {
+    ...(draft.study_kind ? { study_kind: draft.study_kind } : {}),
     hazard_type: text(draft.hazard_type, HAZARD_LIMITS.hazard_type.max),
     task_type: (HAZARD_TASK_TYPES as readonly string[]).includes(draft.task_type)
       ? (draft.task_type as HazardTaskType)
@@ -235,6 +240,9 @@ export function toHazardWorkflowBody(draft: HazardDraft): HazardWorkflowBody {
  * 返回空串表示可以发。
  */
 export function preflightHazardWorkflow(body: HazardWorkflowBody): string {
+  if (body.study_kind && !['standard', 'auto', 'live'].includes(body.study_kind) && !body.region) {
+    return '请填写研究区域，以便按位置核对历史事件和环境资料。'
+  }
   const hazard = body.hazard_type.trim()
   if (hazard.length < HAZARD_LIMITS.hazard_type.min) {
     return `${HAZARD_FIELD_LABELS.hazard_type}是必填项：闭环不猜灾种。`
@@ -676,7 +684,32 @@ export interface AssessmentOutcomeDto {
   has_level: boolean
 }
 
+export interface StudySummary {
+  kind: StudyKind
+  title: string
+  hazard: string
+  region: string
+  label: string
+  status: string
+  summary: string
+  date?: string
+  radius_km?: number
+  event_count?: number
+  metrics: { label: string; value: number; unit: string }[]
+  findings: string[]
+  limitations: string[]
+  timeline: { event_id: string; time?: string; latitude?: number; longitude?: number; source_name?: string }[]
+  zones?: { area_id: string; area_label: string; historical_event_ids?: string[] }[]
+  inventory?: { file: string; title: string; count: number; license: string; nearest: { id: string; km: number }[] }[]
+  bibliography?: { file: string; sha256: string }[]
+  rain?: { source: string; note: string; series?: { name: string; lat: number; lon: number; values: (number | null)[] }[] }
+  audit: { label: string; passed: boolean }[]
+  sources: { file: string; sha256: string }[]
+  version?: string
+}
+
 export interface FinalReport {
+  study?: StudySummary
   event_id?: string
   hazard_type?: string
   task_type?: string
@@ -726,6 +759,7 @@ export function resolveStudyRegion(regionCode: string): Promise<{ region: string
 }
 
 export interface HazardWorkflowReport {
+  origin?: string
   review_error?: string
   event_id: string
   hazard_type: string
@@ -740,6 +774,7 @@ export interface HazardWorkflowReport {
   region_filter?: RegionFilterDto
   /** 五份交付物为可选增值：老版本出口不随报告带回，渲染层降级为「本轮未产出交付物」。 */
   data_result?: Record<string, unknown>
+  research_result?: Record<string, unknown>
   risk_result?: Record<string, unknown>
   simulation_result?: Record<string, unknown>
   warning_result?: Record<string, unknown>
@@ -785,6 +820,7 @@ export function requireHazardWorkflowReport(raw: unknown): HazardWorkflowReport 
 // ---------- 多灾种（阶段 18） ----------
 
 export interface HazardMultiWorkflowBody {
+  study_kind?: StudyKind
   /** 显式指定的灾种；留空表示"由研究内容自动识别"（后端只认五类，识别不到会 422）。 */
   hazard_types: string[]
   hazard_type?: string
@@ -835,6 +871,22 @@ export interface HazardMultiWorkflowResponse {
   }
 }
 
+/** 异步任务和多灾种条目都可能只返回失败摘要。保留原始的可选交付物。 */
+export function normalizeHazardResult(item: unknown): HazardWorkflowReport {
+  const entry = (item ?? {}) as Partial<HazardWorkflowReport>
+  return {
+    ...entry,
+    event_id: entry.event_id ?? '',
+    hazard_type: entry.hazard_type ?? '',
+    region: entry.region ?? '',
+    task_status: entry.task_status ?? 'failed',
+    agent_status: entry.agent_status ?? {},
+    human_review_required: entry.human_review_required ?? false,
+    final_report: entry.final_report ?? {},
+    error_message: entry.error_message ?? '',
+  }
+}
+
 /**
  * 多灾种响应的边界校验：只要求 `results` 是数组；单个灾种失败时后端会回一个
  * `task_status=failed` 的桩（可能没有 event_id），这里**不**用单灾种的严格校验去拒绝它——
@@ -845,20 +897,7 @@ export function requireHazardMultiResponse(raw: unknown): HazardMultiWorkflowRes
   if (!Array.isArray(data.results)) {
     throw new HazardApiError(502, '多灾种响应缺 results 数组（出口形状与页面契约不一致，这页拒绝猜）', raw)
   }
-  const results = data.results.map((item) => {
-    const entry = (item ?? {}) as Partial<HazardWorkflowReport>
-    return {
-      ...entry,
-      event_id: entry.event_id ?? '',
-      hazard_type: entry.hazard_type ?? '',
-      region: entry.region ?? '',
-      task_status: entry.task_status ?? 'failed',
-      agent_status: entry.agent_status ?? {},
-      human_review_required: entry.human_review_required ?? false,
-      final_report: entry.final_report ?? ({} as FinalReport),
-      error_message: entry.error_message ?? '',
-    } as HazardWorkflowReport
-  })
+  const results = data.results.map(normalizeHazardResult)
   return {
     region: data.region ?? '',
     user_request: data.user_request ?? '',

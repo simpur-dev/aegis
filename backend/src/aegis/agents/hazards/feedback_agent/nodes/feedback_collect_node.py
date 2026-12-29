@@ -97,27 +97,28 @@ def feedback_collect_node(state: FeedbackAgentState) -> dict[str, Any]:
     simulation_result = state.get("simulation_result", {}) or {}
     warning_result = state.get("warning_result", {}) or {}
 
+    agents = {
+        "data": _digest_data(data_result),
+        "risk": _digest_risk(risk_result),
+        "simulation": _digest_simulation(simulation_result),
+        "warning": _digest_warning(warning_result),
+    }
     collected_context = {
         "event_id": event_id,
         "hazard_type_input_raw": hazard_raw,
         "hazard_type_normalized": hazard_key,
         "task": state.get("task", ""),
-        "agents": {
-            "data": _digest_data(data_result),
-            "risk": _digest_risk(risk_result),
-            "simulation": _digest_simulation(simulation_result),
-            "warning": _digest_warning(warning_result),
-        },
+        "agents": agents,
         "external_feedback_provided": bool(state.get("external_feedback")),
         "collected_at_note": "本快照为只读摘要，未对任何上游结果做修改",
     }
 
     log.info(
         f"[FeedbackCollect] event_id={event_id} hazard={hazard_key or hazard_raw!r} "
-        f"data={collected_context['agents']['data']['present']} "
-        f"risk={collected_context['agents']['risk']['present']} "
-        f"sim={collected_context['agents']['simulation']['present']} "
-        f"warning={collected_context['agents']['warning']['present']}"
+        f"data={agents['data']['present']} "
+        f"risk={agents['risk']['present']} "
+        f"sim={agents['simulation']['present']} "
+        f"warning={agents['warning']['present']}"
     )
 
     return {

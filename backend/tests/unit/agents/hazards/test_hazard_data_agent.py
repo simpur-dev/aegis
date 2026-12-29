@@ -17,6 +17,7 @@ Data Agent 测试套件（面向西藏五类山地地质灾害）
 
 import contextlib
 import functools
+import hashlib
 import sys
 from datetime import UTC
 from pathlib import Path
@@ -50,6 +51,25 @@ def _use_mock_source(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(hazard_data_registry, "DATA_SOURCE_MODE", "mock")
 
 
+def test_imported_catalog_precedes_legacy_without_mixing_versions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("AEGIS_HAZARD_DATA_ROOT", raising=False)
+    source = tmp_path / "backend/src/aegis/agents/hazards/data_agent/tools/real_data_source.py"
+    monkeypatch.setattr(real_data_source, "__file__", str(source))
+    relative = Path("data/zip_extract/5类高原典型山地灾害")
+    imported = tmp_path / relative
+    legacy = tmp_path / "backend" / relative
+    legacy.mkdir(parents=True)
+    (legacy / "legacy.csv").write_text("key\nold\n", encoding="utf-8")
+    assert real_data_source._resolve_extract_root() == legacy
+    imported.mkdir(parents=True)
+    assert real_data_source._resolve_extract_root() == imported
+    monkeypatch.setattr(real_data_source, "EXTRACT_ROOT", imported)
+    assert real_data_source._read_rows("legacy.csv")[2]["status"] == "missing"
+    for explicit in (legacy.parent, legacy):
+        monkeypatch.setenv("AEGIS_HAZARD_DATA_ROOT", str(explicit))
+        assert real_data_source._resolve_extract_root() == legacy
+
+
 def test_real_catalog_keeps_source_and_missing_factors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     directory = tmp_path / "滑坡" / "02_标准化表格"
     directory.mkdir(parents=True)
@@ -64,6 +84,7 @@ def test_real_catalog_keeps_source_and_missing_factors(tmp_path: Path, monkeypat
     assert result["data_source"] == "historical_catalog"
     assert result["is_mock"] is False
     assert result["total_count"] == 1
+    assert result["catalog_files"][0]["sha256"] == hashlib.sha256((directory / "滑坡事件_NASA_GLC.csv").read_bytes()).hexdigest()
     event = result["events"][0]
     assert event["event_id"] == "fixture-glc"
     assert event["field_source"]["latitude"] == "latitude"

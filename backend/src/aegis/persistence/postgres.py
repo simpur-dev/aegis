@@ -27,7 +27,7 @@ from typing import TYPE_CHECKING, Any
 import orjson
 
 from aegis.config import Settings, get_settings
-from aegis.domain.messages import StandardizedTaskUnit, TelemetryReading, WarningRecord, utc_now
+from aegis.domain.messages import StandardizedTaskUnit, WarningRecord, utc_now
 from aegis.domain.operator import Operator
 from aegis.domain.overview_source import OVERVIEW_SOURCES, OverviewSource, UrgentInbox, WaitingRef
 from aegis.domain.provenance import FIELD_OBSERVATION_SOURCES
@@ -55,6 +55,7 @@ from aegis.persistence.errors import (
     VectorEmbeddingError,
     describe,
 )
+from aegis.persistence.telemetry import KIND_TELEMETRY, TelemetryFacade
 from aegis.persistence.write_buffer import (
     DEFAULT_BACKOFF_BASE_MS,
     DEFAULT_BACKOFF_CAP_MS,
@@ -93,7 +94,6 @@ MIGRATIONS_TABLE = (
     " applied_at timestamptz NOT NULL DEFAULT now())"
 )
 
-KIND_TELEMETRY = "telemetry"
 KIND_TASKS = "tasks"
 KIND_WARNING = "warning"
 KIND_CHAIN = "chain"
@@ -198,108 +198,6 @@ def checksum(text: str) -> str:
 # 上游按 `StoreProtocol` 编程即可在内存与 PostgreSQL 之间无痛切换。
 
 
-class _TelemetryFacade:
-    """读侧转发内存模型，写侧同时投递缓冲：调用方看不出差别。"""
-
-    def __init__(self, store: PostgresStore, inner: TelemetryPort) -> None:
-        self._store = store
-        self._inner = inner
-
-    async def add(self, readings: Iterable[TelemetryReading]) -> int:
-        items = list(readings)
-        self._store.enqueue_mapped(KIND_TELEMETRY, items, rows.telemetry_params)
-        return await self._inner.add(items)
-
-    async def add_with_receipt(self, readings: list[TelemetryReading], receipt: WriteReceipt) -> int:
-        self._store.enqueue_mapped(KIND_TELEMETRY, readings, rows.telemetry_params, receipt=receipt)
-        return await self._inner.add(readings)
-
-    def query(
-        self,
-        *,
-        station_id: str | None = None,
-        metric: str | None = None,
-        region_code: str | None = None,
-        since: datetime | str | None = None,
-        until: datetime | str | None = None,
-        limit: int = 500,
-        field_only: bool = False,
-    ) -> list[TelemetryReading]:
-        return self._inner.query(
-            station_id=station_id,
-            metric=metric,
-            region_code=region_code,
-            since=since,
-            until=until,
-            limit=limit,
-            field_only=field_only,
-        )
-
-    async def history(
-        self,
-        *,
-        station_id: str | None,
-        metric: str | None,
-        region_code: str | None,
-        since: datetime | None,
-        until: datetime | None,
-        limit: int,
-        field_only: bool,
-    ) -> list[TelemetryReading]:
-        """Merge durable history with the unflushed tail on the database natural key."""
-        args: list[Any] = [limit]
-        filters = []
-        for expr, value in (
-            ("station_id =", station_id),
-            ("metric =", metric),
-            ("region_code =", region_code),
-            ("observed_at >=", since),
-            ("observed_at <=", until),
-        ):
-            if value is not None:
-                args.append(value)
-                filters.append(f"{expr} ${len(args)}")
-        if field_only:
-            args.append(list(FIELD_OBSERVATION_SOURCES))
-            filters.append(f"source <> 'simulator' AND source = ANY(${len(args)}::text[])")
-        where = " AND ".join(filters) or "TRUE"
-        async with self._store.acquire() as conn:
-            durable = await conn.fetch(
-                f"SELECT * FROM telemetry_readings WHERE {where} ORDER BY observed_at DESC, ingested_at DESC, id DESC LIMIT $1", *args
-            )
-        tail = self.query(
-            station_id=station_id, metric=metric, region_code=region_code, since=since, until=until, limit=limit, field_only=field_only
-        )
-        merged: dict[tuple[str, str, datetime], TelemetryReading] = {}
-        for reading in [*(rows.telemetry_from_row(row) for row in reversed(durable)), *tail]:
-            key = (reading.station_id, reading.metric, rows.to_moment(reading.observed_at))
-            previous = merged.get(key)
-            if previous is None or rows.to_moment(reading.ingested_at) > rows.to_moment(previous.ingested_at):
-                merged[key] = reading
-        return sorted(merged.values(), key=lambda item: (rows.to_moment(item.observed_at), rows.to_moment(item.ingested_at)))[-limit:]
-
-    def overview_readings(
-        self,
-        *,
-        region_code: str | None,
-        station_id: str | None,
-        metric: str | None,
-        limit: int,
-        field_only: bool = False,
-    ) -> tuple[list[TelemetryReading], list[str]]:
-        return self._inner.overview_readings(
-            region_code=region_code,
-            station_id=station_id,
-            metric=metric,
-            limit=limit,
-            field_only=field_only,
-        )
-
-    @property
-    def size(self) -> int:
-        return self._inner.size
-
-
 class _WarningFacade:
     def __init__(self, store: PostgresStore, inner: WarningPort) -> None:
         self._store = store
@@ -386,7 +284,7 @@ class PostgresStore:
             backoff_cap_ms=backoff_cap_ms,
             jitter_ratio=jitter_ratio,
         )
-        self.telemetry: TelemetryPort = _TelemetryFacade(self, self._read.telemetry)
+        self.telemetry: TelemetryPort = TelemetryFacade(self, self._read.telemetry)
         self.warnings: WarningPort = _WarningFacade(self, self._read.warnings)
         self.tasks: TaskPort = _TaskFacade(self, self._read.tasks)
 
@@ -947,16 +845,36 @@ class PostgresStore:
             records = await conn.fetch("SELECT DISTINCT unnest(region_codes) AS code FROM warnings ORDER BY code")
         return [record["code"] for record in records if record["code"]]
 
+    async def warning_sources(self, records: Sequence[WarningRecord]) -> dict[str, OverviewSource]:
+        if not records:
+            return {}
+        async with self.acquire() as conn:
+            origins = await conn.fetch(
+                f"""SELECT w.warning_id, ({alerts.SOURCE_SQL}) AS scope
+                    FROM unnest($1::text[], $2::text[], $3::text[]) AS w(warning_id,trace_id,event_id)
+                    LEFT JOIN assistant_alerts a ON a.warning_id=w.warning_id
+                    LEFT JOIN chain_runs c ON c.trace_id=w.trace_id AND c.event_id=w.event_id""",
+                [r.warning_id for r in records],
+                [r.trace_id for r in records],
+                [r.event_id for r in records],
+            )
+        return {row["warning_id"]: row["scope"] for row in origins}
+
     async def search_warnings(self, filters: WarningFilter, *, limit: int, offset: int) -> tuple[list[WarningRecord], int]:
-        clauses = """FROM warnings
-            WHERE ($1::text IS NULL OR $1 = ANY(region_codes))
-              AND ($2::text IS NULL OR hazard_type = $2)
-              AND ($3::smallint IS NULL OR risk_level = $3)
-              AND ($4::text IS NULL OR $4 = ANY(channels))
-              AND ($5::text = '' OR strpos(lower(concat_ws(' ', warning_id, title_zh,
-                    hazard_type, array_to_string(region_codes, ' '))), lower($5)) > 0)
-              AND ($6::boolean IS NULL OR (released_at IS NOT NULL) = $6)
-              AND ($7::text IS NULL OR status = $7)
+        clauses = f"""FROM warnings w
+            LEFT JOIN assistant_alerts a ON a.warning_id=w.warning_id
+            LEFT JOIN chain_runs c ON c.trace_id=w.trace_id AND c.event_id=w.event_id
+            WHERE ($1::text IS NULL OR $1 = ANY(w.region_codes))
+              AND ($2::text IS NULL OR w.hazard_type = $2)
+              AND ($3::smallint IS NULL OR w.risk_level = $3)
+              AND ($4::text IS NULL OR $4 = ANY(w.channels))
+              AND ($5::text = '' OR strpos(lower(concat_ws(' ', w.warning_id, w.title_zh,
+                    w.hazard_type, array_to_string(w.region_codes, ' '))), lower($5)) > 0)
+              AND ($6::boolean IS NULL OR (w.released_at IS NOT NULL) = $6)
+              AND ($7::text IS NULL OR w.status = $7)
+              AND ($8::text IS NULL OR ({alerts.SOURCE_SQL}) = $8)
+              AND ($9::timestamptz IS NULL OR w.generated_at >= $9)
+              AND ($10::timestamptz IS NULL OR w.generated_at < $10)
         """
         args = (
             filters.region_code,
@@ -966,11 +884,14 @@ class PostgresStore:
             filters.search,
             filters.released,
             filters.status,
+            filters.source,
+            filters.since,
+            filters.until,
         )
         async with self.acquire() as conn, conn.transaction(isolation="repeatable_read", readonly=True):
             total = await conn.fetchval(f"SELECT count(*) {clauses}", *args)
             page = await conn.fetch(
-                f"SELECT * {clauses} ORDER BY generated_at DESC, warning_id DESC LIMIT $8 OFFSET $9",
+                f"SELECT w.* {clauses} ORDER BY w.generated_at DESC, w.warning_id DESC LIMIT $11 OFFSET $12",
                 *args,
                 limit,
                 offset,
@@ -1118,6 +1039,48 @@ class PostgresStore:
             )
         return [rows.task_from_row(row) for row in fetched]
 
+    async def load_scoped_tasks(
+        self,
+        *,
+        task_id: str | None = None,
+        region_code: str | None = None,
+        limit: int = 20,
+        source: OverviewSource | None = None,
+        hazard_type: str | None = None,
+        since: datetime | None = None,
+        until: datetime | None = None,
+    ) -> list[tuple[StandardizedTaskUnit, OverviewSource]]:
+        # 保留缺关联的任务为来源待核实。只从产出该任务的链路取来源，避免同一事件重跑后串到别的任务。
+        async with self.acquire() as conn:
+            fetched = await conn.fetch(
+                f"""WITH origins AS (
+                        SELECT DISTINCT ON (r.event_id, u.task_unit_id)
+                            r.event_id, u.task_unit_id, r.source_scope, r.warning_id
+                        FROM chain_runs r
+                        CROSS JOIN LATERAL unnest(r.task_unit_ids) AS u(task_unit_id)
+                        WHERE $1::text IS NULL OR u.task_unit_id = $1
+                        ORDER BY r.event_id, u.task_unit_id, r.finished_at DESC, r.trace_id DESC
+                    )
+                    SELECT t.*, ({alerts.SOURCE_SQL}) AS scope FROM standardized_task_units t
+                    LEFT JOIN origins c USING (event_id, task_unit_id)
+                    LEFT JOIN assistant_alerts a USING (warning_id)
+                    WHERE ($1::text IS NULL OR t.task_unit_id=$1)
+                      AND ($2::text IS NULL OR t.region_code=$2)
+                      AND ($3::text IS NULL OR t.hazard_type=$3)
+                      AND ($4::timestamptz IS NULL OR t.created_at >= $4)
+                      AND ($5::timestamptz IS NULL OR t.created_at < $5)
+                      AND ($6::text IS NULL OR ({alerts.SOURCE_SQL})=$6)
+                    ORDER BY t.created_at DESC, t.task_unit_id DESC LIMIT $7""",
+                task_id,
+                region_code,
+                hazard_type,
+                since,
+                until,
+                source,
+                max(1, min(limit, 100)),
+            )
+        return [(rows.task_from_row(row), row["scope"]) for row in fetched]
+
     async def read_chain_runs(
         self,
         *,
@@ -1125,11 +1088,15 @@ class PostgresStore:
         region_code: str | None = None,
         trace_id: str | None = None,
         event_ids: list[str] | None = None,
+        source: OverviewSource | None = None,
+        hazard_type: str | None = None,
+        since: datetime | None = None,
+        until: datetime | None = None,
     ) -> list[dict[str, Any]]:
         """按需只读台账，含演练标志。列表及批量关联只读摘要，单次解读才加载阶段详情。"""
         async with self.acquire() as conn:
             records = await conn.fetch(
-                """
+                f"""
                 SELECT c.trace_id, c.event_id, c.ok, c.acted, c.risk, c.warning_id, a.drill, c.source_scope,
                        c.finished_at, c.degradations, c.task_unit_ids AS task_units,
                        CASE WHEN $5 THEN c.stages END AS stages, CASE WHEN $5 THEN c.errors END AS errors
@@ -1137,6 +1104,10 @@ class PostgresStore:
                 WHERE ($1::text IS NULL OR c.risk ->> 'region_code' = $1)
                   AND ($2::text IS NULL OR c.trace_id = $2)
                   AND ($3::text[] IS NULL OR c.event_id = ANY($3))
+                  AND ($6::text IS NULL OR ({alerts.SOURCE_SQL}) = $6)
+                  AND ($7::text IS NULL OR c.risk ->> 'hazard_type' = $7)
+                  AND ($8::timestamptz IS NULL OR c.finished_at >= $8)
+                  AND ($9::timestamptz IS NULL OR c.finished_at < $9)
                 ORDER BY c.finished_at DESC, c.trace_id DESC, c.event_id DESC LIMIT $4
                 """,
                 region_code,
@@ -1144,8 +1115,31 @@ class PostgresStore:
                 event_ids,
                 max(1, min(limit, 100)),
                 limit == 1 and (trace_id is not None or bool(event_ids)),
+                source,
+                hazard_type,
+                since,
+                until,
             )
-        return [{**dict(row), "finished_at": row["finished_at"].isoformat()} for row in records]
+        saved = [{**dict(row), "finished_at": row["finished_at"].isoformat()} for row in records]
+        if not self._read.chains or source is not None:
+            # 来源筛选涉及 PG 的演练标志。未经持久层核实的热视图行不可混入现场结果。
+            return saved
+        # 数据入队到批量提交之间仍应能查到刚结束的链路。已持久化的同一行保留 DB 来源与时间。
+        current = await self._read.read_chain_runs(
+            limit=limit,
+            region_code=region_code,
+            trace_id=trace_id,
+            event_ids=event_ids,
+            hazard_type=hazard_type,
+            since=since,
+            until=until,
+        )
+        seen = {(row["trace_id"], row["event_id"]) for row in saved}
+        for item in current:
+            if (item["trace_id"], item["event_id"]) not in seen:
+                saved.append(item)
+        saved.sort(key=lambda row: (rows.to_moment(row["finished_at"]), row["trace_id"], row["event_id"]), reverse=True)
+        return saved[:limit]
 
     async def load_chain_audit(self, trace_id: str) -> list[dict[str, Any]]:
         """链路审计直读面：按 trace 取回库里的台账行（含各段的模型与 Prompt 凭证）。

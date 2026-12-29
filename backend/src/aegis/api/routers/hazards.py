@@ -18,6 +18,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from aegis.agents.hazards.hazard_inference import resolve_request_hazards
+from aegis.agents.hazards.study_kind import StudyKind
 from aegis.api.deps import get_container
 from aegis.container import PlatformContainer
 from aegis.domain.enums import Action, AgentType
@@ -44,6 +45,7 @@ class HazardMultiWorkflowRequest(BaseModel):
     """
 
     hazard_types: list[str] = Field(default_factory=list, max_length=5)
+    study_kind: StudyKind = "auto"
     hazard_type: str = Field(default="", max_length=32)
     task_type: str = Field(
         default="full_analysis",
@@ -62,6 +64,7 @@ class HazardMultiWorkflowRequest(BaseModel):
         return HazardWorkflowRequest(
             hazard_type=hazard_type,
             task_type=self.task_type,
+            study_kind=self.study_kind,
             region=self.region,
             user_request=self.user_request,
             event_id="",  # 事件号由各灾种闭环各自生成，避免多灾种共用一个号

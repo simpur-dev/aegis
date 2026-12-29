@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import heapq
 import math
+from collections.abc import Sequence
 
 from aegis.agents.hazards.data_agent.tools.terrain_dem import SubGrid
 
@@ -29,11 +30,12 @@ NEIGHBORS = (
 )
 
 
-def _percentile(sorted_values: list[float], q: float) -> float | None:
+def _percentile(sorted_values: Sequence[float], q: float, *, decimals: int | None = None) -> float | None:
     if not sorted_values:
         return None
     index = min(len(sorted_values) - 1, max(0, round((len(sorted_values) - 1) * q)))
-    return sorted_values[index]
+    value = sorted_values[index]
+    return value if decimals is None else round(value, decimals)
 
 
 def base_stats(sub: SubGrid) -> dict:
@@ -82,7 +84,7 @@ def hypsometry(sub: SubGrid, bands: tuple[tuple[float, float | None, str], ...] 
             continue
         valid += 1
         for low, high, label in bands:
-            if low <= value < high:
+            if low <= value and (high is None or value < high):
                 counts[label] += 1
                 break
     return {
@@ -123,18 +125,19 @@ def slope_aspect(sub: SubGrid) -> tuple[list[float | None], list[float | None], 
             dz_dx = ((z_ne + 2 * z_e + z_se) - (z_nw + 2 * z_w + z_sw)) / (8 * dx)
             dz_dy = ((z_nw + 2 * z_n + z_ne) - (z_sw + 2 * z_s + z_se)) / (8 * dy)
             grad = math.hypot(dz_dx, dz_dy)
-            slope[i] = math.degrees(math.atan(grad))
+            slope_deg = math.degrees(math.atan(grad))
+            slope[i] = slope_deg
             # 下坡方向：(-dz_dx, -dz_dy) 的方位角（从北顺时针）
             bearing = (math.degrees(math.atan2(-dz_dx, -dz_dy)) + 360.0) % 360.0
             aspect[i] = bearing
-            valid_slopes.append(slope[i])
+            valid_slopes.append(slope_deg)
     ordered = sorted(valid_slopes)
     stats = {
         "valid_cells": len(ordered),
         "mean_deg": round(math.fsum(ordered) / len(ordered), 2) if ordered else None,
-        "median_deg": round(_percentile(ordered, 0.5), 2) if ordered else None,
+        "median_deg": _percentile(ordered, 0.5, decimals=2),
         "max_deg": round(ordered[-1], 2) if ordered else None,
-        "p90_deg": round(_percentile(ordered, 0.9), 2) if ordered else None,
+        "p90_deg": _percentile(ordered, 0.9, decimals=2),
     }
     return slope, aspect, stats
 
@@ -153,7 +156,7 @@ def aspect_distribution(aspects: list[float | None]) -> dict:
     return {
         "valid_cells": total,
         "sectors": {label: round(count / total, 4) if total else None for label, count in counts.items()},
-        "dominant": max(counts, key=counts.get) if total else None,
+        "dominant": max(counts, key=counts.__getitem__) if total else None,
     }
 
 
@@ -197,7 +200,11 @@ def ruggedness(sub: SubGrid) -> dict:
     if not values:
         return {"valid_cells": 0, "mean_m": None, "p90_m": None}
     ordered = sorted(values)
-    return {"valid_cells": len(values), "mean_m": round(math.fsum(ordered) / len(ordered), 2), "p90_m": round(_percentile(ordered, 0.9), 2)}
+    return {
+        "valid_cells": len(values),
+        "mean_m": round(math.fsum(ordered) / len(ordered), 2),
+        "p90_m": _percentile(ordered, 0.9, decimals=2),
+    }
 
 
 def curvature(sub: SubGrid) -> dict:
@@ -240,12 +247,13 @@ def hillshade_grid(sub: SubGrid, slopes: list[float | None], aspects: list[float
             for r in range(br * block, min((br + 1) * block, h)):
                 for c in range(bc * block, min((bc + 1) * block, w)):
                     i = r * w + c
-                    if slopes[i] is None or aspects[i] is None:
+                    slope_deg, aspect_deg = slopes[i], aspects[i]
+                    if slope_deg is None or aspect_deg is None:
                         continue
-                    aspect = math.radians(aspects[i])
+                    aspect = math.radians(aspect_deg)
+                    slope_rad = math.radians(slope_deg)
                     shade = 255.0 * (
-                        math.cos(zenith) * math.cos(math.radians(slopes[i]))
-                        + math.sin(zenith) * math.sin(math.radians(slopes[i])) * math.cos(azimuth - aspect)
+                        math.cos(zenith) * math.cos(slope_rad) + math.sin(zenith) * math.sin(slope_rad) * math.cos(azimuth - aspect)
                     )
                     shades.append(max(0.0, min(255.0, shade)))
             values.append(round(math.fsum(shades) / len(shades)) if shades else -1)
@@ -319,7 +327,7 @@ def profile(
                 "distance_km": round(distance, 3),
                 "latitude": round(lat, 6),
                 "longitude": round(lon, 6),
-                "elevation_m": value if cell and sub.valid(value) else None,
+                "elevation_m": value if value is not None and sub.valid(value) else None,
             }
         )
         distance += step_km

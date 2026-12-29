@@ -131,6 +131,8 @@ def build_dynamic_plan(task_type: str, state: dict) -> tuple[list, str]:
     intent = state.get("research_intent") or {}
     user_request = str(state.get("user_request") or "").strip()
     text = user_request.lower()
+    if task_type == "full_analysis" and state.get("study_kind") in ("history","terrain","susceptibility","reconstruction"):
+        return [AGENT_DATA, AGENT_RESEARCH, AGENT_FEEDBACK], "按研究目标读取本地资料、分析证据并交叉复核。跳过现场定级、模拟和预警。"
 
     # 非 full_analysis：用户显式限定了范围，不擅自增删
     if task_type != "full_analysis" or not user_request or not intent.get("analyzed"):

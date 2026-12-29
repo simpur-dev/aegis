@@ -4,9 +4,11 @@ import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest'
 import type { ActionSpecDto, AssistantFrame, CapabilitiesDto } from '@/api/assistant'
 import { AssistantApiError, assistantApi, CHAT_LIMITS } from '@/api/assistant'
 import { alertApi, type AlertDto } from '@/api/alerts'
+import { spaceApi } from '@/api/spaces'
 import { readRepoFile } from '@/testing/repoSource'
 import { reloadAssistantSession, resetAssistantSession } from '@/composables/useAssistantSession'
 import { resetAssistantCapabilities } from '@/composables/useAssistantCapabilities'
+import { resetHandlingSpace } from '@/composables/useHandlingSpace'
 import AssistantPanel from '@/components/assistant/AssistantPanel.vue'
 import AssistantView from '@/views/AssistantView.vue'
 
@@ -174,6 +176,11 @@ beforeEach(() => {
   // 时间线、会话号与能力面都是模块级状态（换页接得上），用例之间必须从头开始
   resetAssistantSession()
   resetAssistantCapabilities()
+  // 面板挂载时也会对账处置空间。隔离每个用例，避免 jsdom 请求本机 /api/v1/spaces。
+  resetHandlingSpace({
+    ...spaceApi,
+    list: async () => ({ count: 0, items: [], persistent: false }),
+  })
 })
 
 /**
@@ -384,6 +391,87 @@ describe('建议条：点一下填进输入框，不代发', () => {
     expect(mockedChat).toHaveBeenCalledTimes(1)
   })
 
+  it('双问逐项展示预警与链路，翻阅第二组不会覆盖第一组，刷新后仍可查看', async () => {
+    const wrapper = await renderView()
+    const answer = '1. 返回 2 条预警。\n2. 返回 4 条链路。'
+    mockedChat.mockReturnValue(framesOf([
+      { type: 'meta', session_id: 'sess_0001', llm_configured: false, actions: [] },
+      { type: 'intent', step_index: 1, step_count: 2, action: 'warning.list', args: { limit: 2 },
+        decided_by: 'rule', note: '', confidence: 1 },
+      { type: 'result', step_index: 1, step_count: 2, action: 'warning.list', items: [
+        { warning_id: 'wrn_abcdef12', title_zh: '演练预警', scope: 'drill' },
+        { warning_id: 'wrn_abcdef13', title_zh: '旧预警', scope: 'unverified' },
+      ] },
+      { type: 'intent', step_index: 2, step_count: 2, action: 'chain.list', args: { limit: 4, source: 'replay' },
+        decided_by: 'rule', note: '', confidence: 1 },
+      { type: 'result', step_index: 2, step_count: 2, action: 'chain.list', items: [1, 2, 3, 4].map(n => ({
+        trace_id: 'trc_' + String(n).padStart(16, '0'), ok: true, scope: 'replay',
+      })) },
+      { type: 'answer', requested_steps: 2, completed_steps: 2, text: answer },
+    ]))
+    await sendMessage(wrapper, '查询最近 2 条预警，并查询最近 4 条处置链路。')
+    expect(byTestid(wrapper, 'frame-answer').text()).toBe(answer)
+    const groups = wrapper.findAll('[data-testid="assistant-result"]')
+    expect(groups.map(group => group.attributes('data-action'))).toEqual(['warning.list', 'chain.list'])
+    expect(groups[0].text()).toContain('第 1 项 · 查询预警')
+    expect(groups[0].text()).toContain('来源待核实')
+    expect(groups[0].findAll('li')).toHaveLength(2)
+    await groups[1].get('nav button:last-child').trigger('click')
+    expect(groups[1].text()).toContain('trc_0000000000000004')
+    expect(groups[0].findAll('li')).toHaveLength(2)
+    const process = wrapper.get('details.process')
+    ;(process.element as HTMLDetailsElement).open = true
+    await process.trigger('toggle')
+    const intents = process.findAll('[data-testid="frame-intent"]')
+    expect(intents[0].text()).toContain('最多 2 条')
+    expect(intents[1].text()).toContain('历史回放 · 最多 4 条')
+    wrapper.unmount()
+    reloadAssistantSession()
+    const restored = await renderView()
+    expect(restored.findAll('[data-testid="assistant-result"]')).toHaveLength(2)
+    expect(mockedChat).toHaveBeenCalledTimes(1)
+  })
+
+  it('每步单独显示研究任务，待确认空列表不会遮住其他步骤的回答', async () => {
+    const wrapper = await renderView()
+    const answer = '1. 现场 0 条。\n2. 波密县泥石流。\n3. 波密县滑坡。'
+    mockedChat.mockReturnValue(framesOf([
+      { type: 'meta', session_id: 'sess_0001', llm_configured: false, actions: [] },
+      { type: 'intent', action: 'warning.pending', args: { source: 'field' }, step_index: 1, step_count: 3,
+        confidence: 1, decided_by: 'rule', note: '' },
+      { type: 'result', action: 'warning.pending', step_index: 1, step_count: 3, count: 0, items: [], total: 0,
+        as_of: '2026-12-28T23:00:00Z', source_counts: { field: 0, drill: 0, replay: 0, unverified: 0 } },
+      { type: 'result', action: 'research.query', step_index: 2, step_count: 3, research_runs: [
+        { run_id: 'run_0000000000000002', hazard_label: '泥石流', region: '波密县', status_label: '执行中' },
+      ] },
+      { type: 'result', action: 'research.query', step_index: 3, step_count: 3, research_runs: [
+        { run_id: 'run_0000000000000003', hazard_label: '滑坡', region: '波密县', status_label: '已完成' },
+      ] },
+      { type: 'answer', requested_steps: 3, completed_steps: 3, text: answer },
+    ]))
+    await sendMessage(wrapper, '查询现场待确认告警，并查询波密县泥石流研究和波密县滑坡研究')
+    expect(byTestid(wrapper, 'frame-answer').text()).toBe(answer)
+    expect(byTestid(wrapper, 'pending-summary').exists()).toBe(false)
+    const groups = wrapper.findAll('[data-testid="assistant-research-run"]')
+    expect(groups).toHaveLength(2)
+    expect(groups[0].text()).toContain('执行中')
+    expect(groups[1].text()).toContain('已完成')
+  })
+
+  it('缺参的步骤没有结果帧时，保留汇总说明和正确序号，不被成功步骤的摘要覆盖', async () => {
+    const wrapper = await renderView()
+    const answer = '1. 请提供区域编码。\n2. 返回演练预警。'
+    mockedChat.mockReturnValue(framesOf([
+      { type: 'meta', session_id: 'sess_0001', llm_configured: false, actions: [] },
+      { type: 'result', action: 'warning.explain', step_index: 2, step_count: 2, brief: '单项摘要',
+        facts: '其他内容', evidence: {}, warning_id: 'wrn_abcdef12' },
+      { type: 'answer', requested_steps: 2, completed_steps: 1, text: answer },
+    ]))
+    await sendMessage(wrapper, '查历史画像，并解释预警 wrn_abcdef12')
+    expect(byTestid(wrapper, 'frame-answer').text()).toBe(answer)
+    expect(byTestid(wrapper, 'assistant-result').text()).toContain('第 2 项')
+  })
+
   it('解读区分零耗时、未记录、失败和演练的送达通道，保留原文', async () => {
     const wrapper = await renderView()
     mockedChat.mockReturnValue(framesOf([
@@ -395,6 +483,8 @@ describe('建议条：点一下填进输入框，不代发', () => {
           reviews: ['主研判与因子引擎结果不同'],
           comparisons: [
             { label: '10 分钟降雨', metric: 'rain_10min', station: 'RG-01', value: '60.460', op: '>=', threshold: '30.0' },
+            { label: '累计降雨', value: 0, op: '>=', threshold: 0 },
+            { label: '土壤湿度', value: null, op: '>=', threshold: null },
           ],
           stages: [
             { name: '感知', mode: '智能体', agent: 'perceive.real01', note: '命中 2 条规则', ok: true, latency_ms: 0 },
@@ -415,6 +505,7 @@ describe('建议条：点一下填进输入框，不代发', () => {
     expect(rule.get('b').text()).toBe('60.460')
     expect(rule.get('b + span').text()).toBe('≥ 30.0')
     expect(rule.get('small').text()).toBe('RG-01')
+    expect(result.findAll('.comparisons b').map(el => el.text())).toEqual(['60.460', '0', '缺测'])
     const stage = result.get('.stage')
     await stage.trigger('click')
     expect(stage.attributes('aria-expanded')).toBe('true')
@@ -759,6 +850,30 @@ describe('待确认动作：确认与取消均以后台回执为准', () => {
     expect(card.text()).toContain('提交后进入人工复核')
     expect(byTestid(wrapper, 'confirm-act_abc123').exists()).toBe(true)
     expect(byTestid(wrapper, 'dismiss-act_abc123').exists()).toBe(true)
+  })
+
+  it('确认科研提案后直接原位显示编号、状态与跳转入口，保留提案详情', async () => {
+    const wrapper = await renderView()
+    const request = { ...proposal, action: 'research.start', args: { user_request: '研究波密县滑坡' },
+      preview: { irreversible: ['确认后创建一项后台研究任务'] } }
+    mockedChat.mockReturnValue(framesOf([{ type: 'meta', session_id: 'sess_0001', llm_configured: true, actions: [] }, request]))
+    await sendMessage(wrapper, '研究波密县滑坡')
+    const card = byTestid(wrapper, 'proposal-act_abc123')
+    expect(card.text()).toContain('确认后创建一项后台研究任务')
+    expect(byTestid(wrapper, 'assistant-research-run').exists()).toBe(false)
+    const run = 'run_0000111122223333'
+    mockedConfirm.mockResolvedValue({ status: 'executed', action_id: 'act_abc123', action: 'research.start', result: {
+      research_runs: [{ run_id: run, hazard_label: '滑坡', region: '波密县', status_label: '等待执行' }],
+    } })
+    await byTestid(wrapper, 'confirm-act_abc123').trigger('click')
+    await flushPromises()
+    expect(card.text()).not.toContain('确认后创建一项后台研究任务')
+    expect(card.get('.proposal__badge').text()).toBe('已受理')
+    expect(card.get('.proposal__details').text()).toContain('研究波密县滑坡')
+    expect(card.get('[data-testid="decision"]').text()).toContain('等待执行')
+    expect(card.get('[data-testid="assistant-research-run"]').text()).toContain(run)
+    expect(card.getComponent(RouterLinkStub).props('to')).toMatchObject({ name: 'workflow', query: { mode: 'research', run } })
+    expect(mockedConfirm).toHaveBeenCalledTimes(1)
   })
 
   it('确认按 session_id + action_id 打 /confirm，并把后端回执显示出来', async () => {

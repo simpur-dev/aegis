@@ -251,6 +251,7 @@ def hazard_workflow_request(
     *,
     hazard_type: str,
     task_type: str = "full_analysis",
+    study_kind: str = "auto",
     region: str = "",
     user_request: str = "",
     event_id: str = "",
@@ -263,6 +264,7 @@ def hazard_workflow_request(
     return {
         "hazard_type": hazard_type,
         "task_type": task_type,
+        "study_kind": study_kind,
         "region": region,
         "user_request": user_request,
         "event_id": event_id,

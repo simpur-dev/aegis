@@ -114,6 +114,7 @@ def build_terrain(
     hazard_type: str,
     intent: dict | None = None,
     *,
+    study_point: dict | None = None,
     radius: float | None = None,
     loader=fetch_dem,
 ) -> dict:
@@ -126,7 +127,7 @@ def build_terrain(
     started = datetime.now(UTC)
 
     try:
-        center = _resolve_center(region)
+        center = study_point or _resolve_center(region)
     except DemError as exc:
         return {
             "available": False,
@@ -209,8 +210,9 @@ def build_terrain(
         terrain_features["curvature"] = ta.curvature(sub)
     if "hypsometry" in required:
         terrain_features["hypsometry"] = ta.hypsometry(sub)
+    extremes = ta.elevation_extremes(sub) if "elevation" in required else {}
     if "elevation" in required:
-        terrain_features["extremes"] = ta.elevation_extremes(sub)
+        terrain_features["extremes"] = extremes
 
     dx, dy = sub.cell_size_m()
     if "hillshade" in required or "slope" in required:
@@ -235,7 +237,7 @@ def build_terrain(
             "steep_ratio_ge45": (bands.get("ratios") or {}).get("ge45") if bands.get("ratios") else None,
             "steep_ratio_30_45": (bands.get("ratios") or {}).get("30_45") if bands.get("ratios") else None,
             "max_slope_deg": bands.get("max_deg"),
-            "height_diff_m": (terrain_features.get("extremes") or {}).get("height_diff_m"),
+            "height_diff_m": extremes.get("height_diff_m"),
             "talus_proxy_ratio_lt15": (bands.get("ratios") or {}).get("lt15") if bands.get("ratios") else None,
             "note": "陡崖=坡度≥45°的格点占比；坡脚堆积区只用低坡度占比作代理，未接入堆积体调查。",
         }
@@ -244,8 +246,7 @@ def build_terrain(
         terrain_features["movement_path"] = ta.descent_path(sub)
 
     if "high_altitude" in required:
-        terrain_features["high_altitude"] = ta.high_altitude_metrics(sub, slopes or [])
-        terrain_features["high_altitude"]["glacier_extent"] = "unavailable"
+        terrain_features["high_altitude"] = {**ta.high_altitude_metrics(sub, slopes or []), "glacier_extent": "unavailable"}
 
     if "runout" in required:
         terrain_features["runout_terrain"] = {
@@ -254,7 +255,7 @@ def build_terrain(
         }
 
     if "downstream" in required:
-        base = (terrain_features.get("extremes") or {}).get("base") or {}
+        base = extremes.get("base") or {}
         start_cell = _center_cell(sub, base) if base else None
         path = ta.descent_path(sub, *(start_cell or (None, None)))
         terrain_features["downstream"] = {

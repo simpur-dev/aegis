@@ -35,6 +35,25 @@ class Out(BaseModel):
     level: int
 
 
+def test_structured_output_options_delegate_without_network(monkeypatch: pytest.MonkeyPatch) -> None:
+    from langchain_openai import ChatOpenAI
+
+    seen = []
+
+    def structured(self, schema, **kwargs):
+        seen.append((schema, kwargs))
+        return object()
+
+    monkeypatch.setattr(ChatOpenAI, "with_structured_output", structured)
+    client = _client()
+    client.with_structured_output(Out, method="json_schema", include_raw=True)
+    assert seen == [(Out, {"method": "json_schema", "include_raw": True})]
+    assert client.with_structured_output(Out) is client.with_structured_output(Out, method="function_calling")
+    client.with_structured_output(Out, metadata={"request": "separate"})
+    client.with_structured_output(Out, metadata={"request": "separate"})
+    assert len(seen) == 4
+
+
 @pytest.fixture(autouse=True)
 def _clean_ledger():
     reset_shared_ledger()

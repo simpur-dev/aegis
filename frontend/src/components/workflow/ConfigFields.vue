@@ -103,7 +103,7 @@ function onJson(field: ConfigField, value: JsonValue): void {
 
 <template>
   <div class="wf-fields">
-    <div v-for="field in fields" :key="field.key" class="wf-field" :data-testid="`field-${field.key}`">
+    <div v-for="field in fields" :key="field.key" class="wf-field" :data-field="field.key" tabindex="-1" :data-testid="`field-${field.key}`">
       <span class="wf-field__label">
         {{ field.label }}
         <em v-if="required(field.key)" class="wf-field__required">必填</em>
@@ -219,12 +219,14 @@ function onJson(field: ConfigField, value: JsonValue): void {
 .wf-fields {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 12px;
 }
 .wf-field {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  min-width: 0;
+  gap: 5px;
+  scroll-margin-block: 12px;
 }
 .wf-field__label {
   display: flex;
@@ -238,12 +240,15 @@ function onJson(field: ConfigField, value: JsonValue): void {
   font-style: normal;
 }
 .wf-field__input {
-  padding: 2px 6px;
+  min-height: 36px;
+  width: 100%;
+  min-width: 0;
+  padding: 6px 10px;
   border: 1px solid var(--aeg-color-border-strong);
-  border-radius: 4px;
-  background: var(--aeg-color-elevated);
+  border-radius: 9px;
+  background: var(--aeg-color-sunken);
   color: var(--aeg-color-text);
-  font-size: 12px;
+  font-size: 13px;
 }
 .wf-field__input.is-invalid {
   border-color: var(--aeg-color-status-danger);
@@ -254,8 +259,8 @@ function onJson(field: ConfigField, value: JsonValue): void {
   line-height: 1.5;
 }
 .wf-field__hint {
-  color: var(--aeg-color-text-muted);
-  font-size: 11px;
+  color: var(--aeg-color-text-secondary);
+  font-size: 12px;
   line-height: 1.5;
 }
 .wf-fields__empty {

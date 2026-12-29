@@ -24,12 +24,13 @@ SimulationOutput 节点 —— 最终结构化输出
 
 import logging
 
+from aegis.agents.hazards.simulation_agent.state import SimulationAgentState
 from aegis.agents.hazards.simulation_agent.tools.hazard_model_router import get_model_requirements
 
 log = logging.getLogger(__name__)
 
 
-def simulation_output_node(state: dict) -> dict:
+def simulation_output_node(state: SimulationAgentState) -> dict:
     """仿真输出节点：组装最终交付物。"""
     design = state.get("scenario_design_result", {}) or {}
     validation = state.get("validation_result", {}) or {}

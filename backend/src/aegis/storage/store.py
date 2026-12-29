@@ -7,26 +7,24 @@
 
 from __future__ import annotations
 
-import asyncio
 import heapq
-import math
 from collections import deque
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from typing import Any, Generic, Protocol, TypeVar, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 from aegis.domain.alert import ACTIONABLE_STATUSES, OPEN_STATUSES
 from aegis.domain.chain import ChainResult
-from aegis.domain.messages import StandardizedTaskUnit, TelemetryReading, WarningRecord, parse_iso
+from aegis.domain.messages import StandardizedTaskUnit, TelemetryReading, WarningRecord, parse_iso, utc_now
 from aegis.domain.operator import Operator
 from aegis.domain.overview_source import OVERVIEW_SOURCES, OverviewSource, UrgentInbox, WaitingRef, chain_source
-from aegis.domain.provenance import is_field_observation_source
 from aegis.domain.site import SiteProfile
 from aegis.domain.task import ACKABLE_STATUSES, CLAIMABLE_STATUSES, OPEN_TASK_STATUSES
+from aegis.storage.bounded import BoundedCollection
 from aegis.storage.site_profiles import SiteProfileStore
-
-T = TypeVar("T")
+from aegis.storage.telemetry import TelemetryStore
+from aegis.storage.telemetry import to_utc_moment as _to_utc_moment
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,246 +36,16 @@ class WarningFilter:
     search: str = ""
     released: bool | None = None
     status: str | None = None
+    source: OverviewSource | None = None
+    since: datetime | None = None
+    until: datetime | None = None
 
 
-class BoundedCollection(Generic[T]):
-    """线程安全（单事件循环 + Lock）的有界追加集合，读侧返回快照避免迭代期变更。
-
-    `on_evict`：条目被挤出上限时回调（参数是被挤掉的那一条）。
-    存在的理由：`deque(maxlen=)` 挤条目是**静默**的——调用方若同时维护一份
-    旁路索引（如 `TaskStore._index`），索引就永远等不到"我这条被淘汰了"的通知，
-    于是索引无界增长（实测 put 5000 条、上限 1000 → 索引留 5000 条）。
-    淘汰通知放在这里，是因为**只有这一处知道上限是多少**。
-    """
-
-    def __init__(
-        self,
-        maxlen: int = 10_000,
-        *,
-        on_evict: Callable[[T], None] | None = None,
-        on_add: Callable[[T], None] | None = None,
-    ) -> None:
-        if maxlen <= 0:
-            raise ValueError("maxlen 必须为正")
-        self._items: deque[T] = deque(maxlen=maxlen)
-        self._lock = asyncio.Lock()
-        self._on_evict = on_evict
-        # on_add 在锁内逐条触发：旁路索引（region 桶等）要求数组序 == 集合序。
-        # 此前 TelemetryStore.add 在拿锁**之前**建桶，两个并发 add 的桶序会与集合序分叉，
-        # 淘汰快路径（`bucket[0] is reading`）失配退化成 O(桶) 的等值扫描。
-        self._on_add = on_add
-
-    def _append_locked(self, item: T) -> None:
-        """在锁内追加一条；满了先通知"即将被挤掉的那条"。"""
-        if self._on_evict is not None and len(self._items) == (self._items.maxlen or 0):
-            # deque(maxlen) 追加时会静默丢掉最左端 —— 通知必须在 append 之前发。
-            self._on_evict(self._items[0])
-        self._items.append(item)
-        if self._on_add is not None:
-            self._on_add(item)
-
-    async def add(self, item: T) -> None:
-        async with self._lock:
-            self._append_locked(item)
-
-    async def add_many(self, items: Iterable[T]) -> int:
-        async with self._lock:
-            count = 0
-            for item in items:
-                self._append_locked(item)
-                count += 1
-            return count
-
-    def snapshot(self) -> list[T]:
-        return list(self._items)
-
-    def latest(self, count: int = 10) -> list[T]:
-        if count <= 0:
-            raise ValueError("count 必须为正")
-        return list(self._items)[-count:]
-
-    def __len__(self) -> int:
-        return len(self._items)
-
-
-class TelemetryStore:
-    def __init__(self, maxlen: int = 50_000) -> None:
-        # 按 region_code 分桶：窗口查询（`AssessEvidenceBuilder._collect`）总是带 region，
-        # 全表扫 5 万条换成只扫该区那一段。桶内保持全局追加顺序，`rows[-limit:]` 语义不变。
-        # 淘汰同步靠 `on_evict`：deque(maxlen) 挤条目是静默的，桶不跟着弹就会无界增长。
-        self._by_region: dict[str, deque[TelemetryReading]] = {}
-        self._collection: BoundedCollection[TelemetryReading] = BoundedCollection(maxlen, on_evict=self._evict, on_add=self._index_add)
-        self._moment_cache: dict[str, datetime] = {}
-        # Monotone queues retain the next-best sample when a late report outlives
-        # the latest reading. Their combined size never exceeds the read window.
-        self._latest: dict[tuple[str, str, str, bool], deque[tuple[datetime, datetime, int, TelemetryReading]]] = {}
-        self._serial = 0
-        self._evictions = 0
-        # 站点存在性台账：station_id -> region_code（首次见到该站读数时登记）。
-        # 读数被有界淘汰时这条登记**不撤回**——"这个站报过数"是发生过的事实，不该随窗口滑动消失。
-        self._stations: dict[str, str] = {}
-
-    def _evict(self, reading: TelemetryReading) -> None:
-        """读数被挤出上限时，从它所属的 region 桶里同步移除（deque 最左端）。"""
-        self._evictions += 1
-        scope = self._scope(reading)
-        latest = self._latest.get(scope)
-        if latest and latest[0][2] == self._evictions:
-            latest.popleft()
-            if not latest:
-                del self._latest[scope]
-        key = reading.region_code or ""
-        bucket = self._by_region.get(key)
-        if bucket is None:
-            return
-        if bucket and bucket[0] is reading:
-            bucket.popleft()
-        else:  # pragma: no cover - 桶序与全局序不一致时才走到；按身份兜底删一次
-            from contextlib import suppress
-
-            with suppress(ValueError):
-                bucket.remove(reading)
-        if not bucket:
-            self._by_region.pop(key, None)
-
-    async def add(self, readings: Iterable[TelemetryReading]) -> int:
-        # 站点表与 region 桶都经 on_add 在集合锁内登记（BoundedCollection._append_locked），
-        # 保证"桶序 = 全局序"——并发 add 也不再分叉。
-        return await self._collection.add_many(readings)
-
-    @staticmethod
-    def _scope(reading: TelemetryReading) -> tuple[str, str, str, bool]:
-        return reading.region_code, reading.station_id, reading.metric, is_field_observation_source(reading.source)
-
-    def _index_add(self, reading: TelemetryReading) -> None:
-        self._serial += 1
-        observed = self._moment_of(reading.observed_at)
-        if observed != self._UNPARSEABLE and (reading.quality_flag == "missing" or math.isfinite(reading.value)):
-            sample = (observed, self._moment_of(reading.ingested_at), self._serial, reading)
-            latest = self._latest.setdefault(self._scope(reading), deque())
-            while latest and latest[-1][:3] <= sample[:3]:
-                latest.pop()
-            latest.append(sample)
-        if reading.station_id:
-            self._stations.setdefault(reading.station_id, reading.region_code or "")
-        self._by_region.setdefault(reading.region_code or "", deque()).append(reading)
-
-    def observed_stations(self, station_id: str | None = None) -> list[tuple[str, str]]:
-        """报过数的站点，按 station_id 升序：这是"清单"的唯一稳定顺序口径。"""
-        if station_id is not None:
-            region_code = self._stations.get(station_id)
-            return [(station_id, region_code)] if region_code is not None else []
-        return sorted(self._stations.items())
-
-    def query(
-        self,
-        *,
-        station_id: str | None = None,
-        metric: str | None = None,
-        region_code: str | None = None,
-        since: datetime | str | None = None,
-        until: datetime | str | None = None,
-        limit: int = 500,
-        field_only: bool = False,
-    ) -> list[TelemetryReading]:
-        if limit <= 0:
-            raise ValueError("limit 必须为正")
-        since_moment = _to_utc_moment(since)
-        until_moment = _to_utc_moment(until)
-        # 带 region 的查询走 region 桶（窗口查询总是带 region）；不带才退到全量快照。
-        candidates = self._by_region.get(region_code, ()) if region_code else self._collection.snapshot()
-        rows = []
-        for reading in candidates:
-            if field_only and not is_field_observation_source(reading.source):
-                continue
-            if station_id and reading.station_id != station_id:
-                continue
-            if metric and reading.metric != metric:
-                continue
-            if region_code and reading.region_code != region_code:
-                continue
-            # 时间窗用 datetime 比较，不用字符串：字符串序会把 +08:00 偏移当成钟表序、
-            # 把毫秒/微秒混精度比错（"...500Z" > "...500000Z"），等时刻边界整批判反。
-            moment = self._moment_of(reading.observed_at)
-            if since_moment is not None and moment < since_moment:
-                continue
-            if until_moment is not None and moment > until_moment:
-                continue
-            rows.append(reading)
-        # Stable ordering keeps the last received revision on exact ties.
-        rows.sort(key=lambda r: (self._moment_of(r.observed_at), self._moment_of(r.ingested_at)))
-        return rows[-limit:]
-
-    async def history(
-        self,
-        *,
-        station_id: str | None,
-        metric: str | None,
-        region_code: str | None,
-        since: datetime | None,
-        until: datetime | None,
-        limit: int,
-        field_only: bool,
-    ) -> list[TelemetryReading]:
-        return self.query(
-            station_id=station_id, metric=metric, region_code=region_code, since=since, until=until, limit=limit, field_only=field_only
-        )
-
-    def overview_readings(
-        self,
-        *,
-        region_code: str | None,
-        station_id: str | None,
-        metric: str | None,
-        limit: int,
-        field_only: bool = False,
-    ) -> tuple[list[TelemetryReading], list[str]]:
-        """Select from per-stream heads, not the entire retained telemetry window."""
-        latest: dict[tuple[str, str], tuple[datetime, datetime, int, TelemetryReading]] = {}
-        metrics: set[str] = set()
-        for (region, station, kind, is_field), samples in self._latest.items():
-            if (station_id and station_id != station) or (region_code and region_code != region) or (field_only and not is_field):
-                continue
-            metrics.add(kind)
-            if metric and kind != metric:
-                continue
-            previous = latest.get((kind, station))
-            if previous is None or previous[:3] < samples[0][:3]:
-                latest[kind, station] = samples[0]
-        if metric is None and latest:
-            metric = "rain_10min" if "rain_10min" in metrics else max(latest.values(), key=lambda item: item[:3])[3].metric
-        ranked = sorted((v for (kind, _), v in latest.items() if kind == metric), key=lambda v: v[3].station_id)
-        ranked.sort(key=lambda v: v[:2], reverse=True)
-        return [sample[3] for sample in ranked[:limit]], sorted(metrics)
-
-    _UNPARSEABLE = datetime.min.replace(tzinfo=UTC)
-
-    def _moment_of(self, observed_at: str) -> datetime:
-        """observed_at → UTC datetime（带缓存：同一时间戳在整表里反复出现）。
-
-        解析失败的行映射到 datetime.min：**跳行比较**（任何 since/until 窗口都把它排掉），
-        而不是抛 ValueError 瘫痪整库查询——旧实现只做字符串比较不抛，assess_input 也把
-        "坏时间戳视为可能发生"。坏行仍保留在库与清单里，只是不进任何时间窗。
-        """
-        cached = self._moment_cache.get(observed_at)
-        if cached is None:
-            try:
-                moment = parse_iso(observed_at)
-            except (ValueError, TypeError):
-                moment = self._UNPARSEABLE
-            if moment.tzinfo is None:
-                moment = moment.replace(tzinfo=UTC)
-            moment = moment.astimezone(UTC)
-            # 缓存随库有界：distinct 时间戳 ≤ 库上限，超限整体清一次（脏一点但不会涨）。
-            if len(self._moment_cache) >= 100_000:
-                self._moment_cache.clear()
-            self._moment_cache[observed_at] = moment
-            return moment
-        return cached
-
-    @property
-    def size(self) -> int:
-        return len(self._collection)
+def _in_window(value: str | datetime, since: datetime | None, until: datetime | None) -> bool:
+    if since is None and until is None:
+        return True
+    instant = _to_utc_moment(value)
+    return instant is not None and (since is None or instant >= since) and (until is None or instant < until)
 
 
 class WarningStore:
@@ -1086,6 +854,8 @@ class PlatformStore:
         # 全量 snapshot + 逐行 as_dict（2000 行 × 一次 dict 构造）。索引挂在集合回调上
         # （与 region 桶同模式），淘汰自动同步。
         self._chain_index: dict[str, ChainResult] = {}
+        # 链路结束时写入读视图。记下同一时刻供助手查时间窗，不能拿查询时刻或研判时刻代替。
+        self._finished_at: dict[int, datetime] = {}
         # 动作执行记录（内存态）：写动作的"待确认 → 执行"在这里落账，重启即失——
         # 能力面用 `control_actions_persistent: false` 如实标注，不假装跨重启。
         self.control_actions = ControlActionStore()
@@ -1106,11 +876,13 @@ class PlatformStore:
         return None if row is None else row.as_dict()
 
     def _chain_index_add(self, result: ChainResult) -> None:
+        self._finished_at[id(result)] = utc_now()
         for key in (result.trace_id, result.event_id):
             if key:
                 self._chain_index[key] = result
 
     def _chain_index_evict(self, result: ChainResult) -> None:
+        self._finished_at.pop(id(result), None)
         # 校验身份再删：同 trace_id/event_id 的新行可能已覆盖索引（重执行复用 id），
         # 直接 pop 会把仍存活的新行索引一并删掉（get_chain 误报 None）。
         for key in (result.trace_id, result.event_id):
@@ -1489,6 +1261,9 @@ class PlatformStore:
     async def warning_regions(self) -> list[str]:
         return sorted({code for warning in self.warnings.list(limit=self.warnings.size) for code in warning.region_codes})
 
+    async def warning_sources(self, records: Sequence[WarningRecord]) -> dict[str, OverviewSource]:
+        return {row.warning_id: self._alert_source(self.alerts.is_drill(row.warning_id), row) for row in records}
+
     async def search_warnings(self, filters: WarningFilter, *, limit: int, offset: int) -> tuple[list[WarningRecord], int]:
         term = filters.search.lower()
         matches = [
@@ -1500,6 +1275,8 @@ class PlatformStore:
             and (filters.channel is None or filters.channel in row.channels)
             and (filters.released is None or bool(row.released_at) is filters.released)
             and (filters.status is None or row.status == filters.status)
+            and _in_window(row.generated_at, filters.since, filters.until)
+            and (filters.source is None or self._alert_source(self.alerts.is_drill(row.warning_id), row) == filters.source)
             and any(term in field.lower() for field in (row.warning_id, row.title_zh, str(row.hazard_type), *row.region_codes))
         ]
         matches.sort(key=lambda row: (parse_iso(row.generated_at), row.warning_id), reverse=True)
@@ -1510,6 +1287,73 @@ class PlatformStore:
 
     async def load_tasks_by_event(self, event_id: str) -> list[StandardizedTaskUnit]:
         return list({unit.task_unit_id: unit for unit in self.tasks.by_event(event_id)}.values())
+
+    async def load_scoped_tasks(
+        self,
+        *,
+        task_id: str | None = None,
+        region_code: str | None = None,
+        limit: int = 20,
+        source: OverviewSource | None = None,
+        hazard_type: str | None = None,
+        since: datetime | None = None,
+        until: datetime | None = None,
+    ) -> list[tuple[StandardizedTaskUnit, OverviewSource]]:
+        # 同一事件可多次处置，按链路实际产出的任务号认定来源。
+        by_task: dict[tuple[str, str], OverviewSource] = {}
+        for chain in self.chains.snapshot():
+            if not chain.task_units:
+                continue
+            drill = bool(chain.warning and self.alerts.is_drill(chain.warning.warning_id))
+            origin = self._chain_source(chain, drill=drill)
+            for unit in chain.task_units:
+                by_task[chain.event_id, unit.task_unit_id] = origin
+        rows: list[tuple[StandardizedTaskUnit, OverviewSource]] = []
+        for unit in self.tasks.list(limit=self.tasks.size, region_code=region_code):
+            if (task_id and unit.task_unit_id != task_id) or self.tasks.get(unit.task_unit_id) is not unit:
+                continue
+            if (hazard_type and unit.hazard_type != hazard_type) or not _in_window(unit.created_at, since, until):
+                continue
+            scope: OverviewSource = by_task.get((unit.event_id, unit.task_unit_id), "unverified")
+            if source is None or scope == source:
+                rows.append((unit, scope))
+        return heapq.nlargest(limit, rows, key=lambda pair: (parse_iso(pair[0].created_at), pair[0].task_unit_id))
+
+    async def read_chain_runs(
+        self,
+        *,
+        limit: int,
+        region_code: str | None = None,
+        trace_id: str | None = None,
+        event_ids: list[str] | None = None,
+        source: OverviewSource | None = None,
+        hazard_type: str | None = None,
+        since: datetime | None = None,
+        until: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        result = []
+        seen = set()
+        for chain in reversed(self.chains.snapshot()):
+            key = (chain.trace_id, chain.event_id)
+            if key in seen:
+                continue
+            seen.add(key)
+            if (trace_id and chain.trace_id != trace_id) or (event_ids is not None and chain.event_id not in event_ids):
+                continue
+            if region_code and (not chain.verdict or chain.verdict.region_code != region_code):
+                continue
+            if hazard_type and (not chain.verdict or chain.verdict.hazard_type != hazard_type):
+                continue
+            finished_at = self._finished_at.get(id(chain))
+            if finished_at is None or not _in_window(finished_at, since, until):
+                continue
+            drill = bool(chain.warning and self.alerts.is_drill(chain.warning.warning_id))
+            scope = self._chain_source(chain, drill=drill)
+            if source is None or source == scope:
+                result.append({**chain.as_dict(), "source_scope": scope, "finished_at": finished_at.isoformat()})
+                if len(result) >= limit:
+                    break
+        return result
 
     def snapshot(self) -> dict[str, object]:
         return {
@@ -1621,6 +1465,19 @@ class StoreProtocol(Protocol):
 
     async def record_chain(self, result: ChainResult) -> None: ...
 
+    async def read_chain_runs(
+        self,
+        *,
+        limit: int,
+        region_code: str | None = None,
+        trace_id: str | None = None,
+        event_ids: list[str] | None = None,
+        source: OverviewSource | None = None,
+        hazard_type: str | None = None,
+        since: datetime | None = None,
+        until: datetime | None = None,
+    ) -> list[dict[str, Any]]: ...
+
     async def overview_warnings(self, region_code: str | None, limit: int) -> list[WarningRecord]: ...
 
     async def recent_risks(self, *, region_code: str | None, limit: int) -> list[dict[str, Any]]: ...
@@ -1641,11 +1498,25 @@ class StoreProtocol(Protocol):
 
     async def warning_regions(self) -> list[str]: ...
 
+    async def warning_sources(self, records: Sequence[WarningRecord]) -> dict[str, OverviewSource]: ...
+
     async def search_warnings(self, filters: WarningFilter, *, limit: int, offset: int) -> tuple[list[WarningRecord], int]: ...
 
     async def load_warning(self, warning_id: str) -> WarningRecord | None: ...
 
     async def load_tasks_by_event(self, event_id: str) -> list[StandardizedTaskUnit]: ...
+
+    async def load_scoped_tasks(
+        self,
+        *,
+        task_id: str | None = None,
+        region_code: str | None = None,
+        limit: int = 20,
+        source: OverviewSource | None = None,
+        hazard_type: str | None = None,
+        since: datetime | None = None,
+        until: datetime | None = None,
+    ) -> list[tuple[StandardizedTaskUnit, OverviewSource]]: ...
 
     async def list_stations(
         self, *, region_code: str | None = None, station_id: str | None = None, limit: int = 500
@@ -2039,13 +1910,3 @@ class SupportsAlerts(Protocol):
 
 def alert_ledger_port(store: object) -> SupportsAlerts | None:
     return store if isinstance(store, SupportsAlerts) else None
-
-
-def _to_utc_moment(moment: datetime | str | None) -> datetime | None:
-    """查询边界统一成 UTC datetime：字符串边界先 parse；naive 当 UTC（旧口径），非 UTC 偏移归一。"""
-    if moment is None:
-        return None
-    parsed = parse_iso(moment) if isinstance(moment, str) else moment
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=UTC)
-    return parsed.astimezone(UTC)

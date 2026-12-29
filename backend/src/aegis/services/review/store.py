@@ -35,6 +35,10 @@ def _now() -> str:
     return datetime.now(UTC).isoformat()
 
 
+class ReviewArchived(Exception):
+    """归档草稿只供追溯，不可进入审核或发布流程。"""
+
+
 class ReviewPublished(Exception):
     """发布快照不可在原审核单上改写。"""
 
@@ -55,6 +59,8 @@ class ReviewStore:
             "CREATE TABLE IF NOT EXISTS hazard_reviews ("
             "review_id TEXT PRIMARY KEY, status TEXT NOT NULL, created_at TEXT NOT NULL, item_json TEXT NOT NULL)"
         )
+        # 归档草稿只通过原编号读取。与日常队列表分开，避免影响计数、分页和审批。
+        self._db.execute("CREATE TABLE IF NOT EXISTS archived_hazard_reviews (review_id TEXT PRIMARY KEY, item_json TEXT NOT NULL)")
         for columns in ("status, created_at DESC, review_id DESC", "created_at DESC, review_id DESC"):
             prefix = "by_status" if columns.startswith("status") else "all"
             self._db.execute(f"CREATE INDEX IF NOT EXISTS reviews_{prefix} ON hazard_reviews ({columns})")
@@ -119,7 +125,10 @@ class ReviewStore:
     def get(self, review_id: str) -> dict | None:
         with self._lock:
             row = self._db.execute("SELECT item_json FROM hazard_reviews WHERE review_id = ?", (review_id,)).fetchone()
-        return json.loads(row[0]) if row else None
+            if row:
+                return json.loads(row[0])
+            archived = self._db.execute("SELECT item_json FROM archived_hazard_reviews WHERE review_id = ?", (review_id,)).fetchone()
+        return {**json.loads(archived[0]), "archived": True} if archived else None
 
     def list(self, *, status: str | None = None) -> builtins.list[dict]:
         query = "SELECT item_json FROM hazard_reviews"
@@ -190,6 +199,8 @@ class ReviewStore:
             item = self.get(review_id)
             if item is None:
                 return None
+            if item.get("archived"):
+                raise ReviewArchived
             if expected_revision is not None and len(item["history"]) != expected_revision:
                 raise ReviewConflict
             published = item["status"] == PUBLISHED or bool(item.get("published_at"))

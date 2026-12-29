@@ -12,6 +12,7 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import api from '@/api/client'
+import type { LatencyReport } from '@/api/types'
 import MetricsView from '@/views/MetricsView.vue'
 import source from './MetricsView.vue?raw'
 
@@ -42,7 +43,7 @@ function barValue(item: number | { value?: number }): number {
   return typeof item === 'number' ? item : Number((item as { value?: number }).value)
 }
 
-function report() {
+function report(): LatencyReport {
   return {
     sla_thresholds: {},
     metrics: {
@@ -84,8 +85,24 @@ describe('指标页读数', () => {
     expect(wrapper.find('[data-testid="stat-越限项数"]').text()).toBe('—')
   })
 
+  it('编排时延的指标名与技术埋点分开展示', async () => {
+    const sample = report()
+    const metrics = {
+      workflow_node_ms: sample.metrics.collab_txn,
+      workflow_schedule_ms: sample.metrics.collab_txn,
+      workflow_instance_ms: sample.metrics.collab_txn,
+    }
+    mockedLatency.mockResolvedValue({ ...sample, metrics })
+    const wrapper = mount(MetricsView, { global: { stubs: STUBS } })
+    await flushPromises()
+    expect(rowsGivenToTable(wrapper).map(row => row.label)).toEqual(
+      expect.arrayContaining(['流程实例耗时', '节点调度时延', '节点执行耗时']),
+    )
+    wrapper.unmount()
+  })
+
   it('每一行带着自己的单位交给表格，秒制与毫秒各行其是', async () => {
-    mockedLatency.mockResolvedValue(report() as never)
+    mockedLatency.mockResolvedValue(report())
     const wrapper = mount(MetricsView, { global: { stubs: STUBS } })
     await flushPromises()
     const rows = rowsGivenToTable(wrapper)
@@ -105,7 +122,7 @@ describe('指标页读数', () => {
   })
 
   it('没设阈值的指标 pass 是 null，不是"达标"', async () => {
-    mockedLatency.mockResolvedValue(report() as never)
+    mockedLatency.mockResolvedValue(report())
     const wrapper = mount(MetricsView, { global: { stubs: STUBS } })
     await flushPromises()
     const publish = rowsGivenToTable(wrapper).find((row) => row.name === 'ingest_publish_ms')
@@ -116,7 +133,7 @@ describe('指标页读数', () => {
   it('超阈值的那条判超标并带出越限样本数', async () => {
     const broken = report()
     broken.metrics.warning_generation_ms = { ...broken.metrics.warning_generation_ms, p95: 200_000, breaches: 2 }
-    mockedLatency.mockResolvedValue(broken as never)
+    mockedLatency.mockResolvedValue(broken)
     const wrapper = mount(MetricsView, { global: { stubs: STUBS } })
     await flushPromises()
     const row = rowsGivenToTable(wrapper).find((item) => item.name === 'warning_generation_ms')
@@ -129,7 +146,7 @@ describe('指标页读数', () => {
     mixed.metrics.warning_generation_ms = { ...mixed.metrics.warning_generation_ms, p95: 200_000 }
     mixed.metrics.collab_txn = { ...mixed.metrics.collab_txn, count: 0 }
     mixed.violations = { ingest_end_to_end_seconds: 1, warning_generation_ms: 2 }
-    mockedLatency.mockResolvedValue(mixed as never)
+    mockedLatency.mockResolvedValue(mixed)
     const wrapper = mount(MetricsView, { global: { stubs: STUBS } })
     await flushPromises()
     const panel = wrapper.find('.metrics-compliance')
@@ -144,7 +161,7 @@ describe('指标页读数', () => {
     mockedLatency.mockResolvedValue({
       ...single,
       metrics: { ingest_end_to_end_seconds: single.metrics.ingest_end_to_end_seconds },
-    } as never)
+    })
     const wrapper = mount(MetricsView, { global: { stubs: STUBS } })
     await flushPromises()
     const plots = wrapper.findAllComponents({ name: 'EChart' })
@@ -156,7 +173,7 @@ describe('指标页读数', () => {
   })
 
   it('共用的毫秒轴先换算：秒制那几条进图时已乘 1000', async () => {
-    mockedLatency.mockResolvedValue(report() as never)
+    mockedLatency.mockResolvedValue(report())
     const wrapper = mount(MetricsView, { global: { stubs: STUBS } })
     await flushPromises()
     const p95 = (chartSeries(wrapper).find((item) => item.name === 'P95')?.data ?? []) as Array<
@@ -173,7 +190,7 @@ describe('指标页读数', () => {
   })
 
   it('刷新按钮会再取一次数', async () => {
-    mockedLatency.mockResolvedValue(report() as never)
+    mockedLatency.mockResolvedValue(report())
     const wrapper = mount(MetricsView, { global: { stubs: STUBS } })
     await flushPromises()
     expect(mockedLatency).toHaveBeenCalledTimes(1)
@@ -198,7 +215,7 @@ describe('指标页读数', () => {
   })
 
   it('取到数之后再一次失败：说明下面显示的是上一次的数字', async () => {
-    mockedLatency.mockResolvedValueOnce(report() as never)
+    mockedLatency.mockResolvedValueOnce(report())
     const wrapper = mount(MetricsView, { global: { stubs: STUBS } })
     await flushPromises()
     expect(wrapper.find('[data-testid="metrics-error"]').exists()).toBe(false)
@@ -241,7 +258,7 @@ describe('指标页模板取数', () => {
  */
 describe('指标页要自己更新，也要说清是什么时候取的数', () => {
   function mountView() {
-    mockedLatency.mockResolvedValue(report() as never)
+    mockedLatency.mockResolvedValue(report())
     return mount(MetricsView, { global: { stubs: STUBS } })
   }
 
@@ -268,8 +285,8 @@ describe('指标页要自己更新，也要说清是什么时候取的数', () =
   })
 
   it('取数失败时时间戳不许冒充新的：那句话得说这是上一次的数', async () => {
-    mockedLatency.mockRejectedValueOnce(new Error('503 upstream unavailable') as never)
-    mockedLatency.mockResolvedValue(report() as never)
+    mockedLatency.mockRejectedValueOnce(new Error('503 upstream unavailable'))
+    mockedLatency.mockResolvedValue(report())
     const wrapper = mountView()
     await flushPromises()
     expect(wrapper.find('[data-testid="metrics-error"]').text()).toContain('503')

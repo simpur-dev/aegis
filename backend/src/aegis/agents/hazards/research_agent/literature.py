@@ -39,6 +39,7 @@ import urllib.request
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Literal, NotRequired, TypedDict
 
 log = logging.getLogger("aegis.agents.hazards.research_agent.literature")
 
@@ -483,6 +484,19 @@ def _relevant(record: LiteratureRecord, terms: list[str]) -> bool:
 # ============================================================
 
 
+class LiteratureResult(TypedDict):
+    enabled: bool
+    available: bool
+    query: str
+    queries_tried: NotRequired[list[str]]
+    records: list[dict[str, object]]
+    sources: list[dict[str, object]]
+    notes: list[str]
+    scope: Literal["reference_only"]
+    scope_note: str
+    retrieved_at: str
+
+
 def search_literature(
     query: str,
     *,
@@ -491,15 +505,16 @@ def search_literature(
     use_cache: bool = True,
     timeout: float | None = None,
     sources: tuple[str, ...] = SOURCES,
-) -> dict:
+) -> LiteratureResult:
     """检索外部文献；不可用时如实返回 `available=false` 与原因（不编造、不留空壳）。
 
     多来源按顺序尝试：OpenAlex（字段最全）→ Crossref（免 key）→ DOAJ（开放获取）。
     每条记录都带 `source`；某个源不可用就如实记一条，不影响其它源。
     """
     query = (query or "").strip()
-    base = {
+    base: LiteratureResult = {
         "enabled": is_enabled(),
+        "available": False,
         "query": query,
         "records": [],
         "sources": [],
@@ -520,10 +535,13 @@ def search_literature(
     cache_key = "|".join(sources)
     cached = _read_cache(f"multi:{cache_key}", query) if use_cache else None
     if cached is not None:
-        base["records"] = [dict(item) for item in cached.get("records") or []]
+        base["records"] = [dict(item) for item in cached.get("records") or [] if isinstance(item, dict)]
         base["sources"] = [dict(source, cached=True) for source in (cached.get("sources") or []) if isinstance(source, dict)]
-        base["notes"] = [*list(cached.get("notes") or []), "结果来自本地缓存（7 天内）"]
-        base["queries_tried"] = list(cached.get("queries_tried") or [])
+        notes = cached.get("notes")
+        queries = cached.get("queries_tried")
+        base["notes"] = [note for note in notes if isinstance(note, str)] if isinstance(notes, list) else []
+        base["notes"].append("结果来自本地缓存（7 天内）")
+        base["queries_tried"] = [q for q in queries if isinstance(q, str)] if isinstance(queries, list) else []
         base["available"] = bool(base["records"])
         return base
 

@@ -11,7 +11,15 @@ import { computed } from 'vue'
 
 import { agentName, RESEARCH_AGENTS, type AgentInputRef } from './agents'
 
-const ordered = computed(() => RESEARCH_AGENTS)
+const props = defineProps<{ offline?: boolean }>()
+const ordered = computed(() => {
+  if (!props.offline) return RESEARCH_AGENTS
+  const ids = ['data_agent', 'research_agent', 'feedback_agent']
+  return RESEARCH_AGENTS.filter(agent => ids.includes(agent.id)).map(agent => ({
+    ...agent,
+    inputs: agent.inputs.filter(input => ids.includes(input.from)),
+  }))
+})
 
 function inputLabel(input: AgentInputRef): string {
   const fields = input.fields.join('、')
@@ -20,7 +28,7 @@ function inputLabel(input: AgentInputRef): string {
 </script>
 
 <template>
-  <div class="topo" role="list" aria-label="五个研究智能体的编排关系">
+  <div class="topo" role="list" aria-label="研究智能体的编排关系">
     <template v-for="(agent, index) in ordered" :key="agent.id">
       <div class="topo-agent" role="listitem" :data-accent="agent.accent">
         <header class="topo-agent__head">

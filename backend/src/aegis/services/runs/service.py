@@ -30,7 +30,7 @@ from typing import Any
 from aegis.agents.hazards.manager_agent.progress import register_progress_sink, unregister_progress_sink
 from aegis.domain.enums import Action, AgentType
 from aegis.domain.messages import new_trace_id
-from aegis.services.runs.store import COMPLETED, FAILED, PARTIAL, RUNNING, RunStore
+from aegis.services.runs.store import COMPLETED, FAILED, PARTIAL, RUNNING, RunFilters, RunStore
 
 log = logging.getLogger("aegis.services.runs")
 
@@ -260,6 +260,8 @@ class RunService:
             return None
         return {
             "run_id": record["run_id"],
+            "origin": record.get("origin"),
+            "study_kind": (record.get("request") or {}).get("study_kind"),
             "status": record["status"],
             "task_status": record["task_status"],
             "hazard_type": record["hazard_type"],
@@ -282,6 +284,7 @@ class RunService:
         return {
             "run_id": run_id,
             "status": record["status"],
+            "origin": record.get("origin"),
             "partial": record.get("partial") or {},
             "note": "partial 是各腿跑完时的交付物快照；任务失败/中断时靠它保留已完成的结果。",
         }
@@ -292,7 +295,13 @@ class RunService:
             return None
         # RunStore 每次反序列化独立快照。只在返回时投影人审状态，保留原始 AI 输出。
         result = record.get("result") or {}
+        if record.get("origin"):
+            result["origin"] = record["origin"]
         final = result.get("final_report") or {}
+        document = final.get("report_document")
+        if record.get("origin") == "acceptance" and isinstance(document, dict):
+            # 在展示和导出时注明来源，不修改原始报告快照。
+            document["disclaimer"] = "验收归档，仅供科研复核，不作为现场处置依据。" + (document.get("disclaimer") or "")
         for kind, draft in (("advice", final.get("response_advice")), ("warning", result.get("warning_result"))):
             if not isinstance(draft, dict) or not draft.get("review_id"):
                 continue
@@ -338,9 +347,9 @@ class RunService:
                         section["notices"] = [*(section.get("notices") or []), *(f"待补数据（未经审核）：{row['text']}" for row in gaps)]
         return result
 
-    def list(self, limit: int = 20) -> list[dict]:
+    def list(self, limit: int = 20, *, filters: RunFilters | None = None) -> list[dict]:
         self._reap_if_due()
-        return self._store.summaries(limit)
+        return self._store.summaries(limit, filters=filters)
 
 
 _service: RunService | None = None

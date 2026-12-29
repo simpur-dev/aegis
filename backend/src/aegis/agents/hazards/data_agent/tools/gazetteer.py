@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -133,6 +134,13 @@ class Gazetteer:
         for raw in payload.get("entries") or []:
             if not isinstance(raw, dict):
                 continue
+            try:
+                latitude = float(raw["lat"])
+                longitude = float(raw["lon"])
+            except (KeyError, TypeError, ValueError, OverflowError):
+                continue
+            if not (math.isfinite(latitude) and math.isfinite(longitude) and abs(latitude) <= 90 and abs(longitude) <= 180):
+                continue
             bbox = raw.get("bbox")
             entries.append(
                 GazetteerEntry(
@@ -140,8 +148,8 @@ class Gazetteer:
                     name=str(raw.get("name") or ""),
                     ascii_name=str(raw.get("ascii") or ""),
                     aliases=tuple(str(a) for a in (raw.get("aliases") or []) if a),
-                    latitude=float(raw.get("lat")),
-                    longitude=float(raw.get("lon")),
+                    latitude=latitude,
+                    longitude=longitude,
                     level=str(raw.get("level") or "place"),
                     feature_code=str(raw.get("fcode") or ""),
                     path=tuple(str(p) for p in (raw.get("path") or []) if p),

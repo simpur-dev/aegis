@@ -1,14 +1,15 @@
 <script setup lang="ts">
 import { vGlide } from '@/utils/tabGlide'
-import { computed, nextTick, ref, useId } from 'vue'
+import { computed, nextTick, ref, toRef, useId } from 'vue'
 import { RouterLink } from 'vue-router'
-import { hasPlanSteps, type AssistantFrame, type ResultFrame } from '@/api/assistant'
+import { hasPlanSteps, type ResultFrame } from '@/api/assistant'
 import { HAZARD_LABELS, RISK_LABELS, type HazardType, type RiskLevel } from '@/api/types'
 import { revealInChat } from '@/composables/useConversationModel'
 import { compactWarningTitle } from './assistantContext'
+import ResearchReceipt from './ResearchReceipt.vue'
 import { formatOperatingTime } from '@/utils/clock'
 
-const props = defineProps<{ frames: AssistantFrame[] }>()
+const props = defineProps<{ frame: ResultFrame; caption?: string }>()
 const emit = defineEmits<{ ask: [question: string]; tasks: [warningId: string]; navigate: [] }>()
 type Item = Record<string, unknown>
 type Line = {
@@ -21,7 +22,7 @@ type Line = {
   stamp?: string
   link?: { label: string; path: string; query?: Record<string, string>; hash?: string }
 }
-const frame = computed(() => props.frames.find((f): f is ResultFrame => f.type === 'result'))
+const frame = toRef(props, 'frame')
 const page = ref(0)
 const resultRows = ref<HTMLOListElement | null>(null)
 async function changePage(delta: number) {
@@ -207,7 +208,10 @@ const visible = computed(() => lines.value.slice(page.value * pageSize.value, (p
 </script>
 
 <template>
-  <section v-if="lines.length || links.some(Boolean) || evidence || plan" class="result" data-testid="assistant-result" aria-label="查询结果">
+  <section v-if="lines.length || links.some(Boolean) || evidence || plan || frame.action === 'research.query'"
+    class="result" data-testid="assistant-result" :aria-label="caption || '查询结果'" :data-action="frame.action">
+    <h4 v-if="caption" class="result__heading">{{ caption }}</h4>
+    <ResearchReceipt v-if="frame.action === 'research.query'" :rows="frame.research_runs" @navigate="emit('navigate')" />
     <div v-if="taskWarning" class="result__context">
       <button type="button" data-testid="open-related-tasks" @click="emit('tasks', taskWarning)">查看关联任务 <span aria-hidden="true">↗</span></button>
     </div>
@@ -244,7 +248,7 @@ const visible = computed(() => lines.value.slice(page.value * pageSize.value, (p
         <ul>
           <li v-for="(row, index) in comparisons.slice(0, moreRules ? undefined : 4)" :key="index">
             <span>{{ row.label }}</span>
-            <div><b>{{ row.value }}</b> <span>{{ operators[text(row.op)] }} {{ row.threshold }}</span></div>
+            <div><b>{{ row.value ?? '缺测' }}</b> <span v-if="row.threshold != null">{{ operators[text(row.op)] }} {{ row.threshold }}</span></div>
             <small>{{ row.station }}</small>
           </li>
         </ul>
@@ -320,6 +324,14 @@ const visible = computed(() => lines.value.slice(page.value * pageSize.value, (p
   color: var(--aeg-color-text);
   font-size: 14px;
   font-variant-numeric: tabular-nums;
+}
+.result__heading {
+  margin: 6px 0 8px;
+  color: var(--assistant-copy);
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
 }
 .result__evidence, .result__rows {
   padding: 0 14px;

@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, Field
 
+from aegis.agents.hazards.study_kind import StudyKind, classify_study
 from aegis.services.runs.service import get_run_service
 
 if TYPE_CHECKING:
@@ -25,6 +26,7 @@ class HazardWorkflowRequest(BaseModel):
     """灾种闭环入参。`hazard_type` 显式必填——闭环不猜灾种。"""
 
     hazard_type: str = Field(min_length=2, max_length=32)
+    study_kind: StudyKind = "auto"
     task_type: str = Field(
         default="full_analysis",
         pattern="^(full_analysis|data_only|risk_only|simulation_only|warning_only|feedback_only)$",
@@ -64,7 +66,10 @@ def resolve_duty_region(settings: Settings, region_code: str) -> str | None:
 async def submit_research_run(container: PlatformContainer, request: HazardWorkflowRequest) -> dict[str, Any]:
     service = get_run_service()
     service.bind(container, post_process=_register_review)
-    return await service.create(request.model_dump())
+    payload = request.model_dump()
+    if request.study_kind == "auto" and request.task_type == "full_analysis" and not request.require_simulation:
+        payload["study_kind"] = classify_study(request.user_request)
+    return await service.create(payload)
 
 
 def _register_review(payload: dict[str, Any]) -> None:
@@ -79,6 +84,8 @@ def _register_review(payload: dict[str, Any]) -> None:
     - `warning_result`（research_advisory）：研究性风险提示草稿。
     """
     final_report = payload.get("final_report") or {}
+    if final_report.get("study"):
+        return
     advice = final_report.get("response_advice") or {}
     try:
         from aegis.services.review import get_review_store

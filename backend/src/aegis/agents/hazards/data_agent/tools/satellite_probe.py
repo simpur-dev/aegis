@@ -432,7 +432,7 @@ def probe_satellite(
         if multi_temporal is None
         else bool(multi_temporal)
     )
-    change = (
+    change: dict = (
         _change_block(items, primary, latitude, longitude, radius_m, reader_factory=reader_factory)
         if want_change
         else {"available": False, "reason": "未启用多时相（AEGIS_SATELLITE_MULTITEMPORAL=0）"}

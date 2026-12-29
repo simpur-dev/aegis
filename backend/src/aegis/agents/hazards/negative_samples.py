@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
@@ -274,7 +275,7 @@ NEGATIVE_SOURCES: tuple[NegativeSource, ...] = (
         observation_basis="野外核实的火后水文响应：Response=1 发生泥石流、Response=0 未发生泥石流；"
         "同一场暴雨、同一火场流域段、同一核实流程——正负样本天然同框",
         monitored_extent="火场流域段（汇水面积 0.02–7.9 km²），每行带 UTM 坐标与雨量计距离",
-        observation_period="2000–2012 年的火后暴雨",
+        observation_period="2000-07-16 至 2014-02-28（附表 1 的 StormDate）",
         evidence_class=EVIDENCE_CONFIRMED,
         evidence_note="工作簿自带数据字典写明『0 = no debris flow』；但作者同时提示："
         "0 只表示未发生泥石流，仍可能有含沙量较低的水文响应；且清单时空范围有限",
@@ -285,6 +286,8 @@ NEGATIVE_SOURCES: tuple[NegativeSource, ...] = (
         verified_at="2026-12-21",
         verified_via="联网调研 + 本机下载并解析（1,550 行，Response 0=1,216 / 1=334）",
         limitations=("经纬度由 UTM 换算，不是实测经纬度", "许可措辞未核验"),
+        formal_use_allowed=False,
+        formal_use_block_reason="附表 1 的许可尚待核实，当前仅用于科研核验。",
     ),
     NegativeSource(
         source_id="usgs_oregon_debris_inventory",
@@ -702,8 +705,13 @@ def _extent_is_concrete(extent) -> bool:
     if kind == "point_radius":
         return all(isinstance(extent.get(key), (int, float)) for key in ("latitude", "longitude", "radius_km"))
     if kind == "bbox":
-        values = [extent.get(key) for key in ("west", "south", "east", "north")]
-        return all(isinstance(value, (int, float)) for value in values) and values[0] < values[2] and values[1] < values[3]
+        values = []
+        for key in ("west", "south", "east", "north"):
+            value = extent.get(key)
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+                return False
+            values.append(value)
+        return values[0] < values[2] and values[1] < values[3]
     if kind == "polygon":
         points = extent.get("points")
         return isinstance(points, list) and len(points) >= 3
@@ -950,11 +958,13 @@ def unit_consistency(positive_samples, negatives) -> dict:
     def _values(items, key):
         return sorted({item[key] for item in items if item[key]})
 
+    positive = {key: _values(positive_units, key) for key in keys}
+    negative = {key: _values(negative_units, key) for key in keys}
     result = {
         "positive_count": len(positive_units),
         "negative_count": len(negative_units),
-        "positive": {key: _values(positive_units, key) for key in keys},
-        "negative": {key: _values(negative_units, key) for key in keys},
+        "positive": positive,
+        "negative": negative,
     }
     mismatches = []
     for key, label in (
@@ -963,8 +973,8 @@ def unit_consistency(positive_samples, negatives) -> dict:
         ("observation_system", "观测系统"),
         ("spatial_extent_kind", "空间范围表达"),
     ):
-        if result["positive"][key] != result["negative"][key]:
-            mismatches.append(f"{label}不一致：正样本 {result['positive'][key]} vs 负样本 {result['negative'][key]}")
+        if positive[key] != negative[key]:
+            mismatches.append(f"{label}不一致：正样本 {positive[key]} vs 负样本 {negative[key]}")
     result["consistent"] = not mismatches
     result["mismatches"] = mismatches
     return result

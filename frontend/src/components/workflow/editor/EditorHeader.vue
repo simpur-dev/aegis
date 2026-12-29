@@ -23,6 +23,7 @@ const props = defineProps<{
   canRedo?: boolean
   /** 智能体研究模式：隐藏通用编排的命名/版本/保存/运行控件，只留返回与模式切换。 */
   researchMode?: boolean
+  recentDraftName?: string
 }>()
 
 const emit = defineEmits<{
@@ -37,6 +38,7 @@ const emit = defineEmits<{
   redo: []
   openPanel: [panel: 'run' | 'def']
   toggleResearch: [value: boolean]
+  resumeDraft: []
 }>()
 
 const moreRef = ref<HTMLDetailsElement | null>(null)
@@ -83,6 +85,11 @@ function run(action: () => void): void {
           智能体研究
         </button>
       </div>
+      <button v-if="researchMode && recentDraftName" class="ed-head__btn ed-head__resume"
+        type="button" :disabled="busy" :title="'继续编辑 ' + recentDraftName"
+        :aria-label="'继续草稿 ' + recentDraftName" @click="emit('resumeDraft')">
+        继续草稿<span>{{ recentDraftName }}</span>
+      </button>
       <template v-if="!researchMode">
         <input
           class="ed-head__name"
@@ -313,6 +320,19 @@ html[data-theme='dark'] .ed-head:has(.ed-head__more[open]) {
 .ed-head__btn:hover:not(:disabled) {
   border-color: var(--aeg-color-brand-line);
   color: var(--aeg-color-text);
+}
+.ed-head__resume {
+  margin-left: auto;
+  max-width: 40%;
+}
+.ed-head__resume span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--aeg-color-text-muted);
+}
+@media (max-width: 640px) {
+  .ed-head__resume span { display: none; }
 }
 .ed-head__btn:disabled {
   cursor: not-allowed;

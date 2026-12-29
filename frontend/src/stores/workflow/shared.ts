@@ -6,6 +6,19 @@
  */
 import { WorkflowError } from '@/api/workflow/contract'
 
+export function isWorkflowUnavailable(caught: unknown): boolean {
+  if (!(caught instanceof WorkflowError)) return false
+  // Vite 代理连不上本地后端时返回空的 500。保留带业务详情的 500 供排查。
+  return caught.code === 'network_error' || [502, 503, 504].includes(caught.status) ||
+    (caught.status === 500 && caught.details.detail === '')
+}
+
+export function readIssue(label: string, caught: unknown) {
+  return { message: `${label}：${describeFailure(caught)}`, unavailable: isWorkflowUnavailable(caught) }
+}
+
+export type ReadIssue = ReturnType<typeof readIssue>
+
 export function nowIso(): string {
   return new Date().toISOString()
 }

@@ -20,6 +20,7 @@ HazardModelRouter 节点 —— 灾种模型路由
 
 import logging
 
+from aegis.agents.hazards.simulation_agent.state import SimulationAgentState
 from aegis.agents.hazards.simulation_agent.tools.hazard_model_router import (
     get_model_requirements,
     normalize_hazard_type,
@@ -29,7 +30,7 @@ from aegis.agents.hazards.simulation_agent.tools.hazard_model_router import (
 log = logging.getLogger("aegis.agents.hazards.simulation_agent.nodes.hazard_model_router_node")
 
 
-def hazard_model_router_node(state: dict) -> dict:
+def hazard_model_router_node(state: SimulationAgentState) -> dict:
     """灾种模型路由节点。"""
     hazard_raw = state.get("hazard_type", "") or ""
     risk_result = state.get("risk_result", {}) or {}

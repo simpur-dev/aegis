@@ -34,6 +34,8 @@ export interface HazardRunAgentState {
 }
 
 export interface HazardRunStatus {
+  study_kind?: import('./hazards').StudyKind | null
+  origin?: string | null
   run_id: string
   status: RunStatus
   task_status: string
@@ -59,6 +61,8 @@ export interface HazardRunCreateResponse {
 }
 
 export interface HazardRunSummary {
+  study_kind?: import('./hazards').StudyKind | null
+  origin?: string | null
   run_id: string
   status: RunStatus
   task_status: string
@@ -101,6 +105,7 @@ async function request<T>(config: AxiosRequestConfig): Promise<T> {
 export interface CreateRunBody {
   hazard_types?: string[]
   hazard_type?: string
+  study_kind?: import('./hazards').StudyKind
   task_type?: string
   region?: string
   user_request?: string

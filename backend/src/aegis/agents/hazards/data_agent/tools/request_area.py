@@ -31,6 +31,10 @@ from __future__ import annotations
 import math
 import os
 from dataclasses import asdict, dataclass, field
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .gazetteer import GazetteerMatch
 
 #: 各级行政单元的默认研究半径（公里）。
 #: 依据：县域面积差异极大（波密约 1.6 万 km²），这里取"能覆盖县城及主要乡镇"的量级，
@@ -119,6 +123,8 @@ class StudyArea:
         if self.shape == "bbox" and self.bbox:
             lon_min, lat_min, lon_max, lat_max = self.bbox
             return lon_min <= lon <= lon_max and lat_min <= lat <= lat_max
+        if self.center_latitude is None or self.center_longitude is None:
+            return False
         try:
             return distance_km(self.center_latitude, self.center_longitude, lat, lon) <= self.radius_km
         except (TypeError, ValueError):
@@ -187,13 +193,13 @@ def _env_radius_override() -> float | None:
 # ============================================================
 
 
-def _table_point(text: str) -> dict | None:
+def _table_point(text: str, *, allow_online: bool = True) -> dict | None:
     """按既有口径在县点表里找点；找不到返回 None（不抛、不猜）。"""
     from aegis.agents.hazards.data_agent.tools.live_precipitation import PrecipError, resolve_point
 
     try:
         # 只查既有县点表：地名录由本模块自己查（否则"精确/近似"的口径就分不出来了）
-        return resolve_point(text, allow_gazetteer=False)
+        return resolve_point(text, allow_gazetteer=False, allow_online=allow_online)
     except PrecipError:
         return None
     except Exception as exc:  # 解析器异常同样不得变成"随便挑一个地点"
@@ -262,7 +268,7 @@ def _consistent_matches(matches: list) -> list:
     return kept
 
 
-def _pick(matches: list, levels: tuple[str, ...]) -> tuple[object | None, list]:
+def _pick(matches: list[GazetteerMatch], levels: tuple[str, ...]) -> tuple[GazetteerMatch | None, list[GazetteerMatch]]:
     """在指定层级里挑候选。
 
     · 0 个 → None；
@@ -301,7 +307,7 @@ def _ambiguous_payload(bucket: list) -> list[dict]:
 # ============================================================
 
 
-def resolve_study_area(region_text: str, *, radius_km: float | None = None) -> StudyArea:
+def resolve_study_area(region_text: str, *, radius_km: float | None = None, allow_online: bool = True) -> StudyArea:
     """把用户输入的地区解析成明确的研究区；解析不出来就如实说明，不猜地点。"""
     text = (region_text or "").strip()
     if not text:
@@ -312,7 +318,7 @@ def resolve_study_area(region_text: str, *, radius_km: float | None = None) -> S
         )
 
     try:
-        table = _table_point(text)
+        table = _table_point(text, allow_online=allow_online)
     except RuntimeError as exc:
         return StudyArea(region_input=text, resolved=False, reason=str(exc))
 
@@ -496,7 +502,7 @@ def _same_unit(name_a: str, entry) -> bool:
 
 def _attach_conflict(area: StudyArea, matches: list) -> None:
     """两个来源都命中同一实体时，如实记录坐标差异（不替用户选，只摊开）。"""
-    if not matches or area.center_latitude is None:
+    if not matches or area.center_latitude is None or area.center_longitude is None:
         return
     for match in matches:
         entry = match.entry

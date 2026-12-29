@@ -43,6 +43,7 @@ from aegis.agents.hazards.manager_agent.state import (
     AGENT_SIMULATION,
     AGENT_WARNING,
     ERROR_FEEDBACK_REVIEW,
+    ManagerState,
 )
 
 log = logging.getLogger("aegis.agents.hazards.manager_agent.nodes.feedback_review_node")
@@ -74,7 +75,7 @@ def _normalize_agent(raw: str) -> str:
     return _SHORT_TO_AGENT.get(raw, raw if raw in AGENT_ORDER else "")
 
 
-def _decision(state: dict, action: str, reason: str, **extra) -> dict:
+def _decision(state: ManagerState, action: str, reason: str, **extra) -> dict:
     """一条可追溯的返工决策记录（写入 feedback_decisions，报告呈现）。"""
     rec = {
         "loop": state.get("feedback_loop_count", 0) + 1,
@@ -86,7 +87,7 @@ def _decision(state: dict, action: str, reason: str, **extra) -> dict:
     return rec
 
 
-def feedback_review_node(state: dict) -> dict:
+def feedback_review_node(state: ManagerState) -> dict:
     fb = state.get("feedback_result") or {}
     status = str(fb.get("status", ""))
     loop = int(state.get("feedback_loop_count", 0))

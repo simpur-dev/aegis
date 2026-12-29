@@ -64,7 +64,7 @@ from aegis.agents.hazards.simulation_agent.models import (
 )
 
 # 模型注册表：键 = 规范灾种键；值 = 模型类（get_model 每次 get() 新实例，保证无状态）
-_MODEL_REGISTRY = {
+_MODEL_REGISTRY: dict[str, type[BaseHazardSimulationModel]] = {
     LANDSLIDE: LandslideMockModel,
     ROCKFALL: RockfallMockModel,
     DEBRIS_FLOW: DebrisFlowMockModel,

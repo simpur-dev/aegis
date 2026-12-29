@@ -21,7 +21,7 @@ from aegis.api.assistant_api import OperatorHeader, _identity, _require_strong_i
 from aegis.api.deps import OperatorKeyHeader, get_container
 from aegis.container import PlatformContainer
 from aegis.services.review import get_review_store
-from aegis.services.review.store import ReviewConflict, ReviewPublished
+from aegis.services.review.store import ReviewArchived, ReviewConflict, ReviewPublished
 
 
 class AdviceItemIn(BaseModel):
@@ -101,6 +101,10 @@ def build_router() -> APIRouter:
                 note=payload.note,
                 expected_revision=payload.expected_revision,
             )
+        except ReviewArchived as exc:
+            raise HTTPException(
+                status_code=409, detail={"code": "E_REVIEW_ARCHIVED", "message": "验收归档仅供查阅，不能审核、修订或发布。"}
+            ) from exc
         except ReviewPublished as exc:
             raise HTTPException(
                 status_code=409, detail={"code": "E_REVIEW_PUBLISHED", "message": "此审核单已发布，原始记录只读。请新建修订稿后送审。"}

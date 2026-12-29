@@ -77,7 +77,7 @@ from langchain_core.output_parsers import PydanticOutputParser
 from langchain_core.outputs import ChatResult
 from langchain_core.runnables import RunnableLambda
 from langchain_openai import ChatOpenAI
-from pydantic import BaseModel, PrivateAttr
+from pydantic import BaseModel, PrivateAttr, SecretStr
 
 from aegis.agents.core.breaker import LlmBreaker, LlmUnavailableError, is_transport_failure
 from aegis.agents.core.ledger import LlmCallRecord, record_call
@@ -254,7 +254,7 @@ class ZhipuCompatChatOpenAI(ChatOpenAI):
             collector.append(record)
         return record
 
-    def with_structured_output(self, schema, **kwargs):
+    def with_structured_output(self, schema=None, **kwargs):
         """返回与 langchain 兼容的结构化输出 Runnable（按 (schema, kwargs) 实例级缓存）。
 
         通道一：function_calling（langchain 原生实现，模型愿意调工具时最精准）。
@@ -262,19 +262,32 @@ class ZhipuCompatChatOpenAI(ChatOpenAI):
         智谱遵守）+ Pydantic 格式指令注入，模型无法输出非 JSON 内容。
         两通道都失败 → 抛 RuntimeError（节点 try/except 兜底并打印明确原因）。
         """
+        if (
+            not isinstance(schema, type)
+            or not issubclass(schema, BaseModel)
+            or kwargs.get("method", "function_calling") != "function_calling"
+            or kwargs.get("include_raw")
+            or "tools" in kwargs
+        ):
+            return super().with_structured_output(schema, **kwargs)
+        kwargs.pop("method", None)
         cache_key = (schema, tuple(sorted(kwargs.items())))
-        cached = self._structured_cache.get(cache_key)
-        if cached is not None:
-            return cached
+        cacheable = True
+        try:
+            cached = self._structured_cache.get(cache_key)
+        except TypeError:
+            # 上游允许传入列表、字典等可变参数，按原值转交，不跨请求复用。
+            cacheable = False
+        else:
+            if cached is not None:
+                return cached
         # ---- 通道一：function_calling（模型不调工具时返回 None，不抛异常）----
         base_fc = super().with_structured_output(schema, method="function_calling", **kwargs)
 
         # ---- 通道二准备：格式指令 + 服务端强制 JSON ----
-        is_pydantic = isinstance(schema, type) and issubclass(schema, BaseModel)
-        json_parser = PydanticOutputParser(pydantic_object=schema) if is_pydantic else None
-        if json_parser is not None:
-            format_instructions = json_parser.get_format_instructions()
-            json_chain = self.bind(response_format={"type": "json_object"}) | json_parser
+        json_parser = PydanticOutputParser(pydantic_object=schema)
+        format_instructions = json_parser.get_format_instructions()
+        json_chain = self.bind(response_format={"type": "json_object"}) | json_parser
 
         def _append_directive(messages):
             directive = SystemMessage(
@@ -320,22 +333,20 @@ class ZhipuCompatChatOpenAI(ChatOpenAI):
                 _mark_last_malformed(records, "模型未调用工具（自然语言回答）")
                 # 通道二：服务端强制 JSON。attempt+1 与网关修复轮同口径——
                 # 通道二是"修复"不是"首答"，不进首过率分母。
-                if json_parser is not None:
-                    attempt_token = _attempt_var.set(_attempt_var.get() + 1)
-                    try:
-                        return json_chain.invoke(_append_directive(messages))
-                    except OutputParserException:
-                        _mark_last_malformed(records, "通道二 JSON 解析失败")
-                        raise
-                    finally:
-                        _attempt_var.reset(attempt_token)
-                # 非 pydantic schema：无法注入格式指令，直接报错（本项目 schema 全是 pydantic）
-                raise RuntimeError("GLM 结构化输出失败：模型未调用工具，且 schema 不是 Pydantic 模型，无法回退")
+                attempt_token = _attempt_var.set(_attempt_var.get() + 1)
+                try:
+                    return json_chain.invoke(_append_directive(messages))
+                except OutputParserException:
+                    _mark_last_malformed(records, "通道二 JSON 解析失败")
+                    raise
+                finally:
+                    _attempt_var.reset(attempt_token)
             finally:
                 _call_records_var.reset(records_token)
 
         runnable = RunnableLambda(_invoke)
-        self._structured_cache[cache_key] = runnable
+        if cacheable:
+            self._structured_cache[cache_key] = runnable
         return runnable
 
 
@@ -395,7 +406,7 @@ def get_llm():
                 model=model,
                 temperature=0,  # 与三个 Agent 既有约定一致：低温度、稳定可复现
                 timeout=60,  # 请求级超时（秒），超时走各节点确定性兜底
-                api_key=api_key,  # 显式传 Key：不再读 OPENAI_API_KEY，与 OpenAI 官方端点彻底解耦
+                api_key=SecretStr(api_key),  # 显式传 Key：不再读 OPENAI_API_KEY，与 OpenAI 官方端点彻底解耦
                 base_url=base_url,
                 max_retries=max_retries,
             )

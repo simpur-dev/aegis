@@ -31,6 +31,7 @@ from aegis.agents.hazards.manager_agent.state import (
     ERROR_MISSING_DATA,
     ERROR_SIMULATION_FAILURE,
     TASK_INSUFFICIENT_DATA,
+    ManagerState,
 )
 
 log = logging.getLogger("aegis.agents.hazards.manager_agent.nodes.retry_decision_node")
@@ -53,7 +54,7 @@ def _retry_limit(agent: str) -> int:
     return int(MANAGER_RETRY_CONFIG.get(agent, 0))
 
 
-def _sim_optional(state: dict) -> bool:
+def _sim_optional(state: ManagerState) -> bool:
     from aegis.agents.hazards.config import MANAGER_SIMULATION_OPTIONAL
 
     if state.get("require_simulation"):  # 用户明确要求必须完成模拟
@@ -61,7 +62,7 @@ def _sim_optional(state: dict) -> bool:
     return bool(MANAGER_SIMULATION_OPTIONAL)
 
 
-def retry_decision_node(state: dict) -> dict:
+def retry_decision_node(state: ManagerState) -> dict:
     check = state.get("check_result") or {}
     agent = check.get("agent", state.get("current_agent", ""))
     error_type = check.get("error_type", "")

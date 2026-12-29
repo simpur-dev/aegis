@@ -356,15 +356,30 @@ export function useWorkflowCanvas(
     })
   }
 
+  // 参数撤销、重做时保留仍存在的对象。撤销新增节点或连线时才移除失效选区。
+  function reconcileSelection(): void {
+    const nodes = selection.selectedNodeIds.value
+    const edges = selection.selectedEdgeIds.value
+    if (nodes.length) {
+      const ids = new Set(view.value.nodes.map(node => node.id))
+      const kept = nodes.filter(id => ids.has(id))
+      if (kept.length !== nodes.length) selection.setNodes(kept)
+    } else if (edges.length) {
+      const ids = new Set(view.value.edges.map(edge => edge.id))
+      const kept = edges.filter(id => ids.has(id))
+      if (kept.length !== edges.length) selection.setEdges(kept)
+    }
+  }
+
   function undo(): boolean {
     if (!documentStore.undo()) return false
-    selection.clickBlank()
+    reconcileSelection()
     return true
   }
 
   function redo(): boolean {
     if (!documentStore.redo()) return false
-    selection.clickBlank()
+    reconcileSelection()
     return true
   }
 
@@ -410,6 +425,40 @@ export function useWorkflowCanvas(
     void zoomOut()
   }
 
+  // 右栏展开会改变可见宽度。只在节点被裁切时平移镜头，绝不修改节点坐标或缩放。
+  let panelPan: { original: Position; applied: Position; zoom: number; epoch: number } | null = null
+  function keepNodeVisible(nodeId: string | null): void {
+    const { x, y, zoom } = viewport.value
+    const epoch = documentStore.documentEpoch
+    if (panelPan && (panelPan.epoch !== epoch || zoom !== panelPan.zoom ||
+      Math.abs(x - panelPan.applied.x) > 1 || Math.abs(y - panelPan.applied.y) > 1)) panelPan = null
+    if (!nodeId) {
+      if (panelPan) void setViewport({ ...panelPan.original, zoom })
+      panelPan = null
+      return
+    }
+    const canvas = options.canvasRef?.value
+    const card = [...(canvas?.querySelectorAll<HTMLElement>('.vue-flow__node') ?? [])]
+      .find(el => el.dataset.id === nodeId)
+    if (!canvas || !card) return
+    const area = canvas.getBoundingClientRect()
+    const rect = card.getBoundingClientRect()
+    const top = Math.max(area.top, canvas.querySelector('.ed-toolbar')?.getBoundingClientRect().bottom ?? 0)
+    const shift = (start: number, end: number, min: number, max: number) => {
+      const padding = 24
+      if (end - start > max - min - padding * 2) return Math.round((min + max - start - end) / 2)
+      if (start < min + padding) return Math.ceil(min + padding - start)
+      if (end > max - padding) return Math.floor(max - padding - end)
+      return 0
+    }
+    const dx = shift(rect.left, rect.right, area.left, area.right)
+    const dy = shift(rect.top, rect.bottom, top, area.bottom)
+    if (!dx && !dy) return
+    const applied = { x: x + dx, y: y + dy }
+    panelPan = { original: panelPan?.original ?? { x, y }, applied, zoom, epoch }
+    void setViewport({ ...applied, zoom })
+  }
+
   async function focusNodeById(nodeId: string): Promise<boolean> {
     const nodes = view.value.nodes
       .filter((node) => node.type !== 'note')
@@ -422,7 +471,8 @@ export function useWorkflowCanvas(
       nodeId,
       { width, height },
       async (transform, transformOptions) => {
-        await setViewport(transform, transformOptions)
+        const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+        await setViewport(transform, reducedMotion ? { duration: 0 } : transformOptions)
       },
     )
   }
@@ -616,5 +666,6 @@ export function useWorkflowCanvas(
     zoomInStep,
     zoomOutStep,
     focusNodeById,
+    keepNodeVisible,
   }
 }

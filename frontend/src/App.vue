@@ -1,18 +1,11 @@
 <script setup lang="ts">
 import { ConfigProvider as AConfigProvider } from 'ant-design-vue'
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { useAssistantContext } from '@/components/assistant/assistantContext'
+import { computed, onBeforeUnmount, onMounted, provide, ref, watch } from 'vue'
+import { assistantDrawerKey, useAssistantContext } from '@/components/assistant/assistantContext'
 import { START_LOCATION, useRoute, useRouter } from 'vue-router'
 import type { ThemeConfig } from 'ant-design-vue/es/config-provider/context'
 import zhCN from 'ant-design-vue/es/locale/zh_CN'
-import {
-  ApartmentOutlined,
-  BarChartOutlined,
-  DashboardOutlined,
-  RightOutlined,
-  RobotOutlined,
-  WarningFilled,
-} from '@ant-design/icons-vue'
+import { RightOutlined, WarningFilled } from '@ant-design/icons-vue'
 
 import api from '@/api/client'
 import { authRejected, serviceToken } from '@/api/serviceToken'
@@ -39,13 +32,22 @@ const contentRegion = ref<HTMLElement | null>(null)
 const assistantDock = ref<InstanceType<typeof AssistantDock> | null>(null)
 const assistantView = ref<InstanceType<typeof AssistantView> | null>(null)
 const assistantOpen = ref(false)
+provide(assistantDrawerKey, {
+  open: assistantOpen,
+  toggle: trigger => assistantDock.value?.toggle(trigger),
+})
 watch(assistantDock, (dock) => { if (!dock) assistantOpen.value = false })
 const immersive = computed(() => route.meta?.immersive === true)
 const workspace = computed(() => workspaceFor(navRoute.value))
 const dataWorkspace = computed(() => workspace.value.key === 'data')
 const mobileItems = WORKSPACES.filter((item) => item.key !== 'assistant')
-const mobileIcons = { duty: DashboardOutlined, research: ApartmentOutlined, data: BarChartOutlined }
 const { assistantTarget } = useAssistantContext()
+
+// 页头告警打开的抽屉在手机上覆盖整个工作区，点底栏时一并收起。
+function closeMobileDrawer(event: MouseEvent) {
+  if (!assistantOpen.value || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return
+  if (event.target instanceof Element && event.target.closest('a')) assistantDock.value?.close()
+}
 
 function workspaceCurrent(key: string, path: string): 'page' | 'location' | undefined {
   if (workspace.value.key !== key) return undefined
@@ -181,7 +183,9 @@ const statusTitle = computed<string>(() =>
           <div class="topbar-main">
             <div class="topbrand" data-testid="brand">
               <span class="topbrand__mark">
-                <img src="/aegis-wordmark.png" alt="AEGIS" width="2172" height="724" decoding="async" />
+                <img src="/aegis-wordmark-1x.png"
+                  srcset="/aegis-wordmark-1x.png 1x, /aegis-wordmark-2x.png 2x, /aegis-wordmark-3x.png 3x"
+                  alt="AEGIS" width="144" height="48" decoding="async" />
               </span>
               <span class="topbrand__name">山地灾害协同调控平台</span>
               <span class="topbrand__short" aria-hidden="true">山地灾害调控</span>
@@ -252,15 +256,6 @@ const statusTitle = computed<string>(() =>
                   {{ opt.short }}
                 </button>
               </div>
-              <RouterLink
-                :to="assistantTarget"
-                class="mobile-assistant"
-                :aria-label="!showPendingAlertEntry && urgentCount ? `智能助手，${urgentAlertSummary}` : '智能助手'"
-                data-testid="mobile-assistant"
-              >
-                <RobotOutlined aria-hidden="true" />
-                <span v-if="!showPendingAlertEntry && urgentCount" class="mobile-assistant__dot" aria-hidden="true" />
-              </RouterLink>
             </div>
           </div>
           <nav v-if="workspace.pages && navRoute.name !== 'map'" :key="workspace.key" v-glide:pill class="workspace-nav" :aria-label="workspace.label">
@@ -308,22 +303,55 @@ const statusTitle = computed<string>(() =>
           </footer>
         </main>
 
-        <nav v-glide:icon class="mobile-nav" aria-label="主导航" data-testid="mobile-nav">
-          <span class="tab-glider" aria-hidden="true" />
-          <RouterLink v-for="item in mobileItems" :key="item.key" :to="item.to" custom v-slot="{ href, navigate }">
-            <a
-              :href="href"
-              class="mobile-nav__item"
-              :aria-current="workspaceCurrent(item.key, item.to)"
-              :aria-label="item.label"
-              :data-testid="`mobile-nav-${item.key}`"
-              @click="navigateWithGlide($event, navigate)"
-            >
-              <span class="mobile-nav__icon" aria-hidden="true">
-                <component :is="mobileIcons[item.key]" />
-              </span>
-              <span>{{ item.short }}</span>
-            </a>
+        <nav class="mobile-nav" aria-label="主导航" data-testid="mobile-nav" @click.capture="closeMobileDrawer">
+          <div v-glide:glass class="mobile-nav__group mobile-glass">
+            <span aria-hidden="true" class="tab-glider mobile-nav__lens">
+              <span class="mobile-nav__shine" />
+            </span>
+            <RouterLink v-for="item in mobileItems" :key="item.key" :to="item.to" custom v-slot="{ href, navigate }">
+              <a
+                :href="href"
+                class="mobile-nav__item"
+                draggable="false"
+                :aria-current="workspaceCurrent(item.key, item.to)"
+                :aria-label="item.label"
+                :data-testid="`mobile-nav-${item.key}`"
+                @click="navigateWithGlide($event, navigate)"
+              >
+                <svg class="mobile-nav__icon" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                  stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <g v-if="item.key === 'duty'">
+                    <path d="M4.3 19A9.65 9.65 0 1 1 19.7 19c-.6.65-1.24.9-2.06.9H6.36c-.82 0-1.46-.25-2.06-.9Z" />
+                    <path d="M5.8 13.3H7m.7-4.6.85.85M12 6.9v1.15m6.2 5.25H17M12 14.3l4.7-5.9" />
+                    <circle cx="12" cy="14.3" r="1.22" fill="currentColor" />
+                  </g>
+                  <g v-else-if="item.key === 'research'">
+                    <path d="M10.6 7.6 6.8 15M13.4 7.6l3.8 7.4M8.6 17.8h6.8" />
+                    <circle cx="12" cy="5.2" r="2.9" />
+                    <circle cx="5.5" cy="17.8" r="3" />
+                    <circle cx="18.5" cy="17.8" r="3" />
+                  </g>
+                  <g v-else>
+                    <ellipse cx="12" cy="6" rx="8.25" ry="3.5" />
+                    <path d="M3.75 6v12c0 1.93 3.7 3.5 8.25 3.5s8.25-1.57 8.25-3.5V6M3.75 12c0 1.93 3.7 3.5 8.25 3.5s8.25-1.57 8.25-3.5" />
+                  </g>
+                </svg>
+                <span>{{ item.short }}</span>
+              </a>
+            </RouterLink>
+          </div>
+          <RouterLink
+            :to="assistantTarget"
+            class="mobile-assistant mobile-glass"
+            :aria-label="!showPendingAlertEntry && urgentCount ? `智能助手，${urgentAlertSummary}` : '智能助手'"
+            data-testid="mobile-assistant"
+          >
+            <svg class="mobile-nav__icon" viewBox="0 0 26 26" fill="currentColor" aria-hidden="true">
+              <path d="M10.5 5.2c.22-.92 1.52-.92 1.74 0 1.37 5.64 2.75 7.02 8.4 8.39.91.23.91 1.52 0 1.75-5.65 1.37-7.03 2.75-8.4 8.39-.22.92-1.52.92-1.74 0-1.37-5.64-2.75-7.02-8.39-8.39-.92-.23-.92-1.52 0-1.75 5.64-1.37 7.02-2.75 8.39-8.39Z" />
+              <path d="M20.35 1.2c.68 3.17 1.34 3.83 4.5 4.5-3.16.67-3.82 1.33-4.5 4.5-.67-3.17-1.33-3.83-4.5-4.5 3.17-.67 3.83-1.33 4.5-4.5Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" />
+            </svg>
+            <span>助手</span>
+            <span v-if="!showPendingAlertEntry && urgentCount" class="mobile-assistant__dot" aria-hidden="true" />
           </RouterLink>
         </nav>
       </div>
@@ -353,11 +381,12 @@ const statusTitle = computed<string>(() =>
   color: var(--aeg-color-text);
 }
 @media (max-width: 640px) {
-  .app-shell.is-immersive:not(.has-map) .assistant-dock:not(.is-open),
-  .app-shell.is-warnings .assistant-dock:not(.is-open),
-  .app-shell.is-reviews .assistant-dock:not(.is-open),
-  .app-shell.is-drill .assistant-dock { display: none; }
+  /* 手机用底部独立入口，告警仍可从页头展开同一抽屉。 */
+  .app-shell .assistant-dock { display: none; }
 }
+
+/* 编辑面板已有同一抽屉的入口，不让浮球压在表单或滚动条上。 */
+.app-shell:has(.ed-panel__assistant) .assistant-dock { display: none; }
 
 .topnav {
   grid-area: nav;
@@ -383,10 +412,11 @@ html[data-theme='dark'] .topnav {
   box-shadow: none;
 }
 @media (prefers-reduced-transparency: no-preference) {
-  .topnav {
-    -webkit-backdrop-filter: blur(12px);
-    backdrop-filter: blur(12px);
+  .topnav, .mobile-glass {
+    -webkit-backdrop-filter: var(--nav-filter, blur(12px));
+    backdrop-filter: var(--nav-filter, blur(12px));
   }
+  .mobile-glass { --nav-surface: var(--nav-fill); }
 }
 .topnav__lens {
   position: relative;
@@ -479,6 +509,7 @@ html[data-theme='dark'] .topnav {
   .topnav__item[aria-current],
   .workspace-nav__item[aria-current],
   .mobile-nav__item[aria-current],
+  .mobile-assistant[aria-current],
   .theme-switch__btn.is-on {
     outline: 1px solid Highlight;
     outline-offset: -2px;
@@ -499,9 +530,8 @@ html[data-theme='dark'] .topnav {
   width: 86px;
   height: 17px;
   overflow: hidden;
-  mix-blend-mode: multiply;
 }
-/* 按原稿的字形范围取景。混合模式让背景融入顶栏底色。 */
+/* 沿用原稿取景，透明字标在两种主题中使用同一组分辨率。 */
 .topbrand__mark img {
   position: absolute;
   top: 50%;
@@ -510,13 +540,10 @@ html[data-theme='dark'] .topnav {
   height: auto;
   display: block;
   transform: translate(-50%, -50%);
-  filter: grayscale(1) contrast(6) invert(1);
-}
-html[data-theme='dark'] .topbrand__mark {
-  mix-blend-mode: screen;
+  filter: brightness(0);
 }
 html[data-theme='dark'] .topbrand__mark img {
-  filter: grayscale(1) contrast(6) brightness(.94);
+  filter: brightness(.94);
 }
 .topbrand__name {
   color: var(--aeg-color-text);
@@ -870,8 +897,7 @@ html.assistant-resizing .main-content {
   color: var(--aeg-color-text-secondary);
 }
 
-.mobile-nav,
-.mobile-assistant {
+.mobile-nav {
   display: none;
 }
 @media (min-width: 1220px) and (max-width: 1390px) {
@@ -933,11 +959,11 @@ html.assistant-resizing .main-content {
   }
 }
 @media (max-width: 640px) {
-  .is-processing .assistant-dock:not(.is-open) {
-    display: none;
-  }
   .app-shell {
-    --aeg-bottom-nav-height: calc(60px + env(safe-area-inset-bottom, 0px));
+    --nav-size: clamp(58px, 16.4vw, 66px);
+    --nav-gap: 8px;
+    --nav-safe: max(10px, env(safe-area-inset-bottom, 0px));
+    --aeg-bottom-nav-height: calc(var(--nav-size) + var(--nav-gap) + var(--nav-safe));
     box-sizing: border-box;
     padding-top: env(safe-area-inset-top, 0px);
     padding-inline: env(safe-area-inset-left, 0px) env(safe-area-inset-right, 0px);
@@ -952,91 +978,194 @@ html.assistant-resizing .main-content {
   .workspace-nav--spacer {
     display: none;
   }
+  /* 底栏本身透明，滚动页从玻璃下方经过。画布、对话输入区与抽屉单独预留高度。 */
+  .main-content:not(.is-immersive, .is-map, .is-desk) {
+    margin-block-end: calc(-1 * var(--aeg-bottom-nav-height));
+    padding-block-end: var(--aeg-bottom-nav-height);
+    scroll-padding-block-end: var(--aeg-bottom-nav-height);
+  }
   .mobile-nav {
+    --nav-base: var(--aeg-color-overview-panel);
+    --nav-ink: color-mix(in srgb, var(--aeg-color-text) 76%, var(--aeg-color-text-muted));
+    --nav-accent: color-mix(in srgb, var(--workspace-sky) 38%, white);
+    --nav-filter: blur(19px) saturate(165%);
+    --nav-fill: color-mix(in srgb, var(--nav-base) 67%, transparent);
+    --nav-edge: color-mix(in srgb, var(--aeg-color-command-line) 38%, transparent);
+    --nav-rim: color-mix(in srgb, white 76%, transparent);
+    --nav-shadow: color-mix(in srgb, var(--aeg-color-space-globe) 40%, transparent);
+    --nav-tint: color-mix(in srgb, var(--workspace-sky) 24%, transparent);
+    --nav-iris: color-mix(in srgb, var(--aeg-color-editor-accent-violet) 32%, transparent);
     position: relative;
     z-index: 2;
     display: grid;
+    grid-template-columns: minmax(0, 1fr) var(--nav-size);
+    gap: clamp(10px, 3vw, 16px);
     flex: 0 0 var(--aeg-bottom-nav-height);
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    align-items: stretch;
-    padding: 3px var(--aeg-space-s1) calc(3px + env(safe-area-inset-bottom, 0px));
-    border-top: 1px solid var(--aeg-color-border-strong);
-    background: var(--aeg-color-masthead-bg);
-    box-shadow: 0 -4px 16px var(--aeg-color-glass-border);
+    box-sizing: border-box;
+    width: min(100%, 500px);
+    align-self: center;
+    padding: var(--nav-gap) clamp(12px, 4vw, 22px) var(--nav-safe);
+    pointer-events: none;
+    user-select: none;
+    -webkit-user-select: none;
   }
-  .mobile-nav__item {
+  .mobile-nav::before {
+    content: '';
+    position: absolute;
+    z-index: -1;
+    inset: -12px calc(50% - 50vw) 0;
+    background: linear-gradient(transparent, color-mix(in srgb, var(--aeg-color-command-deep) 52%, transparent) 43%,
+      var(--aeg-color-command-deep) 97%);
+    pointer-events: none;
+  }
+  html[data-theme='light'] .mobile-nav {
+    --nav-accent: var(--aeg-color-brand-active);
+    --nav-base: var(--aeg-color-card);
+    --nav-fill: color-mix(in srgb, var(--nav-base) 78%, transparent);
+    --nav-rim: white;
+    --nav-shadow: color-mix(in srgb, var(--aeg-color-chart-hero-from) 18%, transparent);
+    --nav-tint: color-mix(in srgb, var(--aeg-color-chart-bar-p50-from) 17%, transparent);
+    --nav-iris: color-mix(in srgb, var(--aeg-color-editor-accent-violet) 13%, transparent);
+  }
+  .mobile-glass {
+    position: relative;
+    isolation: isolate;
+    height: var(--nav-size);
+    box-sizing: border-box;
+    border-radius: var(--aeg-radius-pill);
+    pointer-events: auto;
+    -webkit-tap-highlight-color: transparent;
+    background:
+      radial-gradient(ellipse 75% 36% at 22% 0%, color-mix(in srgb, white 13%, transparent), transparent),
+      linear-gradient(160deg, color-mix(in srgb, white 8%, transparent), transparent 50%),
+      var(--nav-surface, var(--nav-base));
+    box-shadow:
+      0 8px 20px var(--nav-shadow), 0 2px 5px var(--nav-shadow),
+      inset 0 0 0 1px var(--nav-edge), inset 0 1px 6px var(--aeg-color-glass-border);
+  }
+  /* 两段掠光只落在玻璃边沿，避免把标签也提亮。 */
+  .mobile-glass::before, .mobile-nav__lens::before {
+    content: '';
+    position: absolute;
+    inset: 0;
+    padding: 1px;
+    border-radius: inherit;
+    background: linear-gradient(155deg, var(--nav-rim) 3%, var(--nav-edge) 35%, transparent 58%, var(--nav-rim) 100%);
+    -webkit-mask: linear-gradient(white 0 0) content-box, linear-gradient(white 0 0);
+    -webkit-mask-composite: xor;
+    mask-composite: exclude;
+    pointer-events: none;
+  }
+  .mobile-nav__group {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    padding: 5px;
+    touch-action: pan-y pinch-zoom;
+  }
+  .mobile-nav__lens {
+    overflow: hidden;
+    border-radius: inherit;
+    background:
+      radial-gradient(ellipse 57% 23% at 49% -4%, color-mix(in srgb, var(--nav-rim) 45%, transparent), transparent),
+      radial-gradient(ellipse at 48% 124%, var(--nav-tint), transparent 75%),
+      linear-gradient(150deg, var(--nav-tint), var(--aeg-color-brand-soft));
+    box-shadow:
+      inset 0 1px 3px var(--aeg-color-glass-border), inset 0 -1px 5px var(--nav-tint),
+      0 2px 9px var(--aeg-color-brand-soft), 0 0 15px var(--nav-tint);
+  }
+  .mobile-nav__shine {
+    position: absolute;
+    inset: 0 auto 0 0;
+    width: 62%;
+    opacity: 0;
+    background: linear-gradient(115deg, transparent, var(--nav-tint) 37%, var(--nav-rim) 51%, transparent 77%);
+  }
+  .mobile-nav__item, .mobile-assistant {
     display: flex;
     flex-direction: column;
     align-items: center;
     justify-content: center;
-    gap: 2px;
+    gap: 3px;
     min-width: 0;
-    min-height: 48px;
-    border-radius: var(--aeg-radius-md);
-    color: var(--aeg-color-text-secondary);
-    font-size: var(--aeg-font-xs);
-    font-weight: var(--aeg-weight-semibold);
-    line-height: var(--aeg-lh-tight);
-    text-decoration: none;
+    border-radius: inherit;
+    font-size: clamp(11px, 3.05vw, 12px);
+    font-weight: 600;
+    line-height: 1.15;
     white-space: nowrap;
+    text-decoration: none;
     -webkit-tap-highlight-color: transparent;
+    -webkit-touch-callout: none;
+    -webkit-user-drag: none;
   }
+  .mobile-nav__item { color: var(--nav-ink); border-radius: var(--aeg-radius-pill); }
   .mobile-nav__icon {
-    position: relative;
-    display: grid;
-    place-items: center;
-    width: min(42px, 100%);
-    height: 27px;
-    border-radius: var(--aeg-radius-pill);
-    font-size: 19px;
-    line-height: 1;
-    transition:
-      transform var(--aeg-motion-base) cubic-bezier(.22,.74,.34,1),
-      background-color var(--aeg-motion-base) ease;
+    width: 24px;
+    height: 24px;
+    flex: none;
+    pointer-events: none;
   }
-  .mobile-nav__item[data-glide-active],
-  .mobile-nav__item:hover {
-    color: var(--aeg-color-brand-hover);
-  }
+  .mobile-nav__item[data-glide-active] { color: var(--nav-accent); }
   .mobile-nav__item[data-glide-active] .mobile-nav__icon {
-    color: var(--aeg-color-command-deep);
-  }
-  .mobile-nav > .tab-glider {
-    border-radius: var(--aeg-radius-pill);
-    background: linear-gradient(145deg, var(--workspace-sky), var(--aeg-color-brand-hover));
-    box-shadow: 0 0 16px var(--aeg-color-command-glow), inset 0 1px var(--aeg-color-glass-border);
-  }
-  .mobile-nav__item:focus-visible {
-    outline: 2px solid var(--aeg-color-brand);
-    outline-offset: -2px;
+    filter: drop-shadow(0 1px 5px var(--nav-tint));
   }
   .mobile-assistant {
-    position: relative;
-    display: grid;
-    flex: 0 0 44px;
-    place-items: center;
-    height: 44px;
-    border: 1px solid var(--aeg-color-border);
-    border-radius: var(--aeg-radius-md);
-    background: var(--aeg-color-sunken);
-    color: var(--aeg-color-text-secondary);
-    font-size: 20px;
-  }
-  .mobile-assistant:hover,
-  .mobile-assistant[aria-current] {
-    border-color: var(--aeg-color-masthead-tab);
-    background: var(--aeg-color-brand-soft);
+    border-radius: 50%;
     color: var(--aeg-color-text);
+    touch-action: manipulation;
+    box-shadow: 0 6px 18px var(--nav-shadow), 0 0 14px var(--nav-tint),
+      inset 0 1px 5px var(--aeg-color-glass-border), inset 0 0 0 1px var(--nav-edge);
+  }
+  .mobile-assistant::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    border-radius: inherit;
+    background:
+      radial-gradient(ellipse at 14% 18%, var(--nav-tint) 8%, transparent 62%),
+      radial-gradient(ellipse at 93% 82%, var(--nav-iris) 6%, transparent 70%);
+  }
+  .mobile-assistant .mobile-nav__icon {
+    width: 24px;
+    height: 24px;
+    color: var(--nav-accent);
+    filter: drop-shadow(0 1px 5px var(--nav-tint));
+  }
+  .mobile-assistant[aria-current] {
+    color: var(--nav-accent);
+    box-shadow: 0 4px 14px var(--nav-shadow), 0 0 15px var(--aeg-color-command-glow),
+      inset 0 0 0 1.5px var(--workspace-sky), inset 0 0 16px var(--nav-tint);
+  }
+  .mobile-assistant[aria-current]::after {
+    inset: 5px;
+    background: linear-gradient(145deg, var(--nav-tint), var(--nav-iris));
   }
   .mobile-assistant__dot {
     position: absolute;
-    top: 6px;
-    right: 6px;
-    width: 8px;
-    height: 8px;
-    border: 1px solid var(--aeg-color-masthead-bg);
-    border-radius: var(--aeg-radius-pill);
+    top: 4px;
+    right: 4px;
+    width: 10px;
+    height: 10px;
+    border: 2px solid var(--nav-base);
+    border-radius: 50%;
     background: var(--aeg-color-status-danger);
+  }
+  .mobile-nav a:focus-visible {
+    outline: 2px solid var(--nav-accent);
+    outline-offset: -3px;
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .mobile-nav__icon, .mobile-assistant {
+      transition: transform var(--aeg-motion-slow) cubic-bezier(.2,.83,.32,1.36),
+        color var(--aeg-motion-base) ease, box-shadow var(--aeg-motion-slow) ease;
+    }
+    .mobile-nav__item:active .mobile-nav__icon, .mobile-assistant:active { transform: scale(.9); }
+    .mobile-nav__group[data-scrubbing] .mobile-nav__lens {
+      background-color: var(--nav-tint);
+      box-shadow: inset 0 1px 4px var(--nav-rim), 0 4px 18px var(--nav-shadow);
+      scale: 1 1.08;
+    }
+    .mobile-assistant[aria-current] .mobile-nav__icon { transform: scale(1.1) rotate(8deg); }
   }
   .topbrand__mark {
     width: 72px;
@@ -1073,11 +1202,6 @@ html.assistant-resizing .main-content {
   .topbar-main,
   .topbar-right {
     gap: var(--aeg-space-s2);
-  }
-  @media (prefers-reduced-motion: no-preference) {
-    .mobile-nav__item:active .mobile-nav__icon {
-      transform: scale(.9);
-    }
   }
 }
 @media (max-width: 360px) {
@@ -1224,10 +1348,9 @@ html[data-theme='dark'] .is-dashboard {
   background: linear-gradient(90deg, transparent, var(--workspace-sky) 28%, var(--workspace-sky) 72%, transparent);
   box-shadow: 0 0 12px var(--workspace-sky);
 }
-html[data-theme] .mobile-nav {
-  background: linear-gradient(180deg, var(--aeg-color-command-panel), var(--aeg-color-masthead-bg));
-  border-color: color-mix(in srgb, var(--workspace-sky) 52%, var(--aeg-color-border));
-  box-shadow: 0 -4px 20px var(--aeg-color-command-glow);
+@media (max-width: 640px) {
+  .workspace-footer-mesh { inset-block-end: var(--nav-safe); height: var(--nav-size); }
+  .main-content.is-immersive:not(.is-map) { margin-block-end: 0; }
 }
 @media (max-width: 1219px) {
   .app-shell { --workspace-masthead-height: 151px; }

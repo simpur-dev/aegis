@@ -228,13 +228,17 @@ def narrate_result(action: str, result: dict[str, Any]) -> str:
         return f"没找到 {ident}。{reason}" if ident else f"没找到这条记录。{reason}"
     if action == "metric.report":
         metrics = result.get("metrics") or {}
-        # 键名中性（p50/p95）、单位随 payload：这里若还按 `p50_ms` 读，秒制那几条会静默变 None
-        lines = [
-            f"{name}：n={stats.get('count')} p50={stats.get('p50')}{stats.get('unit')} "
-            f"p95={stats.get('p95')}{stats.get('unit')} 违约={stats.get('breaches', 0)}"
-            for name, stats in metrics.items()
-            if isinstance(stats, dict) and "count" in stats
-        ]
+        lines = []
+        for name, stats in metrics.items():
+            if name == "collaboration" or not isinstance(stats, dict) or "count" not in stats:
+                continue
+            if not stats["count"]:
+                lines.append(f"{name} 暂无样本")
+                continue
+            unit = stats.get("unit") or ""
+            times = [str(stats[key]) + unit if stats.get(key) is not None else "缺测" for key in ("p50", "p95")]
+            breaches = stats.get("breaches")
+            lines.append(f"{name} n={stats['count']} p50={times[0]} p95={times[1]} 违约={breaches if breaches is not None else '未统计'}")
         return "\n".join(lines) or "尚无时延样本"
     if action == "agent.list":
         agents = result.get("agents") or {}

@@ -119,6 +119,7 @@ class HazardWorkflowAgent(AgentKit):
         contract = hazard_workflow_request(
             hazard_type=hazard_type,
             task_type=str(payload.get("task_type") or "full_analysis"),
+            study_kind=str(payload.get("study_kind") or "auto"),
             region=str(payload.get("region") or ""),
             user_request=str(payload.get("user_request") or ""),
             event_id=str(payload.get("event_id") or ""),
@@ -152,6 +153,7 @@ class HazardWorkflowAgent(AgentKit):
                 run_manager_agent,
                 hazard_type=contract["hazard_type"],
                 task_type=contract["task_type"],
+                study_kind=contract["study_kind"],
                 user_request=contract["user_request"],
                 region=contract["region"],
                 analysis_time=contract["analysis_time"],

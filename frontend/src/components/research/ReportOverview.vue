@@ -9,6 +9,7 @@
  * 只汇总各灾种报告里**已经有的**事实：不新增结论、不合并出"综合风险等级"。
  */
 import { computed } from 'vue'
+import type { HazardWorkflowReport } from '@/api/hazards'
 
 import ReportDocument from './ReportDocument.vue'
 
@@ -16,16 +17,7 @@ interface KeyValue {
   [key: string]: unknown
 }
 
-interface RunResult {
-  hazard_type: string
-  task_status?: string
-  error_message?: string
-  final_report?: {
-    report_document?: { sections?: KeyValue[] }
-    response_advice?: KeyValue
-    assessment_outcome?: KeyValue
-  }
-}
+type RunResult = Pick<HazardWorkflowReport, 'hazard_type' | 'task_status' | 'error_message' | 'final_report'>
 
 const props = defineProps<{
   results: RunResult[]
@@ -194,7 +186,13 @@ const banner = computed(() => conclusions.value.find((item) => item.banner)?.ban
 </script>
 
 <template>
-  <section class="overview" data-testid="report-overview">
+  <section v-if="results.some(item => item.final_report?.study)" class="overview" data-testid="report-overview">
+    <div v-for="item in results" :key="item.hazard_type">
+      <ReportDocument v-if="item.final_report?.report_document" :document="item.final_report.report_document" />
+      <p v-else>{{ hazardName(item.hazard_type) }} · {{ item.error_message || '报告不可用' }}</p>
+    </div>
+  </section>
+  <section v-else class="overview" data-testid="report-overview">
     <!-- 1. 任务概况 -->
     <header class="overview__head">
       <h2>总览</h2>
@@ -290,7 +288,7 @@ const banner = computed(() => conclusions.value.find((item) => item.banner)?.ban
         <summary>{{ hazardName(result.hazard_type) }}（{{ TASK_CN[result.task_status ?? ''] ?? result.task_status }}）</summary>
         <ReportDocument
           v-if="result.final_report?.report_document"
-          :document="result.final_report.report_document as any"
+          :document="result.final_report.report_document"
           hide-shared
         />
         <p v-else class="overview__note">该灾种没有产出报告文档。</p>

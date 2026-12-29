@@ -8,7 +8,8 @@
  */
 import type { NodeIssue } from './configValidation'
 
-defineProps<{ issues: readonly NodeIssue[] }>()
+defineProps<{ issues: readonly NodeIssue[]; keys?: readonly string[] }>()
+const emit = defineEmits<{ reveal: [key: string] }>()
 </script>
 
 <template>
@@ -23,7 +24,9 @@ defineProps<{ issues: readonly NodeIssue[] }>()
     </p>
     <ul v-if="issues.length > 0" class="wf-issues__list">
       <li v-for="(issue, index) in issues" :key="`${issue.key}-${index}`" class="wf-issues__item">
-        {{ issue.message }}
+        <button v-if="keys?.includes(issue.key)" type="button" class="wf-issues__jump"
+          @click="emit('reveal', issue.key)">{{ issue.message }} <span aria-hidden="true">定位 ↓</span></button>
+        <template v-else>{{ issue.message }}</template>
       </li>
     </ul>
   </section>
@@ -39,6 +42,23 @@ defineProps<{ issues: readonly NodeIssue[] }>()
   border-radius: var(--aeg-radius-sm);
   background: var(--aeg-color-sunken);
 }
+.wf-issues__jump {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  min-height: 34px;
+  text-align: left;
+  padding: 2px 0;
+  color: var(--aeg-tag-red-text);
+  background: none;
+  border: 0;
+  font: inherit;
+  cursor: pointer;
+}
+.wf-issues__jump span { flex: none; color: var(--aeg-color-brand-hover); }
+.wf-issues__jump:hover span { text-decoration: underline; }
 .wf-issues.is-clean {
   border-color: var(--aeg-color-border-subtle);
 }

@@ -53,6 +53,7 @@ def run_manager_agent(
     thread_id: str | None = None,
     bus: "BusContext | None" = None,
     trace_id: str = "",
+    study_kind: str = "auto",
 ) -> dict:
     """运行 Manager 全局调度，返回最终任务报告（final_report 同级的结构化结果）。
 
@@ -77,6 +78,7 @@ def run_manager_agent(
         "trace_id": trace_id,
         "user_request": user_request,
         "task_type": task_type,
+        "study_kind": study_kind,
         "hazard_type": hazard_type,
         "region": region,
         "analysis_time": analysis_time,

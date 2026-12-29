@@ -36,6 +36,7 @@ from aegis.agents.hazards.manager_agent.state import (
     ERROR_WARNING_VALIDATION,
     PARTIAL_STATUSES,
     SUCCESS_STATUSES,
+    ManagerState,
 )
 
 log = logging.getLogger("aegis.agents.hazards.manager_agent.nodes.result_check_node")
@@ -86,7 +87,7 @@ def _parse_iso(ts: str):
         return None
 
 
-def _data_special_checks(state: dict, output: dict) -> tuple:
+def _data_special_checks(state: ManagerState, output: dict) -> tuple:
     """Data 交付物专属核验：充分性与时效。
 
     返回 (error_type, message, non_retryable) 或 ('', '', False)。
@@ -122,7 +123,7 @@ def _data_special_checks(state: dict, output: dict) -> tuple:
     return ("", "", False)
 
 
-def _mock_redline(agent: str, state: dict, output: dict) -> tuple:
+def _mock_redline(agent: str, state: ManagerState, output: dict) -> tuple:
     """Mock/Real 一致性核验：冒充真实的交付物按致命错误拦截（不重试）。"""
     data_mock = ((state.get("data_result") or {}).get("processed_data") or {}).get("is_mock")
     if agent == AGENT_SIMULATION and (output.get("model_info") or {}).get("is_real_prediction") is True:
@@ -134,7 +135,7 @@ def _mock_redline(agent: str, state: dict, output: dict) -> tuple:
     return (False, "")
 
 
-def _build_advice_for_audit(state: dict) -> dict:
+def _build_advice_for_audit(state: ManagerState) -> dict:
     """Risk 完成后立即生成建议草稿（供 Feedback 核查；失败如实留空，不伪造）。"""
     try:
         from aegis.agents.hazards.manager_agent.nodes.finalize_node import _build_response_advice
@@ -154,7 +155,7 @@ def _build_advice_for_audit(state: dict) -> dict:
         }
 
 
-def result_check_node(state: dict) -> dict:
+def result_check_node(state: ManagerState) -> dict:
     """核验 current_agent 刚返回的交付物，产出 check_result（供确定性路由）。"""
     agent = state.get("current_agent", "")
     if not agent:
@@ -165,7 +166,8 @@ def result_check_node(state: dict) -> dict:
     if prev.get("agent") == agent and prev.get("verdict") == "failed" and prev.get("from_dispatch_exception"):
         return {}
 
-    output = state.get(AGENT_RESULT_KEY[agent], {}) or {}
+    raw_output = state.get(AGENT_RESULT_KEY[agent])
+    output = raw_output if isinstance(raw_output, dict) else {}
     updates: dict = {
         "agent_status": dict(state.get("agent_status") or {}),
         "completed_agents": list(state.get("completed_agents") or []),
@@ -287,7 +289,7 @@ def result_check_node(state: dict) -> dict:
                 )
 
         # Data 完成 → 仅在满足准入条件时动态追加 Simulation
-        if agent == AGENT_DATA:
+        if agent == AGENT_DATA and not (state.get("research_intent") or {}).get("study_kind"):
             intent = state.get("research_intent") or {}
             triggers = list(intent.get("triggers") or [])
             focus = str(intent.get("focus") or "")
@@ -369,7 +371,7 @@ def result_check_node(state: dict) -> dict:
     return updates
 
 
-def _region_note(state: dict, agent: str, output: dict, updates: dict) -> None:
+def _region_note(state: ManagerState, agent: str, output: dict, updates: dict) -> None:
     """region 上下文一致性：仅记录观察，不阻断。
 
     Data Agent **已**按 `region` 真实过滤历史目录（见 real_data_source.load_real_events
@@ -380,7 +382,7 @@ def _region_note(state: dict, agent: str, output: dict, updates: dict) -> None:
     if agent != AGENT_DATA or not state.get("region"):
         return
     events = ((output.get("processed_data") or {}).get("events")) or []
-    regions = {e.get("region") for e in events if isinstance(e, dict) and e.get("region")}
+    regions = {e["region"] for e in events if isinstance(e, dict) and isinstance(e.get("region"), str) and e["region"]}
     if regions and state["region"] not in regions:
         updates["error_history"].append(
             {

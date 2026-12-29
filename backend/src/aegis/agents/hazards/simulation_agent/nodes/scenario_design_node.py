@@ -25,6 +25,7 @@ from pydantic import BaseModel, Field
 from aegis.agents.core.meta import llm_call_meta
 from aegis.agents.core.prompts import build_prompt
 from aegis.agents.hazards.simulation_agent.llm_setup import get_simulation_llm
+from aegis.agents.hazards.simulation_agent.state import SimulationAgentState
 from aegis.agents.hazards.simulation_agent.tools.default_scenario_tool import build_default_scenarios_tool
 from aegis.agents.hazards.simulation_agent.tools.hazard_model_router import (
     get_model_requirements,
@@ -191,7 +192,7 @@ def _flatten_drafts(plan: ScenarioPlan, hazard_key: str) -> list:
 # ============================================================
 
 
-def scenario_design_node(state: dict) -> dict:
+def scenario_design_node(state: SimulationAgentState) -> dict:
     """情景设计节点。"""
     task = state.get("simulation_task", "") or ""
     data_result = state.get("data_result", {}) or {}

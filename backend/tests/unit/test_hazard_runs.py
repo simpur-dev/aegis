@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -45,6 +46,38 @@ def test_任务可创建可查询(tmp_path: Path):
     assert store.list()[0]["run_id"] == record["run_id"]
 
 
+def test_imported_research_visible_without_enqueuing_reviews(tmp_path: Path):
+    import json
+
+    from aegis.services.review.store import ReviewArchived, ReviewStore
+    from aegis.services.runs.store import RunFilters
+
+    path = tmp_path / "runs.sqlite"
+    runs = RunStore(path)
+    reviews = ReviewStore(path)
+    original = reviews.create(event_id="e", hazard_type="landslide", region="波密县", ai_analysis={}, ai_advice={})
+    record = runs.create(request={}, region="波密县", hazard_type="debris_flow")
+    run_id = record["run_id"]
+    runs.set_status(run_id, COMPLETED)
+    archived = {**original, "review_id": "rev_1234567812345678", "run_id": run_id}
+    with sqlite3.connect(path) as db:
+        db.execute("INSERT INTO run_imports VALUES (?, 'acceptance', ?, ?)", (run_id, record["created_at"], "a" * 64))
+        db.execute("INSERT INTO archived_hazard_reviews VALUES (?, ?)", (archived["review_id"], json.dumps(archived)))
+
+    query = RunFilters(run_id=run_id, regions=("波密县",), hazard_type="debris_flow", unscoped_only=True)
+    assert runs.summaries(filters=query)[0]["origin"] == "acceptance"
+    assert RunService(runs).status(run_id)["origin"] == "acceptance"
+    assert reviews.list() == [original]
+    assert reviews.summary_page(status="ai_draft", limit=5)["total"] == 1
+    for action in ("approve", "modify", "reject", "regenerate", "request_more_evidence", "publish", "revise"):
+        with pytest.raises(ReviewArchived):
+            reviews.act(archived["review_id"], action=action, reviewer="test")
+    assert reviews.get(archived["review_id"]) == {**archived, "archived": True}
+    assert reviews.get(original["review_id"]) == original
+    reviews.close()
+    runs.close()
+
+
 def test_阶段交付物与事件落库(tmp_path: Path):
     store = RunStore(tmp_path / "runs.sqlite")
     run_id = store.create(request={})["run_id"]
@@ -57,6 +90,26 @@ def test_阶段交付物与事件落库(tmp_path: Path):
     assert record["partial"]["data_agent"]["processed_data"]["events"] == [1]
     assert record["agent_states"]["data_agent"]["status"] == "completed"
     assert store.events(run_id)[0]["type"] == "agent_done"
+
+
+def test_idle_lease_check_does_not_block_concurrent_readers(tmp_path: Path):
+    path = tmp_path / "readers.sqlite"
+    store = RunStore(path)
+    store.create(request={})
+    store.create(request={})
+    reader = sqlite3.connect(path)
+    try:
+        cursor = reader.execute("SELECT * FROM runs")
+        try:
+            assert cursor.fetchone() is not None
+            store._conn.execute("PRAGMA busy_timeout = 5")
+            assert store.mark_interrupted() == 0
+            assert len(store.list()) == 2
+        finally:
+            cursor.close()
+    finally:
+        reader.close()
+        store.close()
 
 
 def test_two_workers_respect_lease_and_fence_expired_owner(tmp_path: Path, monkeypatch):

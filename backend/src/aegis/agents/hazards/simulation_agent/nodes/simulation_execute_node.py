@@ -22,6 +22,7 @@ SimulationExecute 节点 —— 仿真执行
 import logging
 import time
 
+from aegis.agents.hazards.simulation_agent.state import SimulationAgentState
 from aegis.agents.hazards.simulation_agent.tools.hazard_model_router import get_model
 from aegis.agents.hazards.simulation_agent.tools.simulation_executor import (
     execute_scenario_with_timeout,
@@ -30,7 +31,7 @@ from aegis.agents.hazards.simulation_agent.tools.simulation_executor import (
 log = logging.getLogger("aegis.agents.hazards.simulation_agent.nodes.simulation_execute_node")
 
 
-def _short_data_summary(state: dict) -> str:
+def _short_data_summary(state: SimulationAgentState) -> str:
     """给模型 context 的数据摘要（压缩版，Mock 模型仅透传记录用）。"""
     data_result = state.get("data_result", {}) or {}
     processed = data_result.get("processed_data", {}) or {}
@@ -41,7 +42,7 @@ def _short_data_summary(state: dict) -> str:
     )
 
 
-def simulation_execute_node(state: dict) -> dict:
+def simulation_execute_node(state: SimulationAgentState) -> dict:
     """仿真执行节点。"""
     hazard = state.get("hazard_type", "") or ""
     scenarios = state.get("validated_scenarios", []) or []

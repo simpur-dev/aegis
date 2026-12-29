@@ -26,6 +26,85 @@ function travelFrames(from: DOMRect, to: DOMRect, line: boolean): Keyframe[] {
   ]
 }
 
+/** 只有横向意图明确时才接管手势。拖动只预览，抬手仍经由原链接与路由守卫。 */
+function bindGlassDrag(
+  track: HTMLElement, marker: HTMLElement,
+  preview: (item: HTMLElement, bounds: DOMRect) => void,
+  settle: (item: HTMLElement | null) => void,
+) {
+  let drag: {
+    id: number; x: number; y: number; left: number; inset: number; top: number; width: number; height: number
+    items: HTMLAnchorElement[]; hover?: HTMLAnchorElement
+  } | null = null
+  let suppressClick = false
+
+  function down(event: PointerEvent) {
+    if (!event.isPrimary) return
+    suppressClick = false
+    if (event.button !== 0 || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return
+    const items = [...track.querySelectorAll<HTMLAnchorElement>(':scope > a')]
+    const start = items.find(item => item.contains(event.target as Node))
+    if (!start || !start.offsetWidth) return
+    drag = { id: event.pointerId, x: event.clientX, y: event.clientY, items,
+      left: items[0].getBoundingClientRect().left, inset: items[0].offsetLeft, top: start.offsetTop,
+      width: start.offsetWidth, height: start.offsetHeight }
+  }
+
+  function slide(event: PointerEvent) {
+    const d = drag
+    if (!d || d.id !== event.pointerId) return
+    const dx = Math.abs(event.clientX - d.x)
+    const dy = Math.abs(event.clientY - d.y)
+    if (!d.hover) {
+      if (Math.max(dx, dy) < 7) return
+      if (dy >= dx) { drag = null; return }
+      track.setPointerCapture(d.id)
+      track.dataset.scrubbing = ''
+      suppressClick = true
+      marker.hidden = false
+      marker.style.height = d.height + 'px'
+      marker.style.width = d.width + 'px'
+    }
+    const center = Math.max(.5, Math.min(d.items.length - .5, (event.clientX - d.left) / d.width))
+    const index = Math.floor(center)
+    d.hover = d.items[index]
+    const x = d.inset + (center - .5) * d.width
+    preview(d.hover, new DOMRect(x, d.top, d.width, d.height))
+  }
+
+  function finish(event?: PointerEvent) {
+    // 触屏会先隐式捕获到图标或文字。捕获转给整组时，子元素也会冒泡一次丢失事件。
+    if (event?.type === 'lostpointercapture' && event.target !== track) return
+    if (!drag || (event && event.pointerId !== drag.id)) return
+    const { hover, y, height, id } = drag
+    drag = null
+    if (!hover) return
+    delete track.dataset.scrubbing
+    if (track.hasPointerCapture(id)) track.releasePointerCapture(id)
+    const commit = event?.type === 'pointerup' && Math.abs(event.clientY - y) <= height
+    settle(commit ? hover : null)
+    if (commit && !hover.hasAttribute('aria-current')) hover.click()
+  }
+  // 原生 click 在 pointerup 之后到达，需避免第二次导航。键盘和链接的 click() 不受影响。
+  function click(event: MouseEvent) {
+    if (!suppressClick || event.detail === 0) return
+    event.preventDefault()
+    event.stopPropagation()
+    suppressClick = false
+  }
+  const controller = new AbortController()
+  const { signal } = controller
+  track.addEventListener('pointerdown', down, { signal })
+  track.addEventListener('pointermove', slide, { signal })
+  track.addEventListener('pointerup', finish, { signal })
+  track.addEventListener('pointercancel', finish, { signal })
+  track.addEventListener('lostpointercapture', finish, { signal })
+  track.addEventListener('click', click, { signal, capture: true })
+  window.addEventListener('blur', () => finish(), { signal })
+  window.addEventListener('resize', () => finish(), { signal })
+  return () => controller.abort()
+}
+
 function createTrack(track: HTMLElement, mode: string) {
   const line = mode === 'line' || mode === 'underline'
   // 导航使用真实的渐变底。短页签使用伪元素，保留列表语义、子节点顺序和键盘导航。
@@ -33,7 +112,7 @@ function createTrack(track: HTMLElement, mode: string) {
   const surface = marker ?? track
   const pseudoElement = marker ? undefined : '::after'
   track.dataset.glide = mode
-  const shine = marker?.querySelector<HTMLElement>('.topnav__shine')
+  const shine = marker?.querySelector<HTMLElement>('.topnav__shine, .mobile-nav__shine')
   const reduce = window.matchMedia?.('(prefers-reduced-motion: reduce)')
   let active: HTMLElement | null = null
   let pending: { item: HTMLElement } | undefined
@@ -48,13 +127,16 @@ function createTrack(track: HTMLElement, mode: string) {
     pulse?.cancel()
   }
 
-  function move(item: HTMLElement | null, animate: boolean) {
+  function highlight(item: HTMLElement | null) {
     if (active !== item) {
       active?.removeAttribute('data-glide-active')
       active = item
       active?.setAttribute('data-glide-active', '')
     }
-    const target = mode === 'icon' ? item?.querySelector<HTMLElement>('.mobile-nav__icon') : item
+  }
+
+  function move(target: HTMLElement | null, animate: boolean) {
+    highlight(target)
     if (!target?.offsetWidth) {
       stop()
       if (marker) marker.hidden = true
@@ -67,7 +149,7 @@ function createTrack(track: HTMLElement, mode: string) {
     const inset = mode === 'line' ? Math.round(target.offsetWidth * .19) : 0
     let x = target.offsetLeft
     let y = target.offsetTop
-    // 包含定位的 li（流程阶段）或定位的链接（底栏图标）时，继续换算到轨道内。
+    // 包含定位的 li（流程阶段）时，继续换算到轨道内。
     for (let p = target.offsetParent; p instanceof HTMLElement && p !== track; p = p.offsetParent) {
       x += p.offsetLeft + p.clientLeft
       y += p.offsetTop + p.clientTop
@@ -120,15 +202,28 @@ function createTrack(track: HTMLElement, mode: string) {
         { opacity: 0, transform: stops[0] }, { opacity: .64, offset: .53 }, { opacity: 0, transform: stops[1] },
       ], { duration })
     }
-    const glyph = item?.querySelector<HTMLElement>('.topnav__number, .mobile-nav__icon > .anticon')
+    const glyph = target.querySelector<HTMLElement>('.topnav__number, .mobile-nav__icon')
     pulse = glyph?.animate([
       { transform: 'scale(.92)' }, { transform: 'translateY(-1px) scale(1.11)', offset: .56 },
       { transform: 'none' },
     ], { duration, easing: 'ease-out' })
   }
 
+  const selection = () => pending?.item ?? track.querySelector<HTMLElement>(`:scope > ${current}, :scope > li > ${current}`)
+  const unbind = mode === 'glass' && marker ? bindGlassDrag(track, marker, (item, rect) => {
+    if (reduce?.matches) {
+      move(item, false)
+      return
+    }
+    stop()
+    highlight(item)
+    destination = rect
+    marker.style.transform = `translate3d(${rect.x}px,${rect.y}px,0)`
+  }, item => move(item ?? selection(), true)) : undefined
+
   function sync(animate: boolean) {
-    const selected = pending?.item ?? track.querySelector<HTMLElement>(`:scope > ${current}, :scope > li > ${current}`)
+    if (track.hasAttribute('data-scrubbing')) return
+    const selected = selection()
     if (!animate || active !== selected) move(selected, animate)
   }
   const onResize = () => sync(false)
@@ -162,6 +257,7 @@ function createTrack(track: HTMLElement, mode: string) {
     },
     destroy() {
       pending = undefined
+      unbind?.()
       changes.disconnect()
       resize?.disconnect()
       reduce?.removeEventListener('change', stop)

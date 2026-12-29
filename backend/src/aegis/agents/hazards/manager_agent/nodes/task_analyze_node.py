@@ -20,6 +20,7 @@ from aegis.agents.hazards.manager_agent.state import (
     TASK_NEED_CLARIFICATION,
     TASK_TYPES,
     TASK_UNSUPPORTED_HAZARD,
+    ManagerState,
 )
 
 log = logging.getLogger("aegis.agents.hazards.manager_agent.nodes.task_analyze_node")
@@ -33,7 +34,7 @@ def _gen_event_id(hazard_key: str) -> str:
     return f"EVT-{tail}-{ts}"
 
 
-def task_analyze_node(state: dict) -> dict:
+def task_analyze_node(state: ManagerState) -> dict:
     """解析任务输入，验证灾害类型和必要字段。"""
     updates: dict = {"error_history": list(state.get("error_history") or []), "check_result": {}}
 
@@ -89,6 +90,24 @@ def task_analyze_node(state: dict) -> dict:
         log.warning("[Manager/Analyze] 研究意图解析失败: %s", exc)
         updates["research_intent"] = {"analyzed": False, "notes": [f"意图解析失败：{type(exc).__name__}"]}
 
+    from aegis.agents.hazards.study_kind import STUDIES, classify_study
+
+    choice = state.get("study_kind") or "auto"
+    kind = classify_study(str(state.get("user_request") or ""), choice)
+    if choice not in {"auto", "standard", *STUDIES}:
+        updates.update(task_status=TASK_NEED_CLARIFICATION, error_message="研究类型无法识别，请重新选择。")
+    if task_type != "full_analysis" or state.get("require_simulation"):
+        if choice in STUDIES:
+            updates.update(task_status=TASK_NEED_CLARIFICATION, error_message="指定研究目标时请使用完整分析并关闭强制推演。")
+        kind = "standard"
+    if "task_status" in updates:
+        updates["study_kind"] = "standard"
+    else:
+        updates["study_kind"] = kind
+        if kind in STUDIES:
+            updates["research_intent"]["study_kind"] = kind
+            updates["research_intent"]["user_request"] = state.get("user_request", "")
+            updates["research_intent"]["analysis_time"] = state.get("analysis_time", "")
     log.info(
         f"[Manager/Analyze] 灾种={updates.get('hazard_type', hazard_key or '(无效)')} "
         f"| 任务类型={updates.get('task_type', task_type)} "

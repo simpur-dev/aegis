@@ -2,8 +2,7 @@
 
 放在持久层而不是工作流层：协议由 `aegis.workflow.persistence` 定义，实现只在这里
 组装 `rows` 映射与 `PostgresStore` 的有界写缓冲，引擎对 asyncpg 一无所知。
-写侧不 await 落库——库抖时链路照跑，失败由写缓冲计数并在 `/api/v1/integrations`
-的 store 行里可见；读侧只在启动恢复时调用，池必须先建好。
+定义与执行检查点使用现有写缓冲。可编辑草稿的保存应答则等数据库确认，并检查上一版号。
 """
 
 from __future__ import annotations
@@ -12,6 +11,8 @@ from typing import TYPE_CHECKING, Any
 
 from aegis.persistence import rows
 from aegis.persistence.postgres import KIND_WORKFLOW_DEF, KIND_WORKFLOW_INSTANCE
+from aegis.workflow.documents import WorkflowDraft
+from aegis.workflow.errors import WorkflowAppError, WorkflowErrorCode
 
 if TYPE_CHECKING:
     from aegis.persistence.postgres import PostgresStore
@@ -22,6 +23,36 @@ if TYPE_CHECKING:
 class PostgresWorkflowPersistence:
     def __init__(self, store: PostgresStore) -> None:
         self._store = store
+
+    async def load_draft(self, lineage_id: str) -> WorkflowDraft | None:
+        try:
+            async with self._store.acquire() as conn:
+                value = await conn.fetchval("SELECT draft FROM workflow_drafts WHERE lineage_id = $1", lineage_id)
+        except Exception as exc:
+            raise WorkflowAppError(WorkflowErrorCode.INTERNAL, "暂时无法读取草稿，请稍后重试", status=503) from exc
+        return WorkflowDraft.model_validate(value) if value is not None else None
+
+    async def save_draft(self, draft: WorkflowDraft) -> None:
+        # 初次保存不能撞掉已有记录。更新也不能在原记录缺失时静默另建。
+        sql = (
+            "INSERT INTO workflow_drafts(lineage_id, revision, draft) VALUES ($1, $2, $3) "
+            "ON CONFLICT (lineage_id) DO NOTHING RETURNING revision"
+            if draft.revision == 1
+            else "UPDATE workflow_drafts SET revision = $2, draft = $3 WHERE lineage_id = $1 AND revision = $2 - 1 RETURNING revision"
+        )
+        try:
+            async with self._store.acquire() as conn:
+                written = await conn.fetchval(sql, draft.lineage_id, draft.revision, draft.model_dump(mode="json"))
+                if written is not None:
+                    return
+                revision = await conn.fetchval("SELECT revision FROM workflow_drafts WHERE lineage_id = $1", draft.lineage_id)
+        except Exception as exc:
+            raise WorkflowAppError(WorkflowErrorCode.INTERNAL, "草稿未确认写入，请保留当前页面并重试", status=503) from exc
+        raise WorkflowAppError(
+            WorkflowErrorCode.REVISION_CONFLICT,
+            "服务器上的草稿已变化，请重新核对版本",
+            details={"server_revision": revision or 0},
+        )
 
     def save_definition(self, definition: WorkflowDef) -> None:
         self._store.enqueue_mapped(KIND_WORKFLOW_DEF, [definition], rows.workflow_def_params)

@@ -458,6 +458,8 @@ def same_frame_dataset(frame: dict) -> dict:
             "negative_event_conflicts": len(frame.get("cross_file_conflicts") or []),
         },
     }
+    if "storm_window_counts" in frame:
+        dataset["summary"]["storm_window_counts"] = frame["storm_window_counts"]
     split_samples(dataset, key="split")
     dataset["admission"] = evaluate_admission(dataset)
     # 阶段 17：研究区覆盖与跨区迁移标记（数据集达标 ≠ 适用于研究区）

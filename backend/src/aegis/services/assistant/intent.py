@@ -20,7 +20,9 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from aegis.config import Settings
 from aegis.services.assistant.actions.research import match_research, research_args
+from aegis.services.assistant.query_scope import ledger_region, query_window
 from aegis.services.assistant.registry import ActionRegistry
 from aegis.services.interpret.semantic_parser import detect_hazard, extract_region
 from aegis.services.interpret.text_guard import number_tokens
@@ -70,7 +72,19 @@ _TARGET_ID_RE = re.compile(
 _ID_PREFIX_RE = re.compile(r"\b(?:wrn|trc|evt|stu|act|wfi|sug)_", re.ASCII | re.IGNORECASE)
 _HELP_RE = re.compile(r"(?:你好[呀啊]?|您好|嗨|hi|hello|帮助|(?:你|助手)?(?:能|可以|会)(?:做|干|帮我做)什么|你是谁)[？?!！。~～\s]*", re.I)
 _LIST_DEFAULTS = {"warning.pending": 5, "warning.list": 10, "task.list": 20, "station.list": 20, "chain.list": 8}
-_LIMIT_RE = re.compile(rf"(?<![\d第])({_NUMBER})\s*[个条座项份]")
+_LIMIT_RE = re.compile(rf"(?<![\d.第])({_NUMBER})\s*(?:个(?!小时|月|星期)|条|座|项|份|次|笔)")
+_SCOPED_LISTS = {"warning.list", "chain.list", "task.list"}
+_SOURCES = {"现场": "field", "演练": "drill", "回放": "replay", "来源待核实": "unverified", "来源未核实": "unverified"}
+_READ_ONLY = re.compile(r"只读|(?:仅|只)(?:需|要)?(?:查询|查看|查|看|列出)|不执行|不操作|不要|禁止|请勿|无需|先别")
+# 只有独立问题才会拆成步骤，不能按顿号拆开同一对象的限定条件。
+_READ_TOPIC = r"(?:预警|告警|任务|处置链|链路|站点|台站|指标|智能体|历史画像|历史灾害|研究|监测站|处置记录|agent)"
+_CLAUSE = re.compile(
+    rf"(?:[，,。？?；;\n]\s*(?:并且|并|以及|同时|然后|另外|再)?|并且|并|以及|同时|然后|另外|再|和|及|、)"
+    rf"(?=\s*(?:(?:再|还要|也)?(?:查询?|查看|看看|帮我|请|列出|显示|解释|获取|告诉我|发起|启动|提交|上报|发布|通知|不要|别|不执行)"
+    rf"|(?:\d{{6}}\s*的?\s*)?(?:最近|最新|近|前)?\s*(?:{_NUMBER}\s*[条项个次份])?\s*(?:的)?(?:在线|多|现场|演练|历史|待确认|最近的)?{_READ_TOPIC}))",
+    re.I,
+)
+_MAX_QUERY_STEPS = 8
 _ORDINAL_RE = re.compile(rf"第\s*({_NUMBER})\s*[个条项份]")
 _REGION_ANSWER_RE = re.compile(r"(?:那|再查|换成|换到|看看)?\s*(?:区划码?|区域码)?\s*[:：]?\s*(\d{6})\s*(?:呢|的呢|怎么样)?[？?。]?")
 _PLAN_KEYWORDS = (
@@ -407,9 +421,10 @@ def resolve_followup(
 class IntentClassifier:
     """规则 + LLM 的意图判定器。`registry` 只用来校验"这个动作存不存在"。"""
 
-    def __init__(self, registry: ActionRegistry, *, llm: Any | None = None) -> None:
+    def __init__(self, registry: ActionRegistry, *, llm: Any | None = None, settings: Settings | None = None) -> None:
         self._registry = registry
         self._llm = llm
+        self._settings = settings
 
     @property
     def llm_available(self) -> bool:
@@ -451,11 +466,50 @@ class IntentClassifier:
             and (
                 _QUESTION_RE.search(body)
                 or _NEGATED_RE.search(body)
+                or _READ_ONLY.search(body)
                 or _PAST_WRITE_RE.search(body)
                 or _WRITE_RECORD_RE.search(body)
                 or (not planning and _READ_PREFIX_RE.search(body))
             )
         )
+
+    def read_steps(self, text: str, *, region_code: str | None = None, hazard_hint: str | None = None) -> list[tuple[str, Intent]]:
+        """Recognize independent read clauses before classifying a whole turn.
+
+        A blocked or unrecognized clause stays visible. Never send fragments to
+        a model, inherit another clause's arguments, or propose a write here.
+        """
+        parts = [s.strip() for s in _CLAUSE.split(text) if s.strip()]
+        if len(parts) < 2:
+            return []
+        guarded = bool(re.fullmatch(r"(?:请|帮我)?(?:只读|仅查询|只看|只查询|只查|不执行)", parts[0]))
+        if guarded:
+            parts.pop(0)
+        # A comma can separate a qualifier or report body from its subject.
+        # Only split when the first clause already expresses a complete topic.
+        if not guarded and not self._match(parts[0]) and not _READ_ONLY.search(parts[0]):
+            return []
+        if len(parts) > _MAX_QUERY_STEPS:
+            return [(text, Intent(action=None, note=f"一次最多并列查询 {_MAX_QUERY_STEPS} 项，请分批查询。"))]
+        steps = []
+        for clause in parts:
+            if (
+                _NEGATED_RE.search(clause)
+                or _PROPOSAL_CONTROL_RE.search(clause)
+                or re.search(r"^(?:先)?(?:别|勿|不)(?:查|看|显示|列出)", clause)
+            ):
+                intent = Intent(action=None, note="已跳过这项操作。")
+            elif _ORDINAL_RE.search(clause) or re.search(r"如果|若有|有的话|根据上|它的|上述|对应的|其中的", clause):
+                intent = Intent(action=None, note="这一步需要先确定具体记录，请先核对上一项的编号再查询。")
+            else:
+                intent = self.classify(clause, region_code=region_code, hazard_hint=hazard_hint)
+                action = self._registry.get(intent.action) if intent.action else None
+                if action and (action.spec.writes or action.spec.needs_confirm):
+                    intent = Intent(action=None, note="组合查询仅支持读取。未发起操作，如需执行请单独提交。")
+                elif not intent.action and intent.decided_by == "none":
+                    intent = Intent(action=None, note="无法识别这项查询，请补充查询对象。")
+            steps.append((clause, intent))
+        return steps
 
     async def classify_async(
         self,
@@ -618,9 +672,16 @@ class IntentClassifier:
             args["task_unit_id"] = task.group()
         if action == "action.status" and (found := _ACTION_ID_RE.search(text)):
             args["action_id"] = found.group()
-        # 区域码：先取句中显式 6 位区划，没有就用会话/请求带的 region_code。
-        if action == "history.query" and (region := extract_region(text, default=region_code)):
-            args["region_code"] = region
+        if action == "history.query" or action in _LIST_DEFAULTS:
+            code = message_region(text, None)
+            if code and message_region(re.sub(rf"(?<!\d){code}(?!\d)", " ", text), None):
+                return Intent(action=None, note="请为每个区划单独写出查询内容。")
+            try:
+                region = ledger_region(text, code, region_code, self._settings)
+            except ValueError as exc:
+                return Intent(action=None, note=str(exc))
+            if region:
+                args["region_code"] = region
         if action in {"notify.lead", "notify.group"}:
             message = _NOTIFICATION_RE.sub("", text)
             if action == "notify.group":
@@ -654,23 +715,36 @@ class IntentClassifier:
             if not 1 <= args.get("minutes", 30) <= 240:
                 return Intent(action=None, note="请指定 1 至 240 分钟的静默时长。")
         if action in _LIST_DEFAULTS:
-            count = _LIMIT_RE.search(text)
-            args["limit"] = _count(count.group(1)) if count else _LIST_DEFAULTS[action]
+            counts = _LIMIT_RE.findall(text)
+            if len(counts) > 1 or re.search(r"\d+\.\d+\s*[个条座项份次笔]", text):
+                return Intent(action=None, note="请为每一步指定一个整数条数。")
+            args["limit"] = _count(counts[0]) if counts else _LIST_DEFAULTS[action]
             if not 1 <= args["limit"] <= 50:
                 return Intent(action=None, note="一次可以查询 1 至 50 条记录，请调整数量。")
-            if region := extract_region(text, default=region_code):
-                args["region_code"] = region
+            try:
+                window = query_window(text)
+            except ValueError as exc:
+                return Intent(action=None, note=str(exc))
+            if window and action not in _SCOPED_LISTS:
+                return Intent(action=None, note="此台账仅展示当前状态。按历史时间段查询请指定预警、链路或任务。")
+            args.update(window)
         if action in {"research.start", "research.query"}:
-            args, problem = research_args(action, text)
+            args, problem = research_args(action, text, region_code=region_code)
             if problem:
                 return Intent(action=None, note=problem)
-        if action == "warning.pending":
-            sources = {"现场": "field", "演练": "drill", "回放": "replay", "来源待核实": "unverified"}
-            requested = {key for name, key in sources.items() if name in text}
-            if len(requested) > 1 or re.search(r"(排除|不含|去掉|不要|非)(?:现场|演练|回放)", text):
-                return Intent(action=None, note="请查询单一来源，例如「现场待确认告警」，或直接查询全部待确认告警。")
+        if action in _SCOPED_LISTS or action == "warning.pending":
+            requested = {key for name, key in _SOURCES.items() if name in text}
+            if len(requested) > 1 or re.search(r"(排除|不含|不包括|去掉|不要|非|除了?)\s*(?:现场|演练|回放|来源)", text):
+                return Intent(action=None, note="请指定单一来源，例如「查询现场预警」或「查询演练链路」。")
             if requested:
                 args["source"] = requested.pop()
+            if hazard := detect_hazard(text):
+                if action == "warning.pending":
+                    return Intent(action=None, note="待确认台账暂不支持按灾种筛选，请改为查询相应灾种的预警。")
+                if any(detect_hazard(w) != hazard for w in re.findall("泥石流|滑坡|崩塌|落石|冰湖|雪崩|地震", text)):
+                    return Intent(action=None, note="请为每个灾种单独写出查询内容。")
+                args["hazard_type"] = hazard.value
+        if action == "warning.pending":
             levels = _levels(re.sub(r"红橙色?", "", text))
             if levels - {1, 2}:
                 return Intent(action=None, note="待确认台账仅统计红色和橙色告警。其他等级可用「查询预警」查看。")
@@ -756,7 +830,15 @@ class IntentClassifier:
         return (action, None) if self._registry.get(action) is not None else (None, action or None)
 
     async def propose_plan(self, text: str, *, region_code: str | None = None, hazard_hint: str | None = None) -> dict[str, Any]:
-        """多步解构：LLM 只有规划权，产出仍是"动作 + 参数"，一律不执行。"""
+        """已识别的组合查询和聊天共用参数。模型只能建议动作，一律不执行。"""
+        clauses = self.read_steps(text, region_code=region_code, hazard_hint=hazard_hint)
+        if clauses:
+            return {
+                "steps": [{**intent.as_dict(), "requires_confirmation": False} for _, intent in clauses],
+                "rejected": [],
+                "decided_by": "rule",
+                "note": "仅列出查询计划，未执行任何操作。",
+            }
         llm = self._llm
         if llm is None or not self.llm_available:
             return {"steps": [], "decided_by": "none", "note": "意图解构需要已配置的 LLM；未配置则不产出多步计划（不臆造）。"}
@@ -774,22 +856,32 @@ class IntentClassifier:
 
         steps: list[dict[str, Any]] = []
         rejected: list[str] = []
+        pieces = [s.strip() for s in re.split(r"[，,；;。\n]", text) if s.strip()]
         for step in decomp.steps:
             if self._registry.get(step.action) is None:
                 rejected.append(step.action or "<empty>")
                 continue
-            # 多步规划不执行动作，前一分句的“看看”不能使后一分句的演练变成空步骤。
-            intent = self._build(
-                step.action,
-                text,
-                region_code=region_code,
-                hazard_hint=hazard_hint,
-                reporter=None,
-                decided_by="llm",
-                planning=True,
-            )
-            entry = intent.as_dict()
             spec = self._registry.require(step.action).spec
+            # A model suggestion is not evidence for which clause supplied
+            # its arguments. Never copy the entire utterance into every step.
+            if spec.writes and (_NEGATED_RE.search(text) or _READ_ONLY.search(text)):
+                rejected.append(step.action)
+                continue
+            sources = [s for s in pieces if self._match(s) == step.action]
+            if len(sources) == 1 and sum(other.action == step.action for other in decomp.steps) == 1:
+                intent = self._build(
+                    step.action,
+                    sources[0],
+                    region_code=region_code,
+                    hazard_hint=hazard_hint,
+                    reporter=None,
+                    decided_by="llm",
+                    planning=True,
+                )
+            else:
+                intent = Intent(action=step.action, note="无法唯一确定本步骤的参数，请补充具体条件。", decided_by="llm", confidence=0.0)
+            entry = intent.as_dict()
+            entry["needs_clarification"] = not intent.action or not intent.confidence
             entry["requires_confirmation"] = spec.needs_confirm or spec.writes
             if step.reason:
                 entry["reason"] = step.reason

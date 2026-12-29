@@ -126,7 +126,7 @@ def _wants_specific_place(text: str) -> bool:
     return any(marker in (text or "") for marker in _SPECIFIC_PLACE_MARKERS)
 
 
-def resolve_point(region: str, path: Path | None = None, *, allow_gazetteer: bool = True) -> dict:
+def resolve_point(region: str, path: Path | None = None, *, allow_gazetteer: bool = True, allow_online: bool = True) -> dict:
     """区域名 → 可追溯坐标点。命中不到就报错（绝不猜坐标）。
 
     `allow_gazetteer=False` 时只用既有 36 县点表（研究区解析用它保持"精确/近似"的口径区分）。
@@ -162,7 +162,7 @@ def resolve_point(region: str, path: Path | None = None, *, allow_gazetteer: boo
         # 失败时**保留原错误**：不猜坐标，也不因为高德不可用而放松"查不到就报错"。
         from aegis.agents.hazards.data_agent.tools import amap_geocode
 
-        if amap_geocode.is_enabled():
+        if allow_online and amap_geocode.is_enabled():
             try:
                 resolved = amap_geocode.geocode_region(text)
                 resolved.setdefault("centroid", None)

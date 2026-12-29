@@ -12,7 +12,7 @@ import { useMediaQuery } from '@vueuse/core'
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, useId, watch } from 'vue'
 import type { ComponentPublicInstance } from 'vue'
 
-import type { ActionSpecDto, AssistantFrame, ConfirmResultDto, ProposalFrame } from '@/api/assistant'
+import type { ActionSpecDto, ConfirmResultDto, ProposalFrame, ResultFrame } from '@/api/assistant'
 import { AssistantApiError, assistantApi, assistantIdentity, CHAT_LIMITS, hasPlanSteps } from '@/api/assistant'
 import { operatorSeat } from '@/api/operatorSeat'
 import { pendingOverview } from './pendingOverview'
@@ -27,7 +27,8 @@ import { useAssistantCapabilities } from '@/composables/useAssistantCapabilities
 import { useAssistantSession } from '@/composables/useAssistantSession'
 import { OVERVIEW_SOURCE_LABELS, type OverviewSource } from '@/api/overview'
 import { alertSource, useAlerts } from '@/composables/useAlerts'
-import { revealInChat, useConversationModel } from '@/composables/useConversationModel'
+import { useConversationScroll } from '@/composables/useConversationScroll'
+import { useConversationModel } from '@/composables/useConversationModel'
 import { useHandlingSpace } from '@/composables/useHandlingSpace'
 import { frameText, proposalText } from '@/utils/frameText'
 import { formatOperatingTime, operatingClock } from '@/utils/clock'
@@ -64,19 +65,28 @@ const displayTurns = computed(() => turns.value.map(turn => {
     return !reviewed && !errors.has(frame.text.trim())
   })
   const process = turn.frames.filter(frame => quiet.has(frame))
-  return { ...turn, visible, process, pending: pendingOverview(turn.frames) }
+  const results = turn.frames.filter((frame): frame is ResultFrame => frame.type === 'result')
+  // 缺参的步骤可能没有结果。不能拿唯一成功的结果覆盖整轮答复和失败原因。
+  const compound = results.length > 1 || turn.frames.some(frame =>
+    (frame.type === 'intent' || frame.type === 'result') && (frame.step_count ?? 0) > 1 ||
+    frame.type === 'answer' && (frame.requested_steps ?? 0) > 1)
+  return { ...turn, visible, process, results, compound, single: compound ? undefined : results[0],
+    pending: compound ? undefined : pendingOverview(turn.frames) }
 }))
 
-function conciseAnswer(frames: AssistantFrame[], fallback: string): string {
-  const result = frames.find(frame => frame.type === 'result')
+function resultCaption(result: ResultFrame, index: number): string {
+  const action = capabilities.value?.actions.find(spec => spec.action === result.action)
+  return `第 ${result.step_index ?? index + 1} 项 · ${action?.title || result.action}`
+}
+
+function conciseAnswer(result: ResultFrame | undefined, fallback: string): string {
   if (hasPlanSteps(result)) {
     return result.text.split('\n', 1)[0] + ' · 预案参考，未执行'
   }
   return typeof result?.brief === 'string' && result.brief.trim() ? result.brief : fallback
 }
 
-function completeAnswer(frames: AssistantFrame[], fallback: string): string {
-  const result = frames.find(frame => frame.type === 'result')
+function completeAnswer(result: ResultFrame | undefined, fallback: string): string {
   // answer 帧有长度上限，展开记录与复制的原文应一致。
   if (result?.evidence && typeof result.facts === 'string' && result.facts) return result.facts
   if (result?.action === 'plan.ask' && typeof result.text === 'string' && result.text) return result.text
@@ -279,47 +289,9 @@ onMounted(() => {
 })
 onBeforeUnmount(() => window.removeEventListener('keydown', onDockEscape, true))
 
-const scrollHost = ref<HTMLElement | null>(null)
-const followsLatest = ref(true)
-let anchoredAtStart = false
-let savedScroll = 0
-function lastTurn(el: HTMLElement): HTMLElement | undefined {
-  const rows = el.querySelectorAll<HTMLElement>('.dialogue > .turn')
-  return rows[rows.length - 1]
-}
-function updateScrollPosition(): void {
-  const el = scrollHost.value
-  if (!el || showShortcuts.value || dockPane.value || !frames.value.length) return
-  savedScroll = el.scrollTop
-  followsLatest.value = el.scrollHeight - el.scrollTop - el.clientHeight < 56
-  const last = lastTurn(el)
-  anchoredAtStart = !!last && Math.abs(last.getBoundingClientRect().top - el.getBoundingClientRect().top - 12) < 8
-}
-function revealRows(event: Event): void {
-  const turn = (event.currentTarget as HTMLElement).closest('.turn')
-  revealInChat(turn?.querySelector<HTMLElement>('.result__rows') ?? null, true)
-}
-function jumpToLatest(): void {
-  const el = scrollHost.value
-  followsLatest.value = true
-  if (el) el.scrollTop = el.scrollHeight
-}
-/** 长回复对齐本轮开头，避免数据卡片挤走用户的问题和结论。手动「回到最新」仍可直达末尾。 */
-function revealTurn(): void {
-  const el = scrollHost.value
-  if (!el || showShortcuts.value || dockPane.value) return
-  const latest = lastTurn(el)
-  if (!latest) return
-  const top = el.scrollTop + latest.getBoundingClientRect().top - el.getBoundingClientRect().top - 12
-  el.scrollTop = Math.min(el.scrollHeight - el.clientHeight, Math.max(0, top))
-  anchoredAtStart = true
-}
-// 等首屏布局的高度约束生效后再定位，否则刷新时会把整段历史当作一屏。
-onMounted(() => { void nextTick(revealTurn) })
-watch([() => frames.value.length, streaming, pendingText, dockPane, showShortcuts, compact], () => {
-  if (followsLatest.value || anchoredAtStart) revealTurn()
-  else if (scrollHost.value && !dockPane.value && !showShortcuts.value) scrollHost.value.scrollTop = savedScroll
-}, { flush: 'post' })
+const { scrollHost, followsLatest, updateScrollPosition, revealRows, jumpToLatest, withReceiptReveal } = useConversationScroll({
+  frames, streaming, pendingText, dockPane, showShortcuts, compact,
+})
 
 const frameLabels = {
   meta: '会话', intent: '意图识别', status: '处理阶段', result: '数据结果',
@@ -328,7 +300,7 @@ const frameLabels = {
 const progressText = computed(() => {
   const frame = turns.value.at(-1)?.frames.at(-1)
   if (pendingText.value || frame === undefined || frame.type === 'done' || frame.type === 'meta') return '正在理解问题'
-  if (frame.type === 'status') return frame.text
+  if (frame.type === 'status') return frame.step_count ? `第 ${frame.step_index}/${frame.step_count} 项 · ${frame.text}` : frame.text
   return frameLabels[frame.type]
 })
 
@@ -571,6 +543,10 @@ function receiptUncertain(error: unknown): boolean {
   return error instanceof AssistantApiError && [0, 409, 500, 502, 504].includes(error.status)
 }
 
+function actOnProposal(frame: ProposalFrame, event: Event, action: (frame: ProposalFrame) => Promise<void>): Promise<void> {
+  return frame.action === 'research.start' ? withReceiptReveal(event.currentTarget, () => action(frame)) : action(frame)
+}
+
 async function confirmProposal(proposal: ProposalFrame): Promise<void> {
   if (decisionFinal(proposal.action_id) || alreadyReviewed(proposal)) return
   decisions[proposal.action_id] = { kind: 'busy', operation: 'confirm' }
@@ -703,6 +679,13 @@ const executionHandles = computed(() => {
   return byAction
 })
 
+function submittedResearch(frame: ProposalFrame): unknown[] | undefined {
+  const decision = decisions[frame.action_id]
+  if (frame.action !== 'research.start' || decision?.kind !== 'result' || decision.result.status !== 'executed') return
+  const rows = decision.result.result?.research_runs
+  return Array.isArray(rows) && rows.length ? rows : undefined
+}
+
 function decisionText(actionId: string): string {
   const decision = decisions[actionId]
   if (!decision) return ''
@@ -714,9 +697,6 @@ function decisionText(actionId: string): string {
   if (decision.kind === 'error') return decision.message
   if (decision.kind === 'review') return `复核 ${decision.result.reviews?.length ?? 1}/${decision.result.review_required ?? 2}：还需另一名席位确认（不能是同一人）`
   const result = decision.result
-  if (result.status === 'executed' && Array.isArray(result.result?.research_runs)) {
-    return '已提交后台研判，可在下方查看任务进度。'
-  }
   const label = CONFIRM_STATUS_LABELS[result.status] ?? result.status
   if (result.status === 'executed') {
     const handles = executionHandles.value.get(actionId)
@@ -1258,23 +1238,28 @@ const emit = defineEmits<{ (event: 'navigate'): void }>()
                 <!-- 提案帧渲染成待确认卡：确认/放弃在卡上，处置结果也落回这张卡 -->
                 <div v-if="frame.type === 'proposal'" class="proposal" :data-state="decisions[frame.action_id]?.kind" :data-testid="`proposal-${frame.action_id}`">
                   <div class="proposal__head">
-                    <span class="proposal__badge" :data-state="decisions[frame.action_id]?.kind" :data-status="proposalState(frame.action_id)">{{ proposalState(frame.action_id) }}</span>
-                    <span class="proposal__text">{{ capabilities?.actions.find(spec => spec.action === frame.action)?.title ?? frame.action }}</span>
+                    <span class="proposal__badge" :data-state="decisions[frame.action_id]?.kind" :data-status="proposalState(frame.action_id)">{{ submittedResearch(frame) ? '已受理' : proposalState(frame.action_id) }}</span>
+                    <span class="proposal__text">{{ submittedResearch(frame) ? '研究任务' : capabilities?.actions.find(spec => spec.action === frame.action)?.title ?? frame.action }}</span>
                     <span v-if="(frame.review_required ?? 0) >= 2 && !decisionFinal(frame.action_id)" class="proposal__review" data-testid="review-progress">
                       双人复核 {{ proposalReviews(frame).length }}/{{ frame.review_required }}
                     </span>
                   </div>
-                  <strong class="proposal__summary">{{ frame.action === 'research.start' ? frame.args.user_request : frame.summary || frame.action }}</strong>
-                  <ul v-if="frame.preview?.targets?.length" class="proposal__targets" aria-label="影响对象">
-                    <li v-for="target in frame.preview.targets" :key="`${target.kind}:${target.id}`">{{ target.label || target.id }}</li>
-                  </ul>
-                  <p v-if="frame.preview?.audience_count || frame.preview?.channels?.length" class="proposal__impact">
-                    <span v-if="frame.preview.audience_count">影响 {{ frame.preview.audience_count }} 人</span>
-                    <span v-if="frame.preview.channels?.length">通道 {{ frame.preview.channels.join('、') }}</span>
-                  </p>
-                  <ul v-if="frame.preview?.irreversible?.length || frame.preview?.warnings?.length" class="proposal__warnings">
-                    <li v-for="(note, i) in [...(frame.preview.irreversible ?? []), ...(frame.preview.warnings ?? [])]" :key="i">{{ note }}</li>
-                  </ul>
+                  <div v-if="submittedResearch(frame)" role="status" data-testid="decision">
+                    <ResearchReceipt :rows="submittedResearch(frame)" accepted @navigate="emit('navigate')" />
+                  </div>
+                  <template v-else>
+                    <strong class="proposal__summary">{{ frame.action === 'research.start' ? frame.args?.user_request : frame.summary || frame.action }}</strong>
+                    <ul v-if="frame.preview?.targets?.length" class="proposal__targets" aria-label="影响对象">
+                      <li v-for="target in frame.preview.targets" :key="`${target.kind}:${target.id}`">{{ target.label || target.id }}</li>
+                    </ul>
+                    <p v-if="frame.preview?.audience_count || frame.preview?.channels?.length" class="proposal__impact">
+                      <span v-if="frame.preview.audience_count">影响 {{ frame.preview.audience_count }} 人</span>
+                      <span v-if="frame.preview.channels?.length">通道 {{ frame.preview.channels.join('、') }}</span>
+                    </p>
+                    <ul v-if="frame.preview?.irreversible?.length || frame.preview?.warnings?.length" class="proposal__warnings">
+                      <li v-for="(note, i) in [...(frame.preview.irreversible ?? []), ...(frame.preview.warnings ?? [])]" :key="i">{{ note }}</li>
+                    </ul>
+                  </template>
                   <details class="process proposal__details">
                     <summary><RightOutlined aria-hidden="true" /> 提案详情</summary>
                     <p>{{ frame.action }} · {{ proposalText(frame) }}</p>
@@ -1287,7 +1272,7 @@ const emit = defineEmits<{ (event: 'navigate'): void }>()
                       :disabled="decisionFinal(frame.action_id) || alreadyReviewed(frame)"
                       :loading="decisionBusy(frame.action_id, 'confirm')"
                       :data-testid="`confirm-${frame.action_id}`"
-                      @click="confirmProposal(frame)"
+                      @click="actOnProposal(frame, $event, confirmProposal)"
                     >
                       {{ (frame.review_required ?? 0) >= 2 ? '确认复核' : '确认执行' }}
                     </a-button>
@@ -1304,12 +1289,12 @@ const emit = defineEmits<{ (event: 'navigate'): void }>()
                       v-if="decisions[frame.action_id]?.kind === 'unknown'"
                       size="small"
                       :data-testid="`recheck-${frame.action_id}`"
-                      @click="refreshProposal(frame)"
+                      @click="actOnProposal(frame, $event, refreshProposal)"
                     >
                       核对状态
                     </a-button>
                   </a-space>
-                  <div v-if="decisionText(frame.action_id)" class="decision" data-testid="decision" role="status">
+                  <div v-if="!submittedResearch(frame) && decisionText(frame.action_id)" class="decision" data-testid="decision" role="status">
                     <span>{{ decisionText(frame.action_id) }}</span>
                     <template v-for="handle in executionHandles.get(frame.action_id)" :key="handle.id">
                       <button v-if="handle.ask" type="button" @click="fillExample(handle.ask)">
@@ -1342,8 +1327,8 @@ const emit = defineEmits<{ (event: 'navigate'): void }>()
                         @click="fillExample(turn.pending.question)">查最近 {{ turn.pending.limit }} 条 <ArrowRightOutlined aria-hidden="true" /></button>
                     </div>
                   </div>
-                  <span v-else class="body" aria-live="polite">{{ conciseAnswer(turn.frames, frame.text) }}</span>
-                  <button class="reply-copy" type="button" aria-label="复制完整回复" title="复制完整回复" data-testid="copy-answer" @click="copyReply(completeAnswer(turn.frames, frame.text))">
+                  <span v-else class="body" aria-live="polite">{{ conciseAnswer(turn.single, frame.text) }}</span>
+                  <button class="reply-copy" type="button" aria-label="复制完整回复" title="复制完整回复" data-testid="copy-answer" @click="copyReply(completeAnswer(turn.single, frame.text))">
                     <CopyOutlined aria-hidden="true" />
                   </button>
                 </div>
@@ -1364,8 +1349,9 @@ const emit = defineEmits<{ (event: 'navigate'): void }>()
                 </div>
               </template>
 
-              <ResearchReceipt :frames="turn.frames" :decisions="decisions" @navigate="emit('navigate')" />
-              <AssistantResult :frames="turn.frames" @navigate="emit('navigate')" @ask="fillExample" @tasks="showRelatedTasks" />
+              <AssistantResult v-for="(result, index) in turn.results" :key="result.step_index ?? index + 1"
+                :frame="result" :caption="turn.compound ? resultCaption(result, index) : undefined"
+                @navigate="emit('navigate')" @ask="fillExample" @tasks="showRelatedTasks" />
 
               <AssistantProcess v-if="turn.process.length" :frames="turn.process" :labels="frameLabels" :actions="capabilities?.actions" />
             </div>

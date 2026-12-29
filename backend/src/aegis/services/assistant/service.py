@@ -123,7 +123,9 @@ class AssistantSession:
         self.last_action = intent.action or ""
         self.last_region = str(data.get("region_code") or intent.args.get("region_code") or "")
         self.query_filters = {
-            key: value for key, value in intent.args.items() if key in {"limit", "released", "status", "risk_level", "source"}
+            key: value
+            for key, value in intent.args.items()
+            if key in {"limit", "released", "status", "risk_level", "source", "hazard_type", "since", "until"}
         }
         hinted = data.get("hazard_type") or (data.get("history") or {}).get("history_dominant_hazard")
         if self.last_action == "task.get" and data.get("task"):
@@ -168,9 +170,9 @@ class AssistantService:
         operator_auth: Any | None = None,
     ) -> None:
         self._registry = registry
-        self._classifier = IntentClassifier(registry, llm=llm)
         self._llm = llm
         self._settings = settings or get_settings()
+        self._classifier = IntentClassifier(registry, llm=llm, settings=self._settings)
         self._ttl = float(self._settings.assistant_session_ttl_seconds)
         self._repo = control_actions
         self._persistent = control_actions_persistent
@@ -356,6 +358,20 @@ class AssistantService:
                 )
                 return
 
+        steps = self._classifier.read_steps(body, region_code=region_code)
+        if steps:
+            session.clear_subject()
+            async with contextlib.aclosing(
+                self._read_steps(session, steps, operator=operator, identity_kind=identity_kind, region_code=region_code)
+            ) as events:
+                async for event in events:
+                    if event.type == "answer":
+                        session.history.extend(
+                            ({"role": "user", "text": body[:500]}, {"role": "assistant", "text": event.data["text"][:500]})
+                        )
+                    yield event
+            return
+
         # 切换区划后，上一轮的编号不再适用，查询类型仍可用于“那 540221 呢”。
         reply_code = region_reply(body)
         region = message_region(body, region_code)
@@ -426,6 +442,57 @@ class AssistantService:
                 {"role": "assistant", "text": " ".join(answer_parts)[:500]},
             )
         )
+
+    async def _read_steps(
+        self,
+        session: AssistantSession,
+        steps: list[tuple[str, Intent]],
+        *,
+        operator: Operator | None,
+        identity_kind: str,
+        region_code: str | None,
+    ) -> AsyncGenerator[AssistantEvent, None]:
+        """One turn, one final answer. Keep each lookup's arguments and references local."""
+        summaries: list[str] = []
+        total = len(steps)
+        completed = 0
+        for index, (clause, intent) in enumerate(steps, start=1):
+            marker = {"step_index": index, "step_count": total}
+            yield AssistantEvent("intent", {**intent.as_dict(), "requires_confirmation": False, **marker})
+            # Never let "第二条" accidentally refer to another list or previous region.
+            scope = AssistantSession(session.session_id, session.trace_id, session.updated_at, session.owner)
+            result_seen = False
+            summary = ""
+            async with contextlib.aclosing(
+                self._run_intent(
+                    scope,
+                    intent,
+                    body=clause,
+                    operator=operator,
+                    reporter=None,
+                    region_code=region_code,
+                    idempotency_key=None,
+                    identity_kind=identity_kind,
+                )
+            ) as events:
+                async for event in events:
+                    if event.type == "answer":
+                        summary = str(event.data["text"])
+                    elif event.type == "error":
+                        # A failed lookup must not terminate other independent steps.
+                        yield AssistantEvent("status", {**marker, "text": event.data["message"], "code": event.data["code"]})
+                    else:
+                        result_seen |= event.type == "result"
+                        yield AssistantEvent(event.type, {**event.data, **marker})
+            completed += int(result_seen)
+            if not result_seen:
+                summary = f"未完成 · {summary or '没有收到查询结果，请重试。'}"
+            # Reserve space for every step, even if an earlier answer is lengthy.
+            budget = _ANSWER_LIMIT // total - 6
+            if len(summary) > budget:
+                summary = summary[: budget - 1] + "…"
+            summaries.append(f"{index}. {summary}")
+        yield AssistantEvent("answer", {"text": "\n".join(summaries), "requested_steps": total, "completed_steps": completed})
 
     async def confirm(
         self,

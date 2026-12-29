@@ -6,12 +6,15 @@ import { vGlide } from '@/utils/tabGlide'
  *
  * 三档内容沿用 AEGIS 的“运行态 / 定义 / 节点”；关闭后焦点归还给打开它的按钮。
  */
-import { nextTick, onBeforeUnmount, ref, useId } from 'vue'
+import { inject, nextTick, onBeforeUnmount, ref, useId, watch } from 'vue'
+import { RobotOutlined } from '@ant-design/icons-vue'
+import { assistantDrawerKey } from '@/components/assistant/assistantContext'
 
 const props = defineProps<{
   panel: 'run' | 'def' | 'node'
   waiting: number
   hasSelection: boolean
+  selectedNodeId?: string | null
 }>()
 
 const emit = defineEmits<{ close: []; select: [panel: 'run' | 'def' | 'node'] }>()
@@ -21,14 +24,19 @@ const bodyRef = ref<HTMLElement | null>(null)
 const tabs = ['run', 'def', 'node'] as const
 const tabList = ref<HTMLElement | null>(null)
 const panelId = useId()
+const assistant = inject(assistantDrawerKey, null)
 
 onBeforeUnmount(() => {
   returnFocus?.focus()
 })
 
+// 左侧点选另一节点也要从参数顶部开始，切换面板时丢弃旧滚动位置。
+watch(() => [props.panel, props.panel === 'node' ? props.selectedNodeId : null] as const, () => {
+  if (bodyRef.value) bodyRef.value.scrollTop = 0
+}, { flush: 'post' })
+
 function select(panel: 'run' | 'def' | 'node'): void {
   emit('select', panel)
-  bodyRef.value?.scrollTo({ top: 0 })
 }
 function navigateTabs(event: KeyboardEvent): void {
   const current = tabs.indexOf(props.panel)
@@ -95,6 +103,17 @@ function navigateTabs(event: KeyboardEvent): void {
           节点
         </button>
       </div>
+      <button
+        v-if="assistant"
+        type="button"
+        class="ed-panel__assistant"
+        aria-controls="assistant-panel"
+        :aria-expanded="assistant.open.value"
+        :aria-label="assistant.open.value ? '收起编排助手' : '打开编排助手'"
+        @click="assistant.toggle($event.currentTarget as HTMLElement)"
+      >
+        <RobotOutlined aria-hidden="true" />助手
+      </button>
       <button
         type="button"
         class="ed-panel__close"
@@ -190,11 +209,32 @@ function navigateTabs(event: KeyboardEvent): void {
 .ed-panel__tab.is-active .ed-panel__count {
   color: inherit;
 }
+.ed-panel__assistant {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  gap: 5px;
+  height: 34px;
+  margin-left: auto;
+  padding: 0 7px;
+  border: 1px solid var(--aeg-color-border);
+  border-radius: var(--aeg-radius-md);
+  background: var(--aeg-color-sunken);
+  color: var(--aeg-color-text);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+.ed-panel__assistant:is(:hover, :focus-visible, [aria-expanded='true']) {
+  border-color: var(--aeg-color-overview-accent);
+  color: var(--aeg-color-overview-accent);
+}
 .ed-panel__close {
   display: grid;
   place-items: center;
-  width: 28px;
-  height: 28px;
+  width: 34px;
+  height: 34px;
   border: none;
   border-radius: 7px;
   background: transparent;
@@ -211,7 +251,7 @@ function navigateTabs(event: KeyboardEvent): void {
   flex: 1;
   min-height: 0;
   padding: 8px;
-  padding-bottom: 84px;
+  padding-bottom: 16px;
   overflow-y: auto;
   overscroll-behavior: contain;
 }

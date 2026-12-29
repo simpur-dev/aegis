@@ -53,7 +53,11 @@ def render_markdown(document: dict, *, review: dict | None = None) -> str:
     """八段式报告 → Markdown（可直接存档/转 PDF）。"""
     lines: list[str] = []
     overview = _section(document, "overview")
-    lines.append(f"# 研判报告（{_text(overview.get('hazard_type'))}｜{_text(overview.get('region'))}）")
+    study = _section(document, "study")
+    if study:
+        lines.append(f"# {_text(study.get('region'))} · {_text(study.get('hazard'))} · 研究报告")
+    else:
+        lines.append(f"# 研判报告（{_text(overview.get('hazard_type'))}｜{_text(overview.get('region'))}）")
     lines.append("")
     lines.append(f"> {document.get('disclaimer') or '本报告只重排上游交付物中的事实，不新增结论。'}")
     lines.append("")
@@ -61,16 +65,65 @@ def render_markdown(document: dict, *, review: dict | None = None) -> str:
     for section in document.get("sections") or []:
         if not isinstance(section, dict):
             continue
-        lines.append(f"## {section.get('title') or section.get('id')}")
-        lines.append("")
         sid = section.get("id")
-        if sid == "overview":
+        if study and sid == "export":
+            continue
+        lines.append(f"## {section.get('title') or sid}")
+        lines.append("")
+        if sid == "study":
+            lines.append(f"{section.get('label')} · {section.get('summary')}")
+            lines.append("")
+            if section.get("date"):
+                lines.append(f"- 目标日期　{section['date']}")
+            if section.get("radius_km"):
+                lines.append(f"- 研究区中心半径　{section['radius_km']} km")
+            for m in section.get("metrics") or []:
+                lines.append(f"- {m['label']}　{m['value']} {m['unit']}")
+            for note in section.get("findings") or []:
+                lines.append(f"- {note}")
+            for event in section.get("timeline") or []:
+                lines.append(
+                    f"- {event.get('time') or '日期未知'} · {event.get('event_id')} · "
+                    f"{event.get('longitude')}°, {event.get('latitude')}° · {event.get('source_name') or '历史目录'}"
+                )
+            rain = section.get("rain") or {}
+            for point in rain.get("series", []):
+                values = ", ".join(str(v) if v is not None else "缺测" for v in point["values"])
+                lines.append(f"- {rain['source']} · {point['name']} · 北京时间 00–24 时逐小时累计（mm）　{values}")
+            for z in section.get("zones", []):
+                lines.append(
+                    f"- {z['area_id']} · {z['area_label']} · 关联事件 {'、'.join(map(str, z.get('historical_event_ids') or [])) or '无'}"
+                )
+            for item in section.get("inventory", []):
+                ids = "、".join(r["id"] for r in item["nearest"])
+                lines.append(f"- 辅助清单（不计入事件数）　{item['title']} · {item['count']} 条 · {item['license']} · 最近记录 {ids}")
+            for note in section.get("limitations") or []:
+                lines.append(f"- 研究限制　{note}")
+            if section.get("version"):
+                lines.extend(["", "## 资料与复核", "", f"- 导入清单 SHA-256 {section['version']}"])
+            for ref in section.get("bibliography", []):
+                lines.append(f"- 延伸阅读（仅登记，未引用正文）　{ref['file']} · SHA-256 {ref['sha256']}")
+            for source in section.get("sources") or []:
+                lines.append(f"- {source['file']} · SHA-256 {source['sha256']}")
+            for check in section.get("audit") or []:
+                lines.append(f"- {check['label']} · {'通过' if check['passed'] else '待核实'}")
+        elif sid == "overview":
             lines.append(f"- 研究目标：{_text(section.get('research_goal'))}")
             lines.append(f"- 任务状态：{_text(section.get('task_status'))}；完成时间：{_text(section.get('finished_at'))}")
             lines.append(f"- 需人工复核：{'是' if section.get('human_review_required') else '否'}")
             for point in section.get("key_points") or []:
                 lines.append(f"- {point}")
         elif sid == "study_area":
+            if study:
+                location = section.get("location") or {}
+                center = (section.get("map") or {}).get("center") or {}
+                lines.append(
+                    f"- 研究中心　{center.get('longitude')}°, {center.get('latitude')}° · {location.get('source_name') or '本地点表'}"
+                )
+                for warning in location.get("warnings") or []:
+                    lines.append(f"- {warning}")
+                lines.append("")
+                continue
             region_filter = section.get("region_filter") or {}
             lines.append(
                 f"- 区域口径：{_text(region_filter.get('mode'))}；区内 {_text(region_filter.get('matched'))} 条 / "
@@ -191,11 +244,12 @@ def render_html(document: dict, *, review: dict | None = None) -> str:
                 body.append("<ul>" + "".join(f"<li>{html.escape(line.lstrip().split(' ', 1)[1])}</li>" for line in items) + "</ul>")
             else:
                 body.append(f"<p>{html.escape(stripped)}</p>")
+    title = "研究报告" if _section(document, "study") else "研判报告"
     return (
         '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
-        "<title>研判报告</title>"
+        f"<title>{title}</title>"
         "<style>body{font-family:system-ui,-apple-system,'Segoe UI',sans-serif;max-width:960px;margin:24px auto;"
-        "line-height:1.6;color:#111}table{border-collapse:collapse;width:100%;font-size:13px}"
+        "line-height:1.6;color:#111;overflow-wrap:anywhere}table{border-collapse:collapse;width:100%;font-size:13px}"
         "th,td{border:1px solid #999;padding:6px 8px;text-align:left;vertical-align:top}"
         "blockquote{border-left:3px solid #999;padding-left:10px;color:#333}"
         "@media print{body{margin:0}}</style></head><body>" + "".join(body) + "</body></html>"

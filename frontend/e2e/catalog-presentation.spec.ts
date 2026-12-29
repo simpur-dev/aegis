@@ -107,12 +107,14 @@ test('目录不可达：本地镜像仍画出节点与图标，横幅可重试�
   const before = await page.locator('.wf-node').count()
   await banner.locator('.ed-banner__retry').click()
   await expect(banner, '离线时重试失败后横幅不该消失').toBeVisible({ timeout: 10_000 })
-  await expect(page.locator('.ant-message')).toContainText('节点目录', { timeout: 10_000 })
+  await expect(banner.locator('.ed-banner__retry')).toBeEnabled()
+  await expect(banner).toContainText('节点目录')
+  await expect(page.locator('.ant-message')).toHaveCount(0)
   await expect(page.locator('.wf-node'), '重试把画布节点弄丢了').toHaveCount(before)
   await page.screenshot({ path: 'test-results/d1/offline-catalog-retry.png' })
 })
 
-test('窄屏 900：两幅横幅挪到工具条下方，不出屏、不裁字', async ({ page }) => {
+test('窄屏 900：合并连接提示，在工具条下方完整显示', async ({ page }) => {
   test.setTimeout(120_000)
   await page.setViewportSize({ width: 900, height: 900 })
   await page.route('**/api/**', (route) => route.abort())
@@ -132,7 +134,8 @@ test('窄屏 900：两幅横幅挪到工具条下方，不出屏、不裁字', a
       }
     }),
   )
-  expect(rows.length, '两处开页错误应各有一条横幅').toBeGreaterThanOrEqual(2)
+  expect(rows, '同一次断网只显示一条提示').toHaveLength(1)
+  await expect(page.getByTestId('catalog-retry')).toContainText('节点目录、定义列表、实例列表')
   for (const row of rows) {
     expect(row.top, `${row.text} 顶到页头里`).toBeGreaterThanOrEqual(56)
     expect(row.left, `${row.text} 溢出左边`).toBeGreaterThanOrEqual(0)
@@ -142,29 +145,40 @@ test('窄屏 900：两幅横幅挪到工具条下方，不出屏、不裁字', a
   await page.screenshot({ path: 'test-results/d1/offline-catalog-900.png' })
 })
 
-test('手机底部有三个工作区，助手独立放在顶栏', async ({ page }) => {
+test('手机悬浮底栏左三右一，切换页面和输入区都保留安全距离', async ({ page }, info) => {
   await page.setViewportSize({ width: 320, height: 740 })
   await page.route('**/api/v1/alerts**', (route) =>
     route.fulfill({ json: { count: 0, items: [], persistent: true, escalation_minutes: 15 } }),
   )
   await page.goto('/dashboard')
   const nav = page.getByRole('navigation', { name: '主导航' })
-  await expect(nav.getByRole('link')).toHaveCount(3)
+  await expect(nav.getByRole('link')).toHaveCount(4)
+  await expect(nav.locator('.mobile-nav__group').getByRole('link')).toHaveCount(3)
   await expect(nav.getByRole('link', { name: '值班处置' })).toHaveAttribute('aria-current', 'page')
   const assistant = page.getByTestId('mobile-assistant')
   await expect(assistant).toBeVisible()
+  await expect(nav.getByRole('link', { name: '智能助手' })).toHaveCount(1)
+  await expect(page.locator('.topbar .mobile-assistant')).toHaveCount(0)
+  await expect(page.getByTestId('assistant-dock')).toBeHidden()
   const frame = await nav.evaluate((el) => {
     const bar = el.getBoundingClientRect()
-    const main = document.querySelector('main')!.getBoundingClientRect()
+    const group = el.querySelector('.mobile-nav__group')!.getBoundingClientRect()
+    const assistant = el.querySelector('.mobile-assistant')!.getBoundingClientRect()
     return {
       bottomGap: innerHeight - bar.bottom,
-      contentGap: bar.top - main.bottom,
-      linkWidths: Array.from(el.querySelectorAll('a'), (link) => link.getBoundingClientRect().width),
+      floatingGap: innerHeight - assistant.bottom,
+      separation: assistant.left - group.right,
+      round: Math.abs(assistant.width - assistant.height),
+      aligned: Math.abs(assistant.y - group.y),
+      hitSizes: Array.from(el.querySelectorAll('a'), link => Math.min(link.clientWidth, link.clientHeight)),
     }
   })
   expect(frame.bottomGap).toBeCloseTo(0, 0)
-  expect(frame.contentGap).toBeCloseTo(0, 0)
-  expect(Math.min(...frame.linkWidths)).toBeGreaterThanOrEqual(44)
+  expect(frame.floatingGap).toBeGreaterThanOrEqual(8)
+  expect(frame.separation).toBeGreaterThanOrEqual(8)
+  expect(frame.round).toBeLessThan(1)
+  expect(frame.aligned).toBeLessThan(1)
+  expect(Math.min(...frame.hitSizes)).toBeGreaterThanOrEqual(44)
 
   await nav.getByRole('link', { name: '数据处理' }).click()
   await expect(page).toHaveURL(/\/data-processing$/)
@@ -179,12 +193,7 @@ test('手机底部有三个工作区，助手独立放在顶栏', async ({ page 
   await duty.getByRole('link', { name: '告警与任务' }).click()
   await expect(nav.getByRole('link', { name: '值班处置' })).toHaveAttribute('aria-current', 'location')
 
-  await page.getByTestId('assistant-dock').click()
-  const drawer = page.getByTestId('assistant-drawer')
-  await expect(drawer).toBeVisible()
-  const drawerBox = (await drawer.boundingBox())!
-  expect(drawerBox.y + drawerBox.height).toBeCloseTo((await nav.boundingBox())!.y, 0)
-  await drawer.getByRole('button', { name: '收起助手' }).click()
+  await expect(page.getByTestId('assistant-dock')).toBeHidden()
   await page.getByRole('link', { name: '处置演练', exact: true }).click()
   await expect(page).toHaveURL(/\/monitor#drill$/)
   await expect(nav.getByRole('link', { name: '值班处置' })).toHaveAttribute('aria-current', 'location')
@@ -197,7 +206,8 @@ test('手机底部有三个工作区，助手独立放在顶栏', async ({ page 
   await page.setViewportSize({ width: 390, height: 844 })
   await assistant.click()
   await expect(assistant).toHaveAttribute('aria-current', 'page')
-  await expect(nav.locator('[aria-current]')).toHaveCount(0)
+  await expect(nav.locator('[aria-current]')).toHaveCount(1)
+  await expect(nav.locator('.mobile-nav__group .tab-glider')).toBeHidden()
   const send = page.getByTestId('send')
   await expect(send).toBeVisible()
   for (const size of [{ width: 390, height: 844 }, { width: 320, height: 740 }]) {
@@ -207,6 +217,7 @@ test('手机底部有三个工作区，助手独立放在顶栏', async ({ page 
       return (await nav.boundingBox())!.y - sendBox.y - sendBox.height
     }).toBeGreaterThan(0)
   }
+  await page.screenshot({ path: info.outputPath('assistant-320.png'), animations: 'disabled' })
   await page.setViewportSize({ width: 1440, height: 900 })
   await expect(page.getByTestId('mobile-nav')).toBeHidden()
   await expect(assistant).toBeHidden()

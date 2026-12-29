@@ -84,8 +84,12 @@ def _context_digest(
     intent: dict,
 ) -> str:
     """给 LLM 的上下文摘要（只含已发生的事实，不含任何编造空间）。"""
-    supported = [c.get("label") for c in (conditions or []) if c.get("status") == "supported"]
-    unknown = [c.get("label") for c in (conditions or []) if c.get("status") == "unknown"]
+    supported = [
+        str(c.get("label") or c["key"]) for c in (conditions or []) if c.get("status") == "supported" and (c.get("label") or c.get("key"))
+    ]
+    unknown = [
+        str(c.get("label") or c["key"]) for c in (conditions or []) if c.get("status") == "unknown" and (c.get("label") or c.get("key"))
+    ]
     env_factors = (environment or {}).get("factors") or {}
     refs = [c.get("event_id") for c in ((historical or {}).get("reference_cases") or [])][:5]
     analog_refs = [c.get("event_id") for c in ((historical or {}).get("reference_cases") or []) if c.get("trigger_matched")][:5]

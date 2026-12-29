@@ -1,6 +1,12 @@
 import { readWorkflowDeepLink } from '@/composables/workflow/urlState'
-import { computed, inject } from 'vue'
+import { computed, inject, type InjectionKey, type Ref } from 'vue'
 import { routeLocationKey, type LocationQuery, type RouteLocationNormalizedLoaded } from 'vue-router'
+
+/** 内嵌入口复用全站的同一份抽屉、会话和焦点恢复逻辑。 */
+export const assistantDrawerKey: InjectionKey<{
+  open: Readonly<Ref<boolean>>
+  toggle: (trigger: HTMLElement) => void
+}> = Symbol('assistantDrawer')
 
 const contexts = {
   warning: { pattern: /^wrn_[0-9a-f]{6,24}$/, label: '预警', verb: '解读预警', action: 'warning.explain', ask: (id: string) => '解释预警 ' + id },

@@ -27,7 +27,32 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, TypedDict
+
+
+class RainCriterion(TypedDict):
+    name: str
+    citation: str
+    doi: str
+    expression: str
+    valid_duration_h: tuple[float, float]
+    limitations: list[str]
+
+
+class SlopeCriterion(TypedDict):
+    citation: str
+    doi: str
+    limits: str
+
+
+class SlopeBands(SlopeCriterion):
+    landslide_lower_deg: float
+    rockfall_lower_deg: float
+
+
+class CriticalSlope(SlopeCriterion):
+    critical_slope_deg: float
+
 
 #: 判定状态三态。
 SUPPORTED = "supported"
@@ -228,7 +253,7 @@ def _no_criterion(key: str, label: str, role: str, value_text: str, basis: str =
 #   与"证据不足不得转成低风险"一致。正式风险等级仍由 professional 层保留 undetermined。
 
 #: 浅层滑坡/泥石流的降雨强度—历时下限包络。
-CAINE_1980 = {
+CAINE_1980: RainCriterion = {
     "name": "Caine (1980) 降雨强度—历时下限包络",
     "citation": (
         "Caine, N. (1980). The Rainfall Intensity–Duration Control of Shallow Landslides "
@@ -406,7 +431,7 @@ def _new_snow_condition(label: str, role: str, environment: dict, user_provided:
 #: >35° 落石。**这是方法论文中的分带假设，不是普适阈值**（存在反例：如意大利 Benevento
 #: 的土流在 9–14° 即有峰值），因此本模块只在"达到下限"时判 supported，低于下限时保持
 #: unknown（不判 not_supported）。
-POLLOCK_2019 = {
+POLLOCK_2019: SlopeBands = {
     "citation": (
         "Pollock, W., Grant, A., Wartman, J., & Abou-Jaoude, G. (2019). "
         "Multimodal method for landslide risk analysis. MethodsX, 6, 584-592."
@@ -418,7 +443,7 @@ POLLOCK_2019 = {
 }
 
 #: 泥石流起动临界坡度（Du et al. 2021 综述转引 Takahashi 1978/2007 的理论临界坡度 ≈14.5°）。
-DU_2021 = {
+DU_2021: CriticalSlope = {
     "citation": (
         "Du, C., et al. (2021). Research Progress of Initial Mechanism on Debris Flow and Related "
         "Discrimination Methods: A Review. Frontiers in Earth Science, 9, 629567."

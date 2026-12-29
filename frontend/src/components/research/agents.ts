@@ -1,8 +1,8 @@
 /**
- * 五个研究 Agent 的静态注册表（纯数据，无 Vue 依赖）。
+ * 研究 Agent 的静态注册表（纯数据，无 Vue 依赖）。
  *
  * 与 `@/utils/graph` 的 `NODE_SPECS` 同源不同体：那边是通用工作流引擎的 19 类节点，
- * 这边是后端 LangGraph 闭环（`aegis/agents/hazards/manager_agent/*`）里的五个专业 Agent。
+ * 这边是后端 LangGraph 闭环（`aegis/agents/hazards/manager_agent/*`）里的专业 Agent。
  * 中文名、产出键、字段交接全部逐字来自后端 `manager_agent/state.py`、`planner.py`、`dispatcher.py`
  * 与各 Agent 的 `state.py` / `*_output_node.py`——前端不另立一套字段名。
  *
@@ -53,6 +53,14 @@ export const RESEARCH_AGENTS: readonly AgentMeta[] = [
     accent: 'teal',
   },
   {
+    id: 'research_agent',
+    name: '研究智能体',
+    role: '区分本地证据和跨区对照，按研究目标整理指标、时间线和资料缺口。',
+    outputs: ['study', 'evidence_classes', 'criteria', 'gaps'],
+    inputs: [{ from: 'data_agent', fields: ['processed_data', 'environment', 'terrain', 'danger_zones'] }],
+    accent: 'teal',
+  },
+  {
     id: 'risk_agent',
     name: '风险智能体',
     role: '因子引擎评估风险，产出风险定级、证据与不确定性声明。',
@@ -68,7 +76,7 @@ export const RESEARCH_AGENTS: readonly AgentMeta[] = [
       'reasoning',
       'validation',
     ],
-    inputs: [{ from: 'data_agent', fields: ['processed_data.events'] }],
+    inputs: [{ from: 'data_agent', fields: ['processed_data.events'] }, { from: 'research_agent', fields: ['evidence_classes'], soft: true }],
     accent: 'amber',
   },
   {
@@ -97,10 +105,11 @@ export const RESEARCH_AGENTS: readonly AgentMeta[] = [
   {
     id: 'feedback_agent',
     name: '反馈智能体',
-    role: '复核上游四份交付物，产出问题清单、改进建议与 Manager 处置建议。',
-    outputs: ['feedback_items', 'improvement_suggestions', 'manager_actions', 'status', 'summary'],
+    role: '核对研究区、事件编号、资料版本和取数结果，标出不一致的证据。',
+    outputs: ['checks', 'feedback_items', 'manager_actions', 'status', 'summary'],
     inputs: [
       { from: 'data_agent', fields: ['data_result'] },
+      { from: 'research_agent', fields: ['research_result'] },
       { from: 'risk_agent', fields: ['risk_result'] },
       { from: 'simulation_agent', fields: ['simulation_result'] },
       { from: 'warning_agent', fields: ['warning_result'] },
@@ -122,6 +131,7 @@ export function agentName(id: string): string {
 /** 每个 Agent 交付物在报告里的顶层键（`manager_agent/state.py:AGENT_RESULT_KEY`）。 */
 export const AGENT_RESULT_KEY: Record<HazardAgentId, keyof HazardWorkflowReport> = {
   data_agent: 'data_result',
+  research_agent: 'research_result',
   risk_agent: 'risk_result',
   simulation_agent: 'simulation_result',
   warning_agent: 'warning_result',
@@ -136,9 +146,9 @@ export interface TaskTypeMeta {
 }
 
 export const TASK_TYPE_META: readonly TaskTypeMeta[] = [
-  { value: 'full_analysis', label: '全流程分析', agents: ['data_agent', 'risk_agent', 'simulation_agent', 'warning_agent', 'feedback_agent'] },
+  { value: 'full_analysis', label: '全流程分析', agents: ['data_agent', 'research_agent', 'risk_agent', 'simulation_agent', 'warning_agent', 'feedback_agent'] },
   { value: 'data_only', label: '仅取数', agents: ['data_agent'] },
-  { value: 'risk_only', label: '取数 + 研判', agents: ['data_agent', 'risk_agent'] },
+  { value: 'risk_only', label: '取数 + 研判', agents: ['data_agent', 'research_agent', 'risk_agent', 'feedback_agent'] },
   { value: 'simulation_only', label: '仅仿真', agents: ['simulation_agent'] },
   { value: 'warning_only', label: '仅预警', agents: ['warning_agent'] },
   { value: 'feedback_only', label: '仅审计', agents: ['feedback_agent'] },

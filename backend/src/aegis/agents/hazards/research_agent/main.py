@@ -201,7 +201,7 @@ def _search_literature(task: str, hazard_key: str, region: str, intent: dict, us
         from aegis.agents.hazards.research_agent.literature import search_literature
 
         query = build_literature_query(task, hazard_key, region, intent, user_request)
-        return search_literature(query, limit=6, verify_limit=2)
+        return dict(search_literature(query, limit=6, verify_limit=2))
     except Exception as exc:  # 检索腿异常不得让研究腿崩掉，但要如实记不可用
         return {
             "enabled": True,
@@ -294,15 +294,22 @@ def run_research_agent(
 
     # ---------- 外部文献检索（阶段 19 / P5） ----------
     # 与研究区证据**分开**：文献一律 scope=reference_only，跨区域研究只能作参考。
-    literature = _search_literature(task, key, region, intent, str((intent or {}).get("user_request") or ""))
-    if not literature.get("available"):
-        gaps.append(f"外部文献检索未取得结果：{'；'.join(literature.get('notes') or []) or '不可用'}")
+    study = None
+    if intent.get("study_kind"):
+        from aegis.agents.hazards.research_agent.studies import analyze
 
-    # ---------- 缺口：没有文献检索能力 ----------
-    gaps.append("本项目没有文献检索能力（无文献库/检索接口）：学术依据仅来自内置知识库与已登记判据")
+        study = analyze(intent["study_kind"], key, region, data_result)
+        literature = {"enabled": False, "available": False, "records": [], "notes": ["本次仅使用本地研究资料。"]}
+    else:
+        literature = _search_literature(task, key, region, intent, str((intent or {}).get("user_request") or ""))
+    if not study and literature.get("enabled") is False:
+        gaps.append("当前运行环境没有文献检索能力，未启用外部检索。")
+    elif not study and not literature.get("available"):
+        gaps.append(f"外部文献检索未取得结果：{'；'.join(literature.get('notes') or []) or '不可用'}")
 
     status = "success" if (local_evidence["available"] or academic or criteria) else "partial"
     return {
+        **({"study": study} if study else {}),
         "status": status,
         "hazard_type": key,
         "region": region,

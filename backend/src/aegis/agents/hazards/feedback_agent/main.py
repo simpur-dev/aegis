@@ -59,6 +59,11 @@ def run_feedback_agent(
         external_feedback 可选；外部实际反馈记录（接口见 feedback_memory_tool）
         max_iterations    反思最大轮数（防无限循环），默认 2
     """
+    study = (research_result or {}).get("study")
+    if study and not risk_result and not warning_result and not simulation_result:
+        from aegis.agents.hazards.feedback_agent.study_audit import audit_study
+
+        return audit_study(data_result, study, hazard_type, event_id)
     agent = create_feedback_agent()
 
     initial_state: FeedbackAgentState = {

@@ -79,36 +79,40 @@ def data_plan_node(state: DataAgentState) -> dict[str, Any]:
     params = {}
     processing_plan = ""
     used_llm = False
-    try:
-        QueryParamModel = build_query_param_model(hazard_key)  # 菜单驱动的动态模型
-        structured_llm = get_llm().with_structured_output(QueryParamModel)
-        # 恒用基础模板：本图的重试回路是 validate→retrieve（**不回 plan**，见 graph.py），
-        # plan 节点只跑一次、retry_count 恒 0——"hazard.data_plan.retry" 不可达，且注册表
-        # 已把它移除（引用未注册模板是 KeyError 埋雷）。
-        messages, prompt_version = build_prompt(
-            "hazard.data_plan",
-            task=task,
-            hazard_type=hazard_key,
-            hazard_type_cn=req["hazard_type_cn"],
-            menu_str=json.dumps(menu, ensure_ascii=False, indent=1),
-            retry_count=retry_count,
-            error_message=state.get("error_message", ""),
-            missing_data=state.get("missing_data", []),
-        )
-        with llm_call_meta(task="hazard.data_plan", prompt_version=prompt_version, structured=True):
-            result = structured_llm.invoke(messages)
-        params = result.model_dump()
-        used_llm = True
-        processing_plan = (
-            f"目标: 获取{params.get('region', '西藏')}地区、最近{params.get('time_range', '24h')}、"
-            f"{req['hazard_type_cn']}观测数据（Mock）。"
-            "步骤: 获取 → 清洗 → 标准化 → 质量验证 → 输出。"
-        )
-    except Exception as e:
-        # 兜底：LLM 不可用时按菜单默认值组织参数，流程不崩
-        log.info(f"[DataPlan] LLM 解析失败，按菜单默认值兜底: {e}")
+    if (state.get("research_intent") or {}).get("study_kind"):
         params = {p["name"]: p["default"] for p in menu}
-        processing_plan = f"默认处理计划：获取{req['hazard_type_cn']}观测数据（Mock）→ 清洗 → 标准化 → 验证 → 输出"
+        processing_plan = "读取本地历史目录，按研究区筛选，清洗并核验来源。"
+    else:
+        try:
+            QueryParamModel = build_query_param_model(hazard_key)  # 菜单驱动的动态模型
+            structured_llm = get_llm().with_structured_output(QueryParamModel)
+            # 恒用基础模板：本图的重试回路是 validate→retrieve（**不回 plan**，见 graph.py），
+            # plan 节点只跑一次、retry_count 恒 0——"hazard.data_plan.retry" 不可达，且注册表
+            # 已把它移除（引用未注册模板是 KeyError 埋雷）。
+            messages, prompt_version = build_prompt(
+                "hazard.data_plan",
+                task=task,
+                hazard_type=hazard_key,
+                hazard_type_cn=req["hazard_type_cn"],
+                menu_str=json.dumps(menu, ensure_ascii=False, indent=1),
+                retry_count=retry_count,
+                error_message=state.get("error_message", ""),
+                missing_data=state.get("missing_data", []),
+            )
+            with llm_call_meta(task="hazard.data_plan", prompt_version=prompt_version, structured=True):
+                result = structured_llm.invoke(messages)
+            params = result.model_dump()
+            used_llm = True
+            processing_plan = (
+                f"目标: 获取{params.get('region', '西藏')}地区、最近{params.get('time_range', '24h')}、"
+                f"{req['hazard_type_cn']}观测数据（Mock）。"
+                "步骤: 获取 → 清洗 → 标准化 → 质量验证 → 输出。"
+            )
+        except Exception as e:
+            # 兜底：LLM 不可用时按菜单默认值组织参数，流程不崩
+            log.info(f"[DataPlan] LLM 解析失败，按菜单默认值兜底: {e}")
+            params = {p["name"]: p["default"] for p in menu}
+            processing_plan = f"默认处理计划：获取{req['hazard_type_cn']}观测数据（Mock）→ 清洗 → 标准化 → 验证 → 输出"
 
     # 重试轮次的计划文案
     if retry_count > 0:
@@ -130,7 +134,7 @@ def data_plan_node(state: DataAgentState) -> dict[str, Any]:
     if state_region:
         from aegis.agents.hazards.data_agent.tools.request_area import resolve_study_area
 
-        study_area = resolve_study_area(state_region)
+        study_area = resolve_study_area(state_region, allow_online=not (state.get("research_intent") or {}).get("study_kind"))
         params["study_area"] = study_area.as_dict()
 
     data_requirement = {

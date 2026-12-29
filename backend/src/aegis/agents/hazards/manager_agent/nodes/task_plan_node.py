@@ -17,18 +17,26 @@ from aegis.agents.hazards.manager_agent.state import (
     AGENT_RESULT_KEY,
     ERROR_MISSING_DEPENDENCY,
     TASK_INSUFFICIENT_DATA,
+    ManagerState,
 )
 
 log = logging.getLogger("aegis.agents.hazards.manager_agent.nodes.task_plan_node")
 
 
-def task_plan_node(state: dict) -> dict:
+def task_plan_node(state: ManagerState) -> dict:
     """生成执行计划并做计划期依赖校验。"""
     updates: dict = {"error_history": list(state.get("error_history") or [])}
 
     task_type = state.get("task_type", "full_analysis")
-    plan, rationale = planner.build_dynamic_plan(task_type, state)
-    missing = planner.check_plan_dependencies(task_type, state)
+    if state.get("study_kind") == "live":
+        return {
+            "task_status": TASK_INSUFFICIENT_DATA,
+            "plan_rationale": "现场实时数据未纳入本次研究，已跳过。",
+            "execution_plan": [],
+            "pending_agents": [],
+        }
+    plan, rationale = planner.build_dynamic_plan(task_type, dict(state))
+    missing = planner.check_plan_dependencies(task_type, dict(state))
 
     if missing:
         reasons = "；".join(m["reason"] for m in missing)

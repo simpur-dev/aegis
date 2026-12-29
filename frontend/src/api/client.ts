@@ -107,8 +107,8 @@ export function createApiClient(instance: AxiosInstance) {
         url: '/readyz',
       }),
 
-    telemetry: (query: TelemetryQuery = {}) =>
-      request<{ count: number; items: TelemetryReading[] }>({ url: '/api/v1/telemetry', params: query }),
+    telemetry: (query: TelemetryQuery = {}, signal?: AbortSignal) =>
+      request<{ count: number; items: TelemetryReading[] }>({ url: '/api/v1/telemetry', params: query, signal }),
 
     processingRounds: (signal?: AbortSignal) =>
       request<ProcessingList>({ url: '/api/v1/telemetry/processing', params: { limit: 120 }, signal }),

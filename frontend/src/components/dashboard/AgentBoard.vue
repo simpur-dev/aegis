@@ -18,7 +18,6 @@ const mockCount = computed(() => agents.value.filter((agent) => agent.version.st
 const stale = computed(() => failed.value || !props.online)
 const summary = computed(() => {
   if (!roster.value) return stale.value ? '暂不可用' : '读取中'
-  if (!Number.isInteger(roster.value.online)) return '暂不可用'
   return `${stale.value ? '上次在线' : '在线'} ${roster.value.online} / ${agents.value.length}`
 })
 const selectedId = ref<string | null>(null)
@@ -39,6 +38,12 @@ async function refreshRoster(): Promise<void> {
   try {
     const next = await api.agents(attempt.signal)
     if (attempt.signal.aborted) return
+    // 不让缺少在线数的响应覆盖上一次完整快照，或被当作“没有注册智能体”。
+    if (!Array.isArray(next?.items) || !Number.isInteger(next.online) ||
+        next.online < 0 || next.online > next.items.length) {
+      failed.value = true
+      return
+    }
     roster.value = next
     updatedAt.value = new Date().toISOString()
     failed.value = false

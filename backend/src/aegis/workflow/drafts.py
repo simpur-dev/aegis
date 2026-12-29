@@ -9,6 +9,7 @@ from aegis.workflow.errors import WorkflowAppError, WorkflowErrorCode
 from aegis.workflow.model import NodeDef
 from aegis.workflow.ports import (
     Clock,
+    DraftPersistencePort,
     DraftStorePort,
     IdFactory,
     SystemClock,
@@ -49,11 +50,13 @@ class DraftService:
         repository: WorkflowRepositoryPort,
         store: DraftStorePort | None = None,
         *,
+        persistence: DraftPersistencePort | None = None,
         locks: LineageLocks | None = None,
         clock: Clock | None = None,
         ids: IdFactory | None = None,
     ) -> None:
         self._repository = repository
+        self._persistence = persistence
         self._store = store if store is not None else InMemoryDraftStore()
         self._locks = locks if locks is not None else LineageLocks()
         self._clock = clock if clock is not None else SystemClock()
@@ -64,7 +67,16 @@ class DraftService:
         return self._locks
 
     def peek(self, lineage_id: str) -> WorkflowDraft | None:
+        """当前进程最后确认的快照。涉及修改或发布时必须用 read_current。"""
         return self._store.get(lineage_id)
+
+    async def read_current(self, lineage_id: str) -> WorkflowDraft | None:
+        if self._persistence is None:
+            return self.peek(lineage_id)
+        current = await self._persistence.load_draft(lineage_id)
+        if current is not None:
+            self._store.save(current)
+        return current
 
     async def create(self, name: str) -> WorkflowDraft:
         """新建空白草稿：分配 lineage，只带一个 Start 节点。
@@ -89,12 +101,12 @@ class DraftService:
                 document=document,
                 updated_at=self._clock.now_iso(),
             )
-            return self._store.save(draft)
+            return await self.commit(draft)
 
     async def get(self, lineage_id: str) -> WorkflowDraft | None:
         """读到草稿；没有草稿但 lineage 已有发布版本时，从最新版本投影出一份 revision=1 的草稿。"""
         async with self._locks.for_lineage(lineage_id):
-            existing = self._store.get(lineage_id)
+            existing = await self.read_current(lineage_id)
             if existing is not None:
                 return existing
             latest = self._repository.latest_by_lineage(lineage_id)
@@ -110,7 +122,15 @@ class DraftService:
                 document=document,
                 updated_at=self._clock.now_iso(),
             )
-            return self._store.save(draft)
+            try:
+                return await self.commit(draft)
+            except WorkflowAppError as exc:
+                # 两个进程首次打开同一已发布版本时，只有一个能插入初始草稿。
+                if exc.code == WorkflowErrorCode.REVISION_CONFLICT:
+                    existing = await self.read_current(lineage_id)
+                    if existing is not None:
+                        return existing
+                raise
 
     async def put(self, lineage_id: str, document: WorkflowDocument, *, base_revision: int) -> WorkflowDraft:
         async with self._locks.for_lineage(lineage_id):
@@ -119,7 +139,7 @@ class DraftService:
                     WorkflowErrorCode.VALIDATION_FAILED,
                     f"document.lineage_id 与路径不一致: {document.lineage_id} != {lineage_id}",
                 )
-            current = self._store.get(lineage_id)
+            current = await self.read_current(lineage_id)
             if current is None:
                 if base_revision != 0:
                     raise WorkflowAppError(
@@ -146,10 +166,12 @@ class DraftService:
                 document=document,
                 updated_at=self._clock.now_iso(),
             )
-            return self._store.save(draft)
+            return await self.commit(draft)
 
-    def commit(self, draft: WorkflowDraft) -> WorkflowDraft:
-        """发布/恢复/重命名在已持有 lineage 锁时直接落草稿，不再走 CAS。"""
+    async def commit(self, draft: WorkflowDraft) -> WorkflowDraft:
+        """进程内由调用方持锁，进程间由持久层校验 revision。"""
+        if self._persistence is not None:
+            await self._persistence.save_draft(draft)
         return self._store.save(draft)
 
 

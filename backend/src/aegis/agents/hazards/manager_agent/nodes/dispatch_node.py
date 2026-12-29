@@ -26,18 +26,19 @@ from aegis.agents.hazards.manager_agent.state import (
     AGENT_RESULT_KEY,
     ERROR_AGENT_EXECUTION,
     ERROR_AGENT_TIMEOUT,
+    ManagerState,
 )
 from aegis.errors import AegisError, ErrorCode
 
 log = logging.getLogger("aegis.agents.hazards.manager_agent.nodes.dispatch_node")
 
 
-def _attempt_no(state: dict, agent: str) -> int:
+def _attempt_no(state: ManagerState, agent: str) -> int:
     """该 Agent 迄今的调用次数（首跑=1，之后每次重试+1）。"""
     return sum(1 for c in (state.get("agent_call_log") or []) if c.get("agent") == agent) + 1
 
 
-def dispatch_node(state: dict) -> dict:
+def dispatch_node(state: ManagerState) -> dict:
     pending = list(state.get("pending_agents") or [])
     if not pending:
         # 队列空仍被调度到（防御式）：直接交给路由收尾
@@ -65,7 +66,7 @@ def dispatch_node(state: dict) -> dict:
         if bus is not None:
             output = dispatcher.dispatch_over_bus(
                 agent,
-                state,
+                dict(state),
                 bus,
                 trace_id=str(state.get("trace_id") or "") or "trc_0000000000000000",
             )
@@ -74,7 +75,7 @@ def dispatch_node(state: dict) -> dict:
             if isinstance(output, dict) and isinstance(output.get("native"), dict):
                 output = output["native"]
         else:
-            output = dispatcher.dispatch(agent, state)
+            output = dispatcher.dispatch(agent, dict(state))
     except Exception as e:
         elapsed = round(time.monotonic() - t0, 2)
         # 超时判据用平台错误分类（`LoopDispatchTimeout` 的 code=E_TIMEOUT），

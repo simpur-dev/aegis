@@ -44,7 +44,7 @@ const submitting = ref(false)
 
 const queueError = ref('')
 const loadedAt = ref('')
-const locked = computed(() => current.value?.status === 'published' || !!current.value?.published_at)
+const locked = computed(() => current.value?.archived || current.value?.status === 'published' || !!current.value?.published_at)
 const dirty = computed(() => !!current.value &&
   (!!note.value.trim() || (!locked.value && editableAdvice.value.some((value, i) => value !== current.value?.advice[i]?.text))))
 const restored = ref(false)
@@ -186,7 +186,7 @@ async function open(id: unknown): Promise<void> {
     if (request !== selection) return
     current.value = detail
     editableAdvice.value = (detail.advice ?? []).map((item) => item.text)
-    restoreDraft(detail)
+    if (!detail.archived) restoreDraft(detail)
     await nextTick()
     detailRef.value?.focus({ preventScroll: true })
     detailRef.value?.scrollIntoView?.({ block: 'start' })
@@ -202,7 +202,7 @@ watch(
 )
 
 async function submit(action: ReviewAction): Promise<void> {
-  if (!current.value || submitting.value || (locked.value && action !== 'revise')) return
+  if (!current.value || current.value.archived || submitting.value || (locked.value && action !== 'revise')) return
   const selected = current.value
   const request = selection
   if (action === 'modify' && editableAdvice.value.some((text) => !text.trim())) {
@@ -365,6 +365,7 @@ onBeforeUnmount(() => {
       >
       <RouterLink v-else :to="{ name: 'workflow', query: { mode: 'research' } }">← 打开智能体研究</RouterLink>
       <h2>{{ title(current) }} ｜ {{ statusLabel(current.status) }}</h2>
+      <p v-if="current.archived" class="review__hint" data-testid="review-archived">验收归档 · 仅供研究查阅，不参与审核和发布。</p>
       <span class="review__id">{{ current.review_id }}</span>
 
       <h3>风险研判结果</h3>
@@ -414,7 +415,7 @@ onBeforeUnmount(() => {
       </ul>
 
       <p v-if="current.revision_of" class="review__hint">修订自 <button type="button" @click="selectReview(current.revision_of)">{{ current.revision_of }}</button></p>
-      <h3>{{ locked ? '已发布建议' : '建议草稿（可修改后通过）' }}</h3>
+      <h3>{{ current.archived ? '原始建议草稿' : locked ? '已发布建议' : '建议草稿（可修改后通过）' }}</h3>
       <ol data-testid="review-advice">
         <li v-for="(_, index) in editableAdvice" :key="index">
           <textarea :readonly="locked || submitting" v-model="editableAdvice[index]" rows="2"></textarea>
@@ -424,9 +425,9 @@ onBeforeUnmount(() => {
       <p v-if="restored" class="review__hint" role="status">
         已恢复当前标签页的未提交意见。<button type="button" @click="discardDraft(current)">清除草稿</button>
       </p>
-      <p v-if="locked" class="review__hint" data-testid="review-published">已发布，原记录只读。修订将在独立草稿中进行，需重新审核。</p>
-      <h3 v-else>审核意见</h3>
-      <label class="review__field">
+      <p v-if="locked && !current.archived" class="review__hint" data-testid="review-published">已发布，原记录只读。修订将在独立草稿中进行，需重新审核。</p>
+      <h3 v-if="!locked">审核意见</h3>
+      <label v-if="!current.archived" class="review__field">
         <span>审核人</span>
         <input v-model="reviewer" maxlength="64" data-testid="review-reviewer" placeholder="姓名" />
       </label>
@@ -440,7 +441,7 @@ onBeforeUnmount(() => {
           placeholder="审核意见（必填建议写明理由）"
         ></textarea>
       </label>
-      <label v-if="needsKey" class="review__field">
+      <label v-if="needsKey && !current.archived" class="review__field">
         <span>审核席位个人令牌 · 本次提交后清空</span>
         <input v-model="personalKey" type="password" autocomplete="off" />
       </label>
@@ -448,7 +449,7 @@ onBeforeUnmount(() => {
         {{ error }}
         <button type="button" @click="reloadItem(current.review_id)">重新读取审核单</button>
       </div>
-      <div class="review__actions">
+      <div v-if="!current.archived" class="review__actions">
         <button
           v-for="action in (locked ? ['revise'] : ['approve', 'modify', 'reject', 'request_more_evidence', 'publish']) as ReviewAction[]"
           :key="action"

@@ -49,7 +49,7 @@ class PublishingService:
 
     async def publish(self, lineage_id: str, *, base_revision: int) -> WorkflowDef:
         async with self._locks.for_lineage(lineage_id):
-            draft = self._drafts.peek(lineage_id)
+            draft = await self._drafts.read_current(lineage_id)
             if draft is None:
                 raise WorkflowAppError(WorkflowErrorCode.NOT_FOUND, f"草稿不存在: {lineage_id}")
             if draft.revision != base_revision:
@@ -106,7 +106,7 @@ class PublishingService:
             except UnknownWorkflow as exc:
                 raise WorkflowAppError(WorkflowErrorCode.NOT_FOUND, str(exc)) from exc
 
-            self._drafts.commit(
+            await self._drafts.commit(
                 WorkflowDraft(
                     lineage_id=lineage_id,
                     base_workflow_id=stored.workflow_id,
@@ -125,7 +125,7 @@ class PublishingService:
             document = self._repository.document_of(workflow_id)
             if document is None:
                 raise WorkflowAppError(WorkflowErrorCode.NOT_FOUND, f"版本文档不存在: {workflow_id}")
-            current = self._drafts.peek(lineage_id)
+            current = await self._drafts.read_current(lineage_id)
             draft = WorkflowDraft(
                 lineage_id=lineage_id,
                 base_workflow_id=workflow_id,
@@ -133,17 +133,17 @@ class PublishingService:
                 document=document,
                 updated_at=self._clock.now_iso(),
             )
-            return self._drafts.commit(draft)
+            return await self._drafts.commit(draft)
 
     async def rename(self, lineage_id: str, name: str) -> tuple[WorkflowDef, WorkflowDraft | None]:
         async with self._locks.for_lineage(lineage_id):
+            current = await self._drafts.read_current(lineage_id)
             try:
                 definition = await self._repository.rename_lineage(lineage_id, name)
             except DuplicateWorkflowName as exc:
                 raise WorkflowAppError(WorkflowErrorCode.NAME_CONFLICT, str(exc)) from exc
             except UnknownWorkflow as exc:
                 raise WorkflowAppError(WorkflowErrorCode.NOT_FOUND, str(exc)) from exc
-            current = self._drafts.peek(lineage_id)
             if current is None or current.document.name == name:
                 return definition, current
             draft = WorkflowDraft(
@@ -153,7 +153,7 @@ class PublishingService:
                 document=current.document.model_copy(update={"name": name}),
                 updated_at=self._clock.now_iso(),
             )
-            return definition, self._drafts.commit(draft)
+            return definition, await self._drafts.commit(draft)
 
     def list_versions(self, lineage_id: str) -> list[dict[str, Any]]:
         versions = self._repository.versions_of(lineage_id)

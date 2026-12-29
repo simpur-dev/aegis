@@ -237,7 +237,7 @@ jobs:
           trap 'kill "$api_pid" 2>/dev/null || true' EXIT
           curl -fsS --retry 30 --retry-connrefused --retry-delay 1 "$AEGIS_API_TARGET/healthz"
           kill -0 "$api_pid"
-          npx playwright test e2e/map-visual.spec.ts e2e/receipt-review.spec.ts e2e/navigation-motion.spec.ts
+          npx playwright test e2e/map-visual.spec.ts e2e/receipt-review.spec.ts e2e/navigation-motion.spec.ts e2e/layout-contracts.spec.ts
       - name: 失败时留现场
         if: failure()
         uses: actions/upload-artifact@v4

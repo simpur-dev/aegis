@@ -971,16 +971,16 @@ describe('DefinitionInspector 打开前的未保存确认', () => {
     context.document.addNode(createNodeDef('data_fetch', 'fetch_1'))
     context.catalog.definitions = [savedRow()]
     const opened = vi.spyOn(context.document, 'openLineage').mockResolvedValue(true)
-    let onOk: (() => void) | undefined
-    const confirm = vi.spyOn(Modal, 'confirm').mockImplementation((options) => {
-      onOk = (options as { onOk?: () => void }).onOk
-      return { destroy: vi.fn(), update: vi.fn() }
-    })
+    const confirm = vi.spyOn(Modal, 'confirm').mockReturnValue({ destroy: vi.fn(), update: vi.fn() })
     const wrapper = mount(DefinitionInspector, { global: withEditor(context) })
     await wrapper.find('[data-testid^="open-"]').trigger('click')
     expect(opened).not.toHaveBeenCalled()
-    expect(onOk, '确认框必须带"继续"这个动作').toBeTypeOf('function')
-    onOk?.()
+    const footer = confirm.mock.calls[0]?.[0].footer
+    if (typeof footer !== 'function') throw new Error('缺少保存、放弃或取消操作')
+    const buttons = mount({ render: footer })
+    const discard = buttons.findAll('button').find(button => button.text() === '放弃更改')
+    expect(discard).toBeDefined()
+    await discard?.trigger('click')
     expect(opened).toHaveBeenCalledWith('wf_lineage00001')
     confirm.mockRestore()
   })

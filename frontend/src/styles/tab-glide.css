@@ -40,7 +40,7 @@
       scale var(--aeg-motion-slow) cubic-bezier(.2,.82,.35,1.4);
   }
   [data-glide] > li > button:enabled:active,
-  [data-glide]:not(.mobile-nav, .topnav) > :is(a, button:enabled, .ant-radio-button-wrapper):active {
+  [data-glide]:not(.mobile-nav__group, .topnav) > :is(a, button:enabled, .ant-radio-button-wrapper):active {
     scale: .965;
     transition-duration: var(--aeg-motion-fast);
   }

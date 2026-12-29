@@ -98,7 +98,7 @@ export interface OverviewScopeQuery {
   warning_id?: string
 }
 
-type OverviewWire = Pick<OverviewSnapshot, 'scope' | 'generated_at' | 'risk'> & {
+export type OverviewWire = Pick<OverviewSnapshot, 'scope' | 'generated_at' | 'risk'> & {
   inbox: OverviewSection<Pick<OverviewSnapshot, 'alerts' | 'workflows'>> | null
   monitoring: OverviewSnapshot['monitor']
   map: OverviewSection<{

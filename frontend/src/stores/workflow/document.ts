@@ -16,6 +16,7 @@ import {
   type WorkflowVersionSummary,
 } from '@/api/workflow/contract'
 import { workflowApi } from '@/api/workflow'
+import { useRecentDrafts } from '@/composables/workflow/useRecentDrafts'
 import {
   edgeId,
   layerPositions,
@@ -60,7 +61,7 @@ import {
   type WorkflowHistoryState,
 } from '@/utils/graph/history'
 
-import { describeFailure, isAbortError, nowIso } from './shared'
+import { describeFailure, isAbortError, isWorkflowUnavailable, nowIso, readIssue, type ReadIssue } from './shared'
 
 const AUTOSAVE_DELAY_MS = 800
 const RETRY_DELAYS_MS = [1_000, 2_000, 4_000]
@@ -128,6 +129,7 @@ function sleep(ms: number): Promise<void> {
 
 export function createDocumentStore(gateway: WorkflowGateway = workflowApi) {
   return defineStore('workflow.document', () => {
+    const { recentDrafts, rememberDraft, forgetDraft } = useRecentDrafts()
     const initialDocument = blankDocument(DEFAULT_NAME)
     const document = ref<WorkflowDocument | null>(initialDocument)
     /** 每换一份文档加一；编辑只替换文档内容，不加这个数——画布据此决定要不要收拢视野。 */
@@ -137,6 +139,7 @@ export function createDocumentStore(gateway: WorkflowGateway = workflowApi) {
     const versions = ref<WorkflowVersionSummary[]>([])
     const saveState = ref<SaveState>({ kind: 'clean', savedAt: nowIso() })
     const error = ref<string | null>(null)
+    const loadIssue = ref<ReadIssue | null>(null)
     const loading = ref(false)
     const autoSaveEnabled = ref(true)
     const draftStash = ref<DraftStash | null>(null)
@@ -225,6 +228,12 @@ export function createDocumentStore(gateway: WorkflowGateway = workflowApi) {
       () => {
         if (suppressWatch) return
         if (document.value === null) return
+        // 改动当前画布后，不再让先前未打开的链接接管文档。
+        if (loadIssue.value) {
+          if (error.value === loadIssue.value.message) error.value = null
+          loadIssue.value = null
+        }
+        if (saveState.value.kind === 'error' && saveState.value.retryable) error.value = null
         if (!suppressHistory && !skipNextHistory) {
           const label = pendingHistoryLabel ?? HISTORY_LABELS.updateNode
           historyState.value =
@@ -256,6 +265,7 @@ export function createDocumentStore(gateway: WorkflowGateway = workflowApi) {
     }
 
     function applyDocument(next: WorkflowDocument): void {
+      loadIssue.value = null
       suppressWatch = true
       suppressHistory = false
       skipNextHistory = false
@@ -268,6 +278,7 @@ export function createDocumentStore(gateway: WorkflowGateway = workflowApi) {
     }
 
     function applyServerDraft(draft: WorkflowDraft, keepHistory = false): void {
+      rememberDraft(draft)
       const laidOut = ensureDocumentLayout(draft.document)
       revision.value = draft.revision
       baseWorkflowId.value = draft.base_workflow_id
@@ -659,12 +670,14 @@ export function createDocumentStore(gateway: WorkflowGateway = workflowApi) {
       abortInFlight()
       loading.value = true
       error.value = null
+      loadIssue.value = null
       try {
         await action(isCurrent)
         return isCurrent()
       } catch (caught) {
         if (!isCurrent()) return false
-        error.value = `${label}：${describeFailure(caught)}`
+        loadIssue.value = readIssue(label, caught)
+        error.value = loadIssue.value.message
         if (canAutosave.value && isDirty.value && saveState.value.kind !== 'conflict') void debouncedSave()
         return false
       } finally {
@@ -824,6 +837,7 @@ export function createDocumentStore(gateway: WorkflowGateway = workflowApi) {
       const loadAtStart = loadToken
       const controller = new AbortController()
       inFlightController = controller
+      if (saveState.value.kind === 'error') error.value = null
       saveState.value = { kind: 'saving', startedAt: nowIso() }
       const isCurrent = () => token === saveToken && loadAtStart === loadToken && !controller.signal.aborted
 
@@ -845,6 +859,7 @@ export function createDocumentStore(gateway: WorkflowGateway = workflowApi) {
         revision.value = draft.revision
         baseWorkflowId.value = draft.base_workflow_id
         error.value = null
+        rememberDraft(draft)
         baseline.value = sentCanonical
         if (!isDirty.value) {
           saveState.value = { kind: 'clean', savedAt: draft.updated_at }
@@ -868,7 +883,7 @@ export function createDocumentStore(gateway: WorkflowGateway = workflowApi) {
           return false
         }
         const code: WorkflowErrorCode = caught instanceof WorkflowError ? caught.code : 'internal'
-        saveState.value = { kind: 'error', code, retryable: code === 'network_error' }
+        saveState.value = { kind: 'error', code, retryable: isWorkflowUnavailable(caught) }
         error.value = `草稿保存失败：${describeFailure(caught)}`
         return false
       } finally {
@@ -1014,6 +1029,8 @@ export function createDocumentStore(gateway: WorkflowGateway = workflowApi) {
     return {
       document,
       documentEpoch,
+      recentDrafts,
+      forgetDraft,
       definition,
       lineageId,
       revision,
@@ -1021,6 +1038,7 @@ export function createDocumentStore(gateway: WorkflowGateway = workflowApi) {
       versions,
       saveState,
       statusText,
+      loadIssue,
       error,
       loading,
       isDirty,

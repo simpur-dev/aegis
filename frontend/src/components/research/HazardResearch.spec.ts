@@ -130,7 +130,13 @@ const passthrough = (name: string) => ({
   template: '<div><slot /></div>',
 })
 
+vi.mock('@/api/hazardsRuns', async importOriginal => ({
+  ...await importOriginal<typeof import('@/api/hazardsRuns')>(),
+  listHazardRuns: vi.fn(async () => ({ runs: [] })),
+}))
+
 const STUBS = {
+  RouterLink: passthrough('RouterLink'),
   'a-button': {
     name: 'a-button',
     template: '<button v-bind="$attrs" @click="$emit(\'click\', $event)"><slot /></button>',
@@ -147,6 +153,8 @@ const STUBS = {
 
 async function renderWithReport() {
   const wrapper = mount(HazardResearch, { global: { stubs: STUBS }, attachTo: document.body })
+  // These fixtures exercise the original full-workflow cards, not a scoped offline study.
+  await wrapper.get('[aria-label="研究目标"] button').trigger('click')
   await wrapper.find('[data-testid="research-run"]').trigger('click')
   await new Promise((resolve) => setTimeout(resolve, 0))
   await wrapper.vm.$nextTick()

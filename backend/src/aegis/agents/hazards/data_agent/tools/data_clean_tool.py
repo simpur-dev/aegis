@@ -13,6 +13,20 @@
   提供给：data_clean_node.py
 """
 
+from typing import TypedDict
+
+
+class MissingFields(TypedDict):
+    event_id: str | None
+    missing_fields: list[str]
+
+
+class CleaningReport(TypedDict):
+    total_input: int
+    duplicates_removed: int
+    null_fields_found: list[MissingFields]
+    total_output: int
+
 
 def data_clean_tool(raw_data: dict, required_fields: list) -> dict:
     """清洗原始观测数据（灾种无关）。
@@ -27,7 +41,7 @@ def data_clean_tool(raw_data: dict, required_fields: list) -> dict:
     """
     events = raw_data.get("events", [])
     cleaned_events = []
-    cleaning_report = {
+    cleaning_report: CleaningReport = {
         "total_input": len(events),
         "duplicates_removed": 0,
         "null_fields_found": [],

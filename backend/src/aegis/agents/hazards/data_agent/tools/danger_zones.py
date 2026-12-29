@@ -431,9 +431,10 @@ def _build_landslide(region: str, events: list[dict], sub, slopes, aspects, envi
     curvature = _curvature_array(sub)
     qualifies = bytearray(sub.width * sub.height)
     for i, value in enumerate(sub.values):
-        if not sub.valid(value) or slopes[i] is None or curvature[i] is None:
+        slope, bend = slopes[i], curvature[i]
+        if not sub.valid(value) or slope is None or bend is None:
             continue
-        if slopes[i] >= 25 and curvature[i] >= 0:
+        if slope >= 25 and bend >= 0:
             qualifies[i] = 1
     comps = _components(sub, qualifies, min_cells=40)[:3]
     for index, cells in enumerate(comps, start=1):

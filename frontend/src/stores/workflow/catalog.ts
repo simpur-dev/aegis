@@ -11,7 +11,7 @@ import type { DefinitionSummary, NodeTypeEntry, WorkflowGateway } from '@/api/wo
 import { workflowApi } from '@/api/workflow'
 import { NODE_SPECS, PANEL_NODE_TYPES, nodeSpec, type NodeType } from '@/utils/graph'
 
-import { describeFailure, nowIso } from './shared'
+import { describeFailure, nowIso, readIssue, type ReadIssue } from './shared'
 
 /** 与 document 的 15 秒自查同口径：定义列表不是实时流，但也不该是一张开页快照。 */
 const CATALOG_POLL_INTERVAL_MS = 15_000
@@ -39,8 +39,11 @@ export function createCatalogStore(gateway: WorkflowGateway = workflowApi) {
     const definitionsUpdatedAt = ref<string | null>(null)
     const nodeTypesUpdatedAt = ref<string | null>(null)
     const nodeTypesLoading = ref(false)
-    const nodeTypesError = ref<string | null>(null)
-    const error = ref<string | null>(null)
+    const nodeTypesIssue = ref<ReadIssue | null>(null)
+    const nodeTypesError = computed(() => nodeTypesIssue.value?.message ?? null)
+    const definitionsIssue = ref<ReadIssue | null>(null)
+    const actionError = ref<string | null>(null)
+    const error = computed(() => actionError.value ?? definitionsIssue.value?.message ?? null)
     const loading = ref(false)
     let definitionToken = 0
     let pollTimer: ReturnType<typeof setInterval> | null = null
@@ -86,14 +89,15 @@ export function createCatalogStore(gateway: WorkflowGateway = workflowApi) {
      * 返回值给引导流程决定要不要提示，错误留在 `nodeTypesError` 供横幅与重试使用。
      */
     async function loadNodeTypes(): Promise<boolean> {
+      if (nodeTypesLoading.value) return false
       nodeTypesLoading.value = true
-      nodeTypesError.value = null
       try {
         nodeTypes.value = (await gateway.nodeTypes()).items
         nodeTypesUpdatedAt.value = nowIso()
+        nodeTypesIssue.value = null
         return true
       } catch (caught) {
-        nodeTypesError.value = `节点目录没加载：${describeFailure(caught)}`
+        nodeTypesIssue.value = readIssue('节点目录没加载', caught)
         return false
       } finally {
         nodeTypesLoading.value = false
@@ -103,31 +107,34 @@ export function createCatalogStore(gateway: WorkflowGateway = workflowApi) {
     /** 重试与首次加载同一条路径：失败态只有一份，不会出现"重试成功了但错误还在"。 */
     const retryNodeTypes = loadNodeTypes
 
-    async function loadDefinitions(): Promise<void> {
+    async function loadDefinitions(failureLabel?: string): Promise<void> {
       const token = ++definitionToken
-      const next = (await gateway.definitions()).items
-      // 自查与保存/归档后的对账会撞在一起：后发的那一趟赢，旧快照不许把列表往回带。
-      if (token !== definitionToken) return
-      definitions.value = next
-      definitionsUpdatedAt.value = nowIso()
+      try {
+        const next = (await gateway.definitions()).items
+        if (token !== definitionToken) return
+        definitions.value = next
+        definitionsUpdatedAt.value = nowIso()
+        definitionsIssue.value = null
+      } catch (caught) {
+        // 旧请求的错误也不能覆盖新列表。后台读取与归档操作各自报告失败。
+        if (token !== definitionToken) return
+        if (!failureLabel) throw caught
+        definitionsIssue.value = readIssue(failureLabel, caught)
+      }
     }
 
-    async function syncDefinitionsQuietly(failureLabel = '定义列表没刷新'): Promise<void> {
-      try {
-        await loadDefinitions()
-      } catch (caught) {
-        error.value = `${failureLabel}：${describeFailure(caught)}`
-      }
+    function syncDefinitionsQuietly(failureLabel = '定义列表没刷新'): Promise<void> {
+      return loadDefinitions(failureLabel)
     }
 
     async function runCatalog(action: () => Promise<void>, label: string): Promise<boolean> {
       loading.value = true
-      error.value = null
+      actionError.value = null
       try {
         await action()
         return true
       } catch (caught) {
-        error.value = `${label}：${describeFailure(caught)}`
+        actionError.value = `${label}：${describeFailure(caught)}`
         return false
       } finally {
         loading.value = false
@@ -137,14 +144,14 @@ export function createCatalogStore(gateway: WorkflowGateway = workflowApi) {
     async function archiveDefinition(workflowId: string): Promise<boolean> {
       return runCatalog(async () => {
         await gateway.archiveDefinition(workflowId)
-        await loadDefinitions()
+        await syncDefinitionsQuietly()
       }, '归档定义失败')
     }
 
     async function restoreDefinition(workflowId: string): Promise<boolean> {
       return runCatalog(async () => {
         await gateway.restoreDefinition(workflowId)
-        await loadDefinitions()
+        await syncDefinitionsQuietly()
       }, '取消归档失败')
     }
 
@@ -153,6 +160,7 @@ export function createCatalogStore(gateway: WorkflowGateway = workflowApi) {
       pollTimer = setInterval(() => {
         if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return
         void syncDefinitionsQuietly()
+        if (nodeTypesIssue.value?.unavailable) void loadNodeTypes()
       }, CATALOG_POLL_INTERVAL_MS)
     }
 
@@ -168,6 +176,9 @@ export function createCatalogStore(gateway: WorkflowGateway = workflowApi) {
       nodeTypesUpdatedAt,
       nodeTypesLoading,
       nodeTypesError,
+      nodeTypesIssue,
+      definitionsIssue,
+      actionError,
       error,
       loading,
       descriptionByType,

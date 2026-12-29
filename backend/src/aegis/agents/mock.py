@@ -354,8 +354,39 @@ class MockAgent:
         }
 
     def _hazard_workflow(self, request: AgentMessage) -> dict[str, Any]:
-        """灾种闭环：替身把五步都标成已提供，产出空报告。"""
+        """Keep the legacy stub contract, but never claim a verified offline study ran."""
+        from aegis.agents.hazards.study_kind import STUDIES, classify_study
+
         payload = request.payload or {}
+        kind = classify_study(str(payload.get("user_request") or ""), str(payload.get("study_kind") or "auto"))
+        if kind in STUDIES and (payload.get("task_type") or "full_analysis") == "full_analysis":
+            from aegis.agents.hazards.manager_agent.report_document import build_report_document
+            from aegis.agents.hazards.research_agent.studies import empty_study
+
+            hazard = str(payload.get("hazard_type") or "")
+            region = str(payload.get("region") or "")
+            reason = "当前为模拟智能体，未读取研究数据。请启用 AEGIS_AGENT_RUNTIME=real 并重启后端。"
+            study = empty_study(kind, hazard, region, reason)
+            status = "insufficient_data" if kind == "live" else "failed"
+            report = {
+                "mock_only": True,
+                "study": study,
+                "task_status": status,
+                "summary_text": study["summary"],
+                "assessment_outcome": {"label": study["label"], "has_level": False, "reason": study["summary"]},
+            }
+            report["report_document"] = build_report_document({}, report)
+            return {
+                "event_id": str(payload.get("event_id") or ""),
+                "hazard_type": hazard,
+                "region": region,
+                "task_status": status,
+                "agent_status": {},
+                "final_report": report,
+                "human_review_required": False,
+                "error_message": study["summary"],
+                "error_history": [],
+            }
         return {
             "event_id": str(payload.get("event_id") or ""),
             "hazard_type": str(payload.get("hazard_type") or ""),

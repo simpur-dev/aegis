@@ -27,6 +27,7 @@ from pydantic import BaseModel, Field
 from aegis.agents.core.meta import llm_call_meta
 from aegis.agents.core.prompts import build_prompt
 from aegis.agents.hazards.simulation_agent.llm_setup import get_simulation_llm
+from aegis.agents.hazards.simulation_agent.state import SimulationAgentState
 from aegis.agents.hazards.simulation_agent.tools.completeness_check_tool import check_results_completeness_tool
 from aegis.agents.hazards.simulation_agent.tools.hazard_model_router import get_model_requirements
 from aegis.agents.hazards.simulation_agent.tools.scenario_comparison_tool import compare_scenarios_tool
@@ -94,7 +95,7 @@ def _fallback_findings(comp: dict) -> list[dict]:
     return findings
 
 
-def results_analysis_node(state: dict) -> dict:
+def results_analysis_node(state: SimulationAgentState) -> dict:
     """结果分析节点。"""
     results = state.get("simulation_results", []) or []
     hazard = state.get("hazard_type", "") or ""

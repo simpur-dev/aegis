@@ -20,6 +20,7 @@ import { message, Modal, Button as AButton } from 'ant-design-vue'
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 
+import { formatOperatingTime } from '@/utils/clock'
 import HazardResearch from '@/components/research/HazardResearch.vue'
 import DefinitionInspector from '@/components/workflow/DefinitionInspector.vue'
 import NodeInspector from '@/components/workflow/NodeInspector.vue'
@@ -32,7 +33,7 @@ import NodeLocator from '@/components/workflow/editor/NodeLocator.vue'
 import NodePanel from '@/components/workflow/editor/NodePanel.vue'
 import { type ContextMenuItem, type LocatorNode } from '@/components/workflow/editor/menus'
 import ShortcutHelp from '@/components/workflow/editor/ShortcutHelp.vue'
-import { confirmDiscardUnsaved, installUnsavedGuard } from '@/components/workflow/confirmDiscard'
+import { beforeDraftChange, confirmDiscardUnsaved, installUnsavedGuard } from '@/components/workflow/confirmDiscard'
 import { provideEditorContext } from '@/components/workflow/editor/context'
 import { provideBlockInsertion, type InsertionRequest } from '@/components/workflow/editor/insertion'
 import { createNodeDef } from '@/components/workflow/registry'
@@ -83,12 +84,12 @@ watch([editorLink, () => route.query.mode], ([hasEditorLink, mode]) => {
   else if (mode === 'research') researchMode.value = true
 })
 
-function resetResearchEntry(): void {
+async function resetResearchEntry(): Promise<void> {
   if (route.query.mode !== 'research') return
   const query = { ...route.query }
   for (const key of ['run', 'region_code', 'hazard', 'from']) delete query[key]
   if (!researchMode.value) delete query.mode
-  void router.replace({ query })
+  await router.replace({ query })
 }
 
 function readResearchMode(): boolean {
@@ -99,14 +100,15 @@ function readResearchMode(): boolean {
   }
 }
 
-function setResearchMode(value: boolean): void {
+async function setResearchMode(value: boolean): Promise<void> {
   researchMode.value = value
   if (value && editorLink.value) {
     const query = { ...route.query, mode: 'research' } as typeof route.query
     for (const key of ['instance', 'workflow', 'lineage']) delete query[key]
     void router.replace({ query })
   } else if (!value) {
-    resetResearchEntry()
+    await resetResearchEntry()
+    if (urlReady) syncUrl()
   }
   try {
     localStorage.setItem(RESEARCH_MODE_STORAGE_KEY, String(value))
@@ -115,19 +117,41 @@ function setResearchMode(value: boolean): void {
   }
 }
 
+let discardOnLeave = false
 onBeforeRouteLeave(() => {
+  discardOnLeave = false
   if (!documentStore.hasUnsavedChanges) return true
   return new Promise<boolean>((resolve) => {
-    confirmDiscardUnsaved(
-      '离开流程编排',
-      () => resolve(true),
-      () => resolve(false),
-    )
+    beforeDraftChange(documentStore, '离开流程编排', discarded => {
+      discardOnLeave = discarded
+      resolve(true)
+    }, () => resolve(false))
   })
 })
 
+const lastDraft = computed(() =>
+  !editorLink.value && !documentStore.isDirty && !documentStore.lineageId && view.value.nodes.length === 0
+    ? documentStore.recentDrafts[0] : undefined,
+)
+
+async function resumeFromResearch(): Promise<void> {
+  const id = lastDraft.value?.id
+  if (!id || documentStore.loading) return
+  await setResearchMode(false)
+  if (!researchMode.value && lastDraft.value?.id === id) resumeDraft(id)
+}
+
+function resumeDraft(id: string): void {
+  if (documentStore.loading) return
+  beforeDraftChange(documentStore, '打开草稿', async () => {
+    if (!await documentStore.openLineage(id)) return
+    run.leaveInstance({ kind: 'draft' })
+    closePanel()
+  })
+}
+
 const canvasRef = ref<HTMLElement | null>(null)
-const compactEditor = useMediaQuery('(max-width: 560px)')
+const compactEditor = useMediaQuery('(max-width: 720px)')
 
 const {
   view,
@@ -161,6 +185,7 @@ const {
   zoomInStep,
   zoomOutStep,
   focusNodeById,
+  keepNodeVisible,
 } = useWorkflowCanvas(context, {
   canvasRef,
   notify: (text, tone) => {
@@ -400,6 +425,21 @@ watch(
   { flush: 'post' },
 )
 
+watch(
+  [panelOpen, panelTab, () => editor.selectedNodeId, compactEditor],
+  ([open, tab, nodeId, compact], _, onCleanup) => {
+    if (run.systemChain || researchMode.value) return
+    if (!open || compact) {
+      keepNodeVisible(null)
+      return
+    }
+    if (tab !== 'node' || !nodeId) return
+    const frame = requestAnimationFrame(() => keepNodeVisible(nodeId))
+    onCleanup(() => cancelAnimationFrame(frame))
+  },
+  { flush: 'post' },
+)
+
 function readPanelTab(): PanelTab {
   try {
     const saved = localStorage.getItem(PANEL_STORAGE_KEY)
@@ -451,24 +491,35 @@ function selectPanel(tab: PanelTab): void {
  * 开页失败一律走页面横幅，不再弹 toast：toast 浮在同一个顶部居中位置，会把
  * 带"重试"的目录横幅整个盖住（真机实测：两句话叠成一团，按钮点不到）。
  */
+const pendingPath = ref<string | null>(null)
+const pendingOpen = computed(() =>
+  pendingPath.value === route.fullPath && !documentStore.hasUnsavedChanges && documentStore.loadIssue?.unavailable
+    ? documentStore.loadIssue : null,
+)
+
+async function openLinkedDocument(): Promise<void> {
+  const path = route.fullPath
+  const { lineage, workflow, instance } = readWorkflowDeepLink(route.query)
+  pendingPath.value = null
+  if (lineage) {
+    if (await documentStore.openLineage(lineage)) editor.setMode({ kind: 'draft' })
+  } else if (workflow) {
+    if (await documentStore.openVersion(workflow)) editor.setMode({ kind: 'version', workflowId: workflow })
+  }
+  if (!instance && (lineage || workflow) && documentStore.loadIssue?.unavailable) pendingPath.value = path
+}
+
 async function bootstrap(): Promise<void> {
   const deepLink = readWorkflowDeepLink(route.query)
 
-  const loads = Promise.allSettled([
+  const loads = Promise.all([
     catalog.loadNodeTypes(),
     catalog.syncDefinitionsQuietly('定义列表没加载'),
-    run.loadInstances(),
+    run.syncInstancesQuietly(),
   ])
-  if (deepLink.lineage !== '') {
-    if (await documentStore.openLineage(deepLink.lineage)) editor.setMode({ kind: 'draft' })
-  } else if (deepLink.workflow !== '') {
-    if (await documentStore.openVersion(deepLink.workflow)) {
-      editor.setMode({ kind: 'version', workflowId: deepLink.workflow })
-    }
-  }
+  await openLinkedDocument()
   if (deepLink.instance !== '') await run.focusInstance(deepLink.instance)
-  const [, , instances] = await loads
-  if (instances.status === 'rejected') console.warn('实例目录没加载', instances.reason)
+  await loads
 
   urlReady = true
   syncUrl()
@@ -487,7 +538,7 @@ function currentUrlState(): WorkflowUrlState {
 let urlReady = false
 
 function syncUrl(): void {
-  if (route.name !== 'workflow' || researchMode.value) return
+  if (route.name !== 'workflow' || researchMode.value || pendingOpen.value) return
   const next = nextWorkflowQuery(route.query, desiredWorkflowQuery(currentUrlState()))
   if (!next.changed) return
   void router.replace({ query: next.query })
@@ -507,7 +558,7 @@ async function saveDraft(): Promise<void> {
   if (!documentStore.canEdit || !documentStore.isDirty) return
   if (await documentStore.flush()) {
     if (!documentStore.isDirty) message.success('草稿已保存')
-  } else {
+  } else if (!saveUnavailable.value) {
     message.error(documentStore.error ?? documentStore.validationErrors[0] ?? '当前草稿无法保存，请检查流程名称')
   }
 }
@@ -531,8 +582,7 @@ function createDraft(): void {
     message.success('已新建空白画布')
   }
   // 有未保存改动时先确认：一按就清空、只弹一句 toast 的话，重画的成本全在值班员身上
-  if (documentStore.hasUnsavedChanges) confirmDiscardUnsaved('新建画布', proceed)
-  else proceed()
+  beforeDraftChange(documentStore, '新建画布', proceed)
 }
 
 function reloadServerDraft(): void {
@@ -563,7 +613,12 @@ let detachUnsavedGuard: (() => void) | null = null
 
 /** 顶部胶囊只回答“存没存上”；完整句子（保存时刻、失败原因）在 title 里。 */
 const saveIndicator = computed(() => {
+  if (pendingOpen.value) return { tone: 'warn' as const, text: '未加载', title: '关联内容尚未加载，恢复连接后可重试' }
+  if (documentStore.loading && !documentStore.lineageId)
+    return { tone: 'idle' as const, text: '读取中…', title: '正在读取工作流' }
   const state = documentStore.saveState
+  if (state.kind === 'clean' && !documentStore.lineageId)
+    return { tone: 'idle' as const, text: '新草稿', title: '添加节点后将自动保存' }
   if (state.kind === 'clean') return { tone: 'ok' as const, text: '已保存', title: documentStore.statusText }
   if (state.kind === 'dirty') return { tone: 'warn' as const, text: '未保存', title: documentStore.statusText }
   if (state.kind === 'saving') return { tone: 'idle' as const, text: '保存中…', title: documentStore.statusText }
@@ -576,20 +631,52 @@ const waitingTickets = computed(() => [...run.instances].reverse().filter((row) 
 
 const conflict = computed(() => (documentStore.saveState.kind === 'conflict' ? documentStore.saveState : null))
 
-/** 三处错误各自负责自己的请求；页面按出现顺序合成一条，不吞掉任何一处。 */
-const surfaceErrors = computed<string[]>(() => {
-  const rows = [documentStore.error, editor.error, catalog.error]
-  return [...new Set(rows.filter((row): row is string => row !== null && row !== ''))]
+// 重连只补读失败的请求。保存失败由用户主动重试，不在联网事件里提交。
+const retrying = ref(false)
+const saveUnavailable = computed(() => {
+  const state = documentStore.saveState
+  return state.kind === 'error' && state.retryable && documentStore.isDirty
+})
+const reads = computed(() => [
+  { label: route.query.lineage ? '关联草稿' : '关联版本', issue: pendingOpen.value, retry: openLinkedDocument },
+  { label: '节点目录', issue: catalog.nodeTypesIssue, retry: () => catalog.retryNodeTypes() },
+  { label: '定义列表', issue: catalog.definitionsIssue, retry: () => catalog.syncDefinitionsQuietly() },
+  { label: '实例列表', issue: run.instancesIssue, retry: () => run.syncInstancesQuietly() },
+].filter(row => row.issue))
+const unavailable = computed(() => reads.value.filter(row => row.issue?.unavailable).map(row => row.label))
+const recoveryText = computed(() => {
+  const lines: string[] = []
+  if (saveUnavailable.value) lines.push('草稿未保存，请保留当前页面。')
+  if (unavailable.value.length) lines.push(`${unavailable.value.join('、')}暂时无法同步。`)
+  for (const { issue } of reads.value) {
+    if (issue && !issue.unavailable) lines.push(issue.message)
+  }
+  return lines.length ? lines : null
+})
+const surfaceErrors = computed(() => {
+  const handled = saveUnavailable.value || pendingOpen.value || (conflict.value && !documentStore.loadIssue)
+  const rows = [handled ? null : documentStore.error, editor.error, catalog.actionError]
+  return [...new Set(rows.filter((row): row is string => !!row))]
 })
 
 function rename(next: string): void {
   documentStore.setMeta({ name: next })
 }
 
-/** 目录重试与首次加载走同一路径；成功后横幅自己消失，不再留一条陈旧错误。 */
-async function retryNodeTypes(): Promise<void> {
-  if (await catalog.retryNodeTypes()) message.success('节点目录已重新加载')
-  else if (catalog.nodeTypesError !== null) message.error(catalog.nodeTypesError)
+async function retryWorkflow(manual: boolean): Promise<void> {
+  if (retrying.value) return
+  retrying.value = true
+  try {
+    const tasks = reads.value.filter(row => manual || row.issue?.unavailable).map(row => row.retry())
+    if (manual && saveUnavailable.value) tasks.push(saveDraft())
+    await Promise.all(tasks)
+  } finally {
+    retrying.value = false
+  }
+}
+
+function retryReads(): void {
+  if (unavailable.value.length) void retryWorkflow(false)
 }
 
 function handleNodeClick(event: NodeMouseEvent): void {
@@ -709,6 +796,7 @@ function selectBlock(type: NodeType): void {
 
 onMounted(() => {
   void bootstrap()
+  window.addEventListener('online', retryReads)
   // 库给的缩放/适配按钮只有图标没有名字：读屏与 axe 都读不出这是什么（真机扫到 critical）
   const controlNames: Record<string, string> = {
     'vue-flow__controls-zoomin': '放大',
@@ -731,9 +819,11 @@ onMounted(() => {
   detachUnsavedGuard = installUnsavedGuard(() => documentStore.hasUnsavedChanges)
 })
 onUnmounted(() => {
+  window.removeEventListener('online', retryReads)
   run.stopPolling()
   run.stopQueuePolling()
   catalog.stopDefinitionPolling()
+  if (discardOnLeave && documentStore.hasUnsavedChanges) documentStore.resetDocument()
   documentStore.dispose()
   detachUnsavedGuard?.()
   detachUnsavedGuard = null
@@ -766,6 +856,8 @@ onUnmounted(() => {
       @fit="fitToGraph"
       @open-panel="openPanel"
       :research-mode="researchMode"
+      :recent-draft-name="lastDraft?.name"
+      @resume-draft="resumeFromResearch"
       @toggle-research="setResearchMode"
     />
 
@@ -868,11 +960,21 @@ onUnmounted(() => {
         />
 
         <div v-if="view.nodes.length === 0" class="ed-empty" data-testid="canvas-empty">
-          <span class="ed-empty__icon" aria-hidden="true">◇</span>
-          <h2 class="ed-empty__title">从第一步开始</h2>
-          <p class="ed-empty__desc">
-            {{ compactEditor ? '添加节点，或打开一份已存定义。' : '添加节点或打开已存定义，也可双击空白处添加。' }}
-          </p>
+          <template v-if="lastDraft">
+            <h2 class="ed-empty__title">继续上次的编排</h2>
+            <button type="button" class="ed-resume" :disabled="documentStore.loading" data-testid="resume-draft"
+              @click="resumeDraft(lastDraft.id)">
+              <span class="ed-resume__name">{{ lastDraft.name }}</span>
+              <small>{{ lastDraft.nodes }} 个节点 · {{ formatOperatingTime(lastDraft.updatedAt).slice(5,16) }} 保存</small>
+              <span class="ed-resume__action">继续编辑 →</span>
+            </button>
+          </template>
+          <template v-else>
+            <h2 class="ed-empty__title">{{ pendingOpen ? '暂未打开此工作流' : '从第一步开始' }}</h2>
+            <p class="ed-empty__desc">
+              {{ pendingOpen ? '连接恢复后可重试。也可以新建画布。' : compactEditor ? '添加节点，或从工作流库中选择。' : '双击画布空白处，或选择下方操作。' }}
+            </p>
+          </template>
           <div class="ed-empty__actions">
             <button
               type="button"
@@ -882,12 +984,12 @@ onUnmounted(() => {
             >
               添加第一个节点
             </button>
-            <button type="button" class="ed-empty__btn" @click="openPanel('def')">打开定义</button>
+            <button type="button" class="ed-empty__btn" @click="openPanel('def')">工作流库</button>
           </div>
         </div>
 
         <!-- 浮层横幅共用一条栈：多条同时出现时上下排开，不互相盖住（重试按钮不能被盖）。 -->
-        <div class="ed-banners">
+        <div class="ed-banners" :class="{ 'has-recovery': recoveryText }">
           <p v-if="waitingTickets.length > 0" class="ed-banner is-todo" data-testid="waiting-banner">
             <span>有 {{ waitingTickets.length }} 张工单在等人签。</span>
             <a-button size="small" type="primary" @click="run.openFirstWaiting">打开第一张</a-button>
@@ -917,12 +1019,17 @@ onUnmounted(() => {
           </p>
 
           <p v-if="surfaceErrors.length > 0" class="ed-banner is-bad">{{ surfaceErrors.join('；') }}</p>
-          <p v-if="catalog.nodeTypesError !== null" class="ed-banner is-bad" data-testid="catalog-retry">
-            <span>{{ catalog.nodeTypesError }}</span>
-            <button type="button" class="ed-banner__retry" :disabled="catalog.nodeTypesLoading" @click="retryNodeTypes">
-              重试
+          <div v-if="recoveryText" class="ed-banner ed-recovery" :class="saveUnavailable ? 'is-bad' : 'is-warn'"
+            data-testid="catalog-retry" role="status">
+            <span>
+              <strong>{{ unavailable.length ? '工作流连接异常' : saveUnavailable ? '草稿同步失败' : '工作流数据未更新' }}</strong>
+              <span v-for="line in recoveryText" :key="line" class="ed-recovery__line">{{ line }}</span>
+            </span>
+            <button type="button" class="ed-banner__retry" :disabled="retrying || catalog.nodeTypesLoading"
+              @click="retryWorkflow(true)">
+              {{ retrying ? '重试中…' : saveUnavailable ? '重试保存' : '重试' }}
             </button>
-          </p>
+          </div>
           <p v-else-if="catalog.hasDrift" class="ed-banner is-warn" data-testid="catalog-drift">
             节点目录与服务端不一致：{{ catalog.driftSummary }}
           </p>
@@ -937,11 +1044,12 @@ onUnmounted(() => {
         :panel="panelTab"
         :waiting="waitingTickets.length"
         :has-selection="editor.selectedNodeId !== null"
+        :selected-node-id="editor.selectedNodeId"
         @close="closePanel"
         @select="selectPanel"
       >
-        <NodeInspector v-if="panelTab === 'node'" />
-        <DefinitionInspector v-else-if="panelTab === 'def'" />
+        <NodeInspector v-if="panelTab === 'node'" :key="editor.selectedNodeId ?? undefined" />
+        <DefinitionInspector v-else-if="panelTab === 'def'" @resume="resumeDraft" />
         <RuntimePanel v-else @focus-node="focusRuntimeNode" @locate-node="locateCanvasNode" />
       </NodePanel>
 
@@ -1069,17 +1177,25 @@ html[data-theme='dark'] .ed-circuit {
     right: var(--aeg-editor-panel-width, 400px);
   }
 }
-.ed-empty__icon {
+.ed-resume {
   display: grid;
-  place-items: center;
-  width: 44px;
-  height: 44px;
-  border: 1px dashed var(--aeg-color-brand-line);
-  border-radius: 14px;
-  background: var(--aeg-color-brand-soft);
-  color: var(--aeg-color-brand);
-  font-size: 20px;
+  grid-template-columns: minmax(0,1fr) auto;
+  width: 100%;
+  align-items: center;
+  gap: 5px 10px;
+  padding: 12px 14px;
+  text-align: left;
+  color: var(--aeg-color-text);
+  background: linear-gradient(110deg,var(--aeg-color-brand-soft),var(--aeg-color-editor-panel));
+  border: 1px solid var(--aeg-color-brand-line);
+  border-radius: 12px;
+  pointer-events: auto;
+  cursor: pointer;
 }
+.ed-resume:hover { border-color: var(--aeg-color-brand); }
+.ed-resume__name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+.ed-resume small { font-size: 12px; color: var(--aeg-color-text-secondary); }
+.ed-resume__action { grid-row: 1 / 3; grid-column: 2; font-weight: 600; color: var(--aeg-color-brand-hover); }
 .ed-empty__title {
   margin: 0;
   font-family: var(--aeg-font-display);
@@ -1167,7 +1283,24 @@ html[data-theme='dark'] .ed-circuit {
   background: var(--aeg-tag-orange-bg);
   color: var(--aeg-tag-orange-text);
 }
+.ed-banners.has-recovery {
+  top: 66px;
+  width: min(460px, 100%);
+  max-width: calc(100% - 24px);
+}
+.ed-recovery { width: 100%; box-sizing: border-box; justify-content: space-between; line-height: 1.6; }
+.ed-recovery strong { display: block; font-size: 13px; }
+.ed-recovery__line { display: block; }
+.ed-recovery .ed-banner__retry {
+  min-height: 32px;
+  padding: 4px 10px;
+  border: 1px solid currentColor;
+  border-radius: 8px;
+  text-decoration: none;
+}
 .ed-banner__retry {
+  flex: none;
+  white-space: nowrap;
   padding: 0;
   border: none;
   background: transparent;
@@ -1201,6 +1334,8 @@ html[data-theme='dark'] .ed-circuit {
     max-width: none;
     transform: none;
   }
+  .ed-banners.has-recovery { width: auto; max-width: none; }
+  .ed-recovery > span { flex: 1 1 120px; }
   .ed-banner {
     flex-wrap: wrap;
   }

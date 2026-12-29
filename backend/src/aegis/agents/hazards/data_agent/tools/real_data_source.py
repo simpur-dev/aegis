@@ -34,6 +34,8 @@
 from __future__ import annotations
 
 import csv
+import hashlib
+import io
 import os
 from datetime import UTC, datetime
 from pathlib import Path
@@ -56,21 +58,25 @@ def _resolve_extract_root() -> Path:
     """定位解压后的标准化数据目录。
 
     优先 env `AEGIS_HAZARD_DATA_ROOT`（给到 zip_extract 或 5类… 目录均可）；
-    否则从本文件向上找第一个含 `data/zip_extract/5类高原典型山地灾害` 的祖先目录；
-    都找不到时按仓库根兜底——不抛异常，读取端在文件缺失时安全返回空。
+    源码部署优先使用仓库统一导入目录，兼容仅挂载 backend/data 的旧部署。
+    每次只选一个根目录，缺表时明确报缺，不能把两个版本拼起来。
     """
-    env = os.environ.get("AEGIS_HAZARD_DATA_ROOT")
+    env = (os.environ.get("AEGIS_HAZARD_DATA_ROOT") or "").strip()
     if env:
         base = Path(env)
         nested = base / _DATASET_DIRNAME
         return nested if nested.is_dir() else base
     here = Path(__file__).resolve()
+    relative = Path("data") / "zip_extract" / _DATASET_DIRNAME
     for parent in here.parents:
-        candidate = parent / "data" / "zip_extract" / _DATASET_DIRNAME
+        if parent.name == "backend":
+            imported = parent.parent / relative
+            if imported.is_dir():
+                return imported
+        candidate = parent / relative
         if candidate.is_dir():
             return candidate
-    # parents[0..7] = tools, data_agent, hazards, agents, aegis, src, backend, <repo>
-    return here.parents[7] / "data" / "zip_extract" / _DATASET_DIRNAME
+    return here.parents[7] / relative
 
 
 # 解压后的标准化数据根目录
@@ -133,7 +139,7 @@ def _to_float_range(value):
 
 
 def _read_rows(rel_path, encoding="utf-8-sig"):
-    """读取标准化 CSV，返回 (list[dict], 总行数, 文件状态)。
+    """读取标准化 CSV，返回 (list[dict], 总行数, 文件回执)。
 
     文件状态三态，**不允许把"文件不存在"伪装成"目录为空"**：
       - "ok"      ：文件存在且有数据行；
@@ -144,12 +150,16 @@ def _read_rows(rel_path, encoding="utf-8-sig"):
     "数据文件根本没装"——两者在报告里长得一模一样，而后者会被读成前者。
     """
     path = EXTRACT_ROOT / rel_path
-    if not path.exists():
-        return [], 0, "missing"
-    with open(path, encoding=encoding, errors="replace", newline="") as fh:
+    # 对解析使用的同一份字节计算校验和。回执只含相对路径，不暴露本机目录。
+    try:
+        content = path.read_bytes()
+    except FileNotFoundError:
+        return [], 0, {"file": rel_path, "status": "missing"}
+    with io.TextIOWrapper(io.BytesIO(content), encoding=encoding, errors="replace", newline="") as fh:
         reader = csv.DictReader(fh)
         rows = list(reader)
-    return rows, len(rows), ("ok" if rows else "empty")
+    receipt = {"file": rel_path, "status": "ok" if rows else "empty", "sha256": hashlib.sha256(content).hexdigest()}
+    return rows, len(rows), receipt
 
 
 def _catalog_status(files: list[dict]) -> str:
@@ -247,7 +257,7 @@ def _map_glc_event(row, hazard_key):
 def _load_glc(hazard_key, region_mode="china"):
     """加载某灾种的 NASA GLC 事件子集。返回 (events, 目录总行数, [文件状态])。"""
     rel_path = _GLC_CSV_MAP[hazard_key]
-    rows, total, status = _read_rows(rel_path)
+    rows, total, receipt = _read_rows(rel_path)
     events = []
     for row in rows:
         if region_mode == "china" and not _in_china(row):
@@ -255,7 +265,7 @@ def _load_glc(hazard_key, region_mode="china"):
         if region_mode == "tibet" and not _in_tibet(row):
             continue
         events.append(_map_glc_event(row, hazard_key))
-    return events, total, [{"file": rel_path, "status": status}]
+    return events, total, [receipt]
 
 
 # ============================================================
@@ -301,7 +311,7 @@ def _glof_is_description_row(row) -> bool:
 
 def _load_glof(region_mode="china"):
     rel_path = "冰湖溃决/02_标准化表格/全球冰湖溃决事件数据库_V3_1.csv"
-    rows, total, status = _read_rows(rel_path)
+    rows, total, receipt = _read_rows(rel_path)
     events = []
     skipped_description_rows = 0
     for row in rows:
@@ -367,7 +377,7 @@ def _load_glof(region_mode="china"):
                 },
             }
         )
-    return events, total, [{"file": rel_path, "status": status, "skipped_description_rows": skipped_description_rows}]
+    return events, total, [{**receipt, "skipped_description_rows": skipped_description_rows}]
 
 
 # ============================================================
@@ -378,7 +388,7 @@ def _load_glof(region_mode="china"):
 def _load_debris_flow_scale(region_mode="china"):
     """PANGAEA 全球泥石流规模目录：体积/面积/成因（无坐标，只有 Area 文本地名）。"""
     rel_path = "泥石流/02_标准化表格/全球泥石流规模目录_PANGAEA_988条.csv"
-    rows, total, status = _read_rows(rel_path)
+    rows, total, receipt = _read_rows(rel_path)
     events = []
     for row in rows:
         events.append(
@@ -406,7 +416,7 @@ def _load_debris_flow_scale(region_mode="china"):
                 },
             }
         )
-    return events, total, [{"file": rel_path, "status": status}]
+    return events, total, [receipt]
 
 
 # ============================================================
@@ -480,7 +490,7 @@ def _load_glc_analogs(hazard_key: str):
     本区事件那条映射只保留 region 一个字段。
     """
     rel_path = _GLC_CSV_MAP[hazard_key]
-    rows, _total, status = _read_rows(rel_path)
+    rows, _total, receipt = _read_rows(rel_path)
     cases = []
     for row in rows:
         cases.append(
@@ -512,13 +522,13 @@ def _load_glc_analogs(hazard_key: str):
                 },
             )
         )
-    return cases, [{"file": rel_path, "status": status}]
+    return cases, [receipt]
 
 
 def _load_glof_analogs():
     """GLOF DB V3.1 全球事件 → 候选案例（Mechanism 不是本项目触发词表，只保留原文）。"""
     rel_path = "冰湖溃决/02_标准化表格/全球冰湖溃决事件数据库_V3_1.csv"
-    rows, _total, status = _read_rows(rel_path)
+    rows, _total, receipt = _read_rows(rel_path)
     cases = []
     for row in rows:
         cases.append(
@@ -547,13 +557,13 @@ def _load_glof_analogs():
                 },
             )
         )
-    return cases, [{"file": rel_path, "status": status}]
+    return cases, [receipt]
 
 
 def _load_slf_davos_analogs():
     """SLF 达沃斯雪崩事件（13918 条，含高程/坡向/规模等级；**无坐标**）。"""
     rel_path = "冰岩雪崩/02_标准化表格/达沃斯雪崩事件_13918条.csv"
-    rows, _total, status = _read_rows(rel_path)
+    rows, _total, receipt = _read_rows(rel_path)
     cases = []
     for row in rows:
         low = _to_float(row.get("min_elevation_m"))
@@ -589,13 +599,13 @@ def _load_slf_davos_analogs():
                 danger_level=str(row.get("max.danger.corr") or ""),
             )
         )
-    return cases, [{"file": rel_path, "status": status}]
+    return cases, [receipt]
 
 
 def _load_slf_swiss_analogs():
     """SLF 瑞士雪崩事故点（4868 条，含坐标/起始区高程/坡度/坡向/危险等级/死亡数）。"""
     rel_path = "冰岩雪崩/02_标准化表格/瑞士雪崩事故点_1970年以来.csv"
-    rows, _total, status = _read_rows(rel_path)
+    rows, _total, receipt = _read_rows(rel_path)
     cases = []
     for row in rows:
         canton = str(row.get("canton") or "").strip()
@@ -638,13 +648,13 @@ def _load_slf_swiss_analogs():
                 coordinate_precision_m=_to_float(row.get("coordinates.quality")),
             )
         )
-    return cases, [{"file": rel_path, "status": status}]
+    return cases, [receipt]
 
 
 def _load_glacier_bay_analogs():
     """冰川湾冰川表面岩崩（69 条，含坐标/面积/长度/高程范围；**无事件时间**）。"""
     rel_path = "冰岩雪崩/02_标准化表格/冰川湾冰川表面岩崩属性_69条.csv"
-    rows, _total, status = _read_rows(rel_path)
+    rows, _total, receipt = _read_rows(rel_path)
     cases = []
     for row in rows:
         low = _to_float(row.get("Min_Elev_m"))
@@ -679,11 +689,10 @@ def _load_glacier_bay_analogs():
                 height_m=_to_float(row.get("Height_m")),
             )
         )
-    return cases, [{"file": rel_path, "status": status}]
+    return cases, [receipt]
 
 
 _ANALOG_LOADERS = {
-    "glc": _load_glc_analogs,  # 签名 (hazard_key)
     "glof": _load_glof_analogs,
     "slf_davos": _load_slf_davos_analogs,
     "slf_swiss": _load_slf_swiss_analogs,
@@ -720,11 +729,10 @@ def load_analog_candidates(hazard_type: str, *, limit: int = ANALOG_CANDIDATE_LI
     sources: list[dict] = []
     unavailable: list[dict] = []
     for source in _ANALOG_SOURCES.get(key, ()):
-        loader = _ANALOG_LOADERS[source]
-        source_cases, files = loader(key) if source == "glc" else loader()
+        source_cases, files = _load_glc_analogs(key) if source == "glc" else _ANALOG_LOADERS[source]()
         cases.extend(source_cases)
         for item in files:
-            sources.append({"dataset": source, "file": item["file"], "status": item["status"], "count": len(source_cases)})
+            sources.append({"dataset": source, **item, "count": len(source_cases)})
             if item["status"] == "missing":
                 unavailable.append(
                     {
@@ -923,7 +931,7 @@ def load_real_events(hazard_type: str, query_params: dict | None = None) -> dict
         # 区域无法定位：**不猜地点、不退化成全国目录**，本轮不产出本地事件
         events = []
         filter_mode = "unresolved"
-    elif spatial_mode:
+    elif spatial_mode and study_area is not None:
         events = [
             event
             for event in events
@@ -959,12 +967,12 @@ def load_real_events(hazard_type: str, query_params: dict | None = None) -> dict
         "监测矩阵字段（如降雨/位移/含水率等）目录不含，置 None 而非编造。"
         f"scope={scope}"
     )
-    if filter_mode == "unresolved":
+    if filter_mode == "unresolved" and study_area is not None:
         note += (
             f"；★ 区域『{region_raw}』无法定位：{study_area.reason}。"
             "本次**不产出本地事件**，也**不退化成全国目录**——不能据此认为该区域有无历史记录。"
         )
-    elif filter_mode == "spatial" and study_area.shape == "bbox" and study_area.bbox:
+    elif filter_mode == "spatial" and study_area is not None and study_area.shape == "bbox" and study_area.bbox:
         lon_min, lat_min, lon_max, lat_max = study_area.bbox
         note += (
             f"；已按研究区做**空间过滤**（外接矩形 {lon_min:.2f}–{lon_max:.2f}°E, "
@@ -975,7 +983,7 @@ def load_real_events(hazard_type: str, query_params: dict | None = None) -> dict
             f"另有 {no_coords_candidates} 条无坐标、无法空间判定（不计入本地）。"
             "命中 0 条只表示该研究区内目录没有记录，不回退更大范围。"
         )
-    elif filter_mode == "spatial":
+    elif filter_mode == "spatial" and study_area is not None:
         note += (
             f"；已按研究区做**空间过滤**（中心 {study_area.center_latitude:.4f},{study_area.center_longitude:.4f}，"
             f"半径 {study_area.radius_km} km，{study_area.radius_basis}；"
@@ -1016,7 +1024,7 @@ def load_real_events(hazard_type: str, query_params: dict | None = None) -> dict
             "text_matched_outside_area": text_matched_outside_area,
             "no_coords_candidates": no_coords_candidates,
             "study_area": study_area.as_dict() if study_area is not None else None,
-            "unresolved_reason": study_area.reason if region_unresolved else "",
+            "unresolved_reason": study_area.reason if region_unresolved and study_area is not None else "",
         },
         "events": events,
         "data_source": data_source,

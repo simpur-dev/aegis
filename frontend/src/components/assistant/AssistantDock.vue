@@ -41,7 +41,7 @@ const dockEl = ref<HTMLButtonElement | null>(null)
 const closeButton = ref<HTMLButtonElement | null>(null)
 const { assistantTarget } = useAssistantContext()
 const panel = ref<InstanceType<typeof AssistantPanel> | null>(null)
-let alertTrigger: HTMLElement | null = null
+let returnTrigger: HTMLElement | null = null
 const open = ref(false)
 /**
  * 首次打开前不挂载会话面板：抽屉收起只是 CSS 隐藏，挂了就会在每页后台拉
@@ -184,11 +184,12 @@ function activatePanel(): void {
 }
 watch(panel, activatePanel, { flush: 'post' })
 
-function toggle(): void {
+function toggle(trigger?: HTMLElement): void {
   if (open.value) {
     close()
     return
   }
+  returnTrigger = trigger ?? null
   open.value = true
   saveState()
   void nextTick(() => {
@@ -204,20 +205,20 @@ function close(): void {
   pendingAction = null
   open.value = false
   saveState()
-  const target = alertTrigger?.isConnected ? alertTrigger : dockEl.value
-  alertTrigger = null
+  const target = returnTrigger?.isConnected ? returnTrigger : dockEl.value
+  returnTrigger = null
   void nextTick(() => target?.focus({ preventScroll: true }))
 }
 async function showPendingAlerts(): Promise<void> {
   const trigger = document.activeElement
-  if (trigger instanceof HTMLElement) alertTrigger = trigger
+  if (trigger instanceof HTMLElement) returnTrigger = trigger
   open.value = true
   saveState()
   pendingAction = 'alerts'
   await nextTick()
   activatePanel()
 }
-defineExpose({ showPendingAlerts })
+defineExpose({ showPendingAlerts, toggle, close })
 
 /* —— 拖拽：只改竖直位置 —— */
 let pressed = false

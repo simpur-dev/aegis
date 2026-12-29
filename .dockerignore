@@ -26,6 +26,12 @@
 **/htmlcov/
 backend/data/
 .tmp-data/
+# 用户交付的原件、科研源表和本机验收材料只在本地使用，避免进入构建上下文。
+data/intake/
+data/zip_extract/
+data/geocode_sources/
+.tmp-verify/
+reports/
 # 在镜像中提供同一份回放数据和署名，保留对原始 NetCDF、模型和临时文件的排除。
 !backend/data/precip/README.md
 !backend/data/precip/stations.csv

@@ -139,7 +139,8 @@ def test_判据按灾种取用_不串灾种():
     assert "CAINE_1980" not in ids, "降雨判据不适用于雪崩"
 
 
-def test_没有文献检索能力如实记缺口():
+def test_没有文献检索能力如实记缺口(monkeypatch):
+    monkeypatch.setenv("AEGIS_LITERATURE_ENABLED", "0")
     result = run_research_agent("", "landslide", "波密县", data_result=_data_result())
     assert any("没有文献检索能力" in gap for gap in result["gaps"])
 

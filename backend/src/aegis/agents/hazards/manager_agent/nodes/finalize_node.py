@@ -16,6 +16,7 @@ finalize_node：汇总已有结果，输出最终任务报告（全确定性；�
 import logging
 from datetime import UTC, datetime
 
+from aegis.agents.hazards.manager_agent.report_types import FinalReport
 from aegis.agents.hazards.manager_agent.state import (
     AGENT_CN_NAME,
     AGENT_ORDER,
@@ -27,6 +28,7 @@ from aegis.agents.hazards.manager_agent.state import (
     TASK_NEEDS_HUMAN_REVIEW,
     TASK_PARTIALLY_COMPLETED,
     TASK_UNSUPPORTED_HAZARD,
+    ManagerState,
 )
 
 log = logging.getLogger("aegis.agents.hazards.manager_agent.nodes.finalize_node")
@@ -34,7 +36,7 @@ log = logging.getLogger("aegis.agents.hazards.manager_agent.nodes.finalize_node"
 _TERMINAL_SET = {TASK_NEED_CLARIFICATION, TASK_UNSUPPORTED_HAZARD, TASK_INSUFFICIENT_DATA}
 
 
-def _unresolved_issues(state: dict) -> list:
+def _unresolved_issues(state: ManagerState) -> list:
     """聚合最终未解决问题清单（Phase 7 可解释性）：仅最终失败环节与最终数据缺口。"""
     issues: list = []
     failed = set(state.get("failed_agents") or [])
@@ -81,7 +83,7 @@ def _unresolved_issues(state: dict) -> list:
     return out
 
 
-def _superseded_results(state: dict) -> dict:
+def _superseded_results(state: ManagerState) -> dict:
     """被返工替换下来的上一版交付物（仅供审计与人工复核，不作为本轮结论）。"""
     out: dict = {}
     for agent, previous in (state.get("superseded_results") or {}).items():
@@ -100,7 +102,7 @@ def _max_feedback_loops() -> int:
     return int(MANAGER_MAX_FEEDBACK_LOOPS)
 
 
-def _decide_task_status(state: dict) -> str:
+def _decide_task_status(state: ManagerState) -> str:
     prev = state.get("task_status", "")
     if prev in _TERMINAL_SET:  # 前置节点的终态优先保留
         return prev
@@ -119,7 +121,7 @@ def _decide_task_status(state: dict) -> str:
     return status
 
 
-def _mock_disclosure(state: dict) -> dict:
+def _mock_disclosure(state: ManagerState) -> dict:
     """Mock / Real 标识透传核验结果（原样引用各交付物自报字段，不加戏）。"""
     data = state.get("data_result") or {}
     proc = data.get("processed_data") or {}
@@ -191,7 +193,7 @@ def _vector_evidence(vectors: dict) -> dict:
     }
 
 
-def _evidence_summary(state: dict) -> dict:
+def _evidence_summary(state: ManagerState) -> dict:
     """证据摘要：历史案例 + 环境可用性 + 研判路径（给前端"人话视图"直接读）。"""
     data = state.get("data_result") or {}
     historical = data.get("historical_evidence") or {}
@@ -312,7 +314,7 @@ def _evidence_summary(state: dict) -> dict:
     }
 
 
-def _build_response_advice(state: dict) -> dict:
+def _build_response_advice(state: ManagerState) -> dict:
     """生成个性化防范建议草稿（知识库依据 + LLM 组织）并登记人工审核单。
 
     失败/无依据都不伪装：返回的 `generated_by`/`notices` 会如实说明；
@@ -380,7 +382,7 @@ def _build_response_advice(state: dict) -> dict:
     }
 
 
-def _build_image_evidence(state: dict) -> dict:
+def _build_image_evidence(state: ManagerState) -> dict:
     """用户上传图片证据（辅助证据）。无图片时返回空块（count=0）。"""
     image_ids = list(state.get("image_ids") or [])
     if not image_ids:
@@ -400,14 +402,14 @@ def _build_image_evidence(state: dict) -> dict:
         }
 
 
-def _assessment_outcome(state: dict) -> dict:
+def _assessment_outcome(state: ManagerState) -> dict:
     """结论状态：把"未定级"落到明确的状态上，绝不显示成低风险/无风险。"""
     from aegis.agents.hazards.assessment_outcome import derive_outcome
 
     return derive_outcome(state.get("risk_result") or {}, state.get("data_result") or {})
 
 
-def _research_evidence(state: dict) -> dict:
+def _research_evidence(state: ManagerState) -> dict:
     """研究腿交付物 → 报告里的"依据从哪来"。
 
     四类证据**分开**呈现（本地／跨区参考／学术依据／未核实），条目数截断但计数如实；
@@ -464,7 +466,7 @@ def _research_evidence(state: dict) -> dict:
     }
 
 
-def _build_evidence_index(state: dict, evidence: dict, advice: dict) -> list[dict]:
+def _build_evidence_index(state: ManagerState, evidence: dict, advice: dict) -> list[dict]:
     """结论 → 证据 → 来源 的索引（阶段 6）。
 
     只登记**真实存在**的来源：历史案例的 source_link、跨区域案例的数据集与仓库内文件、
@@ -559,7 +561,7 @@ def _build_evidence_index(state: dict, evidence: dict, advice: dict) -> list[dic
     return index
 
 
-def _build_narrative(state: dict, evidence: dict, advice: dict) -> list[dict]:
+def _build_narrative(state: ManagerState, evidence: dict, advice: dict) -> list[dict]:
     """面向普通用户的叙述性报告（阶段 6）。
 
     【红线】只复述已有结构化事实，不新增任何结论、不做换算推断；
@@ -664,7 +666,7 @@ def _build_narrative(state: dict, evidence: dict, advice: dict) -> list[dict]:
     return sections
 
 
-def _build_user_report(state: dict, advice: dict | None = None) -> dict:
+def _build_user_report(state: ManagerState, advice: dict | None = None) -> dict:
     """面向普通用户的结构化研判报告（复用现有 Agent 产出，不编造）。
 
     `advice` 由 finalize_node 传入**同一份**建议草稿。旧实现在本函数里再调一次
@@ -747,19 +749,36 @@ def _build_user_report(state: dict, advice: dict | None = None) -> dict:
     }
 
 
-def finalize_node(state: dict) -> dict:
+def finalize_node(state: ManagerState) -> dict:
     task_status = _decide_task_status(state)
+    from aegis.agents.hazards.study_kind import STUDIES
+
+    kind = state.get("study_kind", "")
+    study = None
+    if kind in STUDIES:
+        from aegis.agents.hazards.research_agent.studies import LABELS, empty_study
+
+        raw = (state.get("research_result") or {}).get("study")
+        study = (
+            dict(raw) if raw else empty_study(kind, state.get("hazard_type", ""), state.get("region", ""), state.get("error_message", ""))
+        )
+        audit = state.get("feedback_result") or {}
+        study["audit"] = audit.get("checks", [])
+        if raw and study["status"] != "unavailable" and (audit.get("status") != "no_issues" or not study["audit"]):
+            study.update(status="review", label=LABELS["review"], summary="证据复核尚未通过，以下为待核查的研究输出。")
+        if task_status in (TASK_COMPLETED, TASK_NEEDS_HUMAN_REVIEW) and study["status"] not in ("ready", "empty"):
+            task_status = TASK_PARTIALLY_COMPLETED
     retry_counts = state.get("retry_counts") or {}
     # 建议草稿在 Risk 完成后就已生成（Feedback 审的就是这一份）；这里只复用，不再重生成，
     # 免得"审过的建议"和"报告里的建议"不是同一份。
-    _response_advice = state.get("advice_result") or _build_response_advice(state)
+    _response_advice = {} if study else state.get("advice_result") or _build_response_advice(state)
     _image_evidence = _build_image_evidence(state)
 
     agent_status = {}
     for a in AGENT_ORDER:
         agent_status[a] = (state.get("agent_status") or {}).get(a, "not_run")
 
-    report = {
+    report: FinalReport = {
         "event_id": state.get("event_id", ""),
         "hazard_type": state.get("hazard_type", ""),
         "task_type": state.get("task_type", ""),
@@ -813,7 +832,7 @@ def finalize_node(state: dict) -> dict:
         "response_advice": _response_advice,
         # 用户可读研判报告（Phase 7：复用现有 Agent 产出，不编造）
         # 传入同一份建议草稿，保证 response_advice 与 user_report 只可能一致。
-        "user_report": _build_user_report(state, advice=_response_advice),
+        "user_report": {} if study else _build_user_report(state, advice=_response_advice),
         # 用户上传图片（辅助证据；视觉识别能力如实标注）
         "image_evidence": _image_evidence,
         "capability_limits": [
@@ -825,13 +844,25 @@ def finalize_node(state: dict) -> dict:
         "summary_text": _summary_text(state, task_status, agent_status),
     }
 
+    if study:
+        report["study"] = study
+        report["summary_text"] = study["summary"]
+        report["capability_limits"] = ["研究结果仅用于历史与环境分析。未开展现场实时研判，未发布预警。"]
+        report["assessment_outcome"] = {
+            "outcome": "not_assessed",
+            "has_level": False,
+            "is_low_risk": False,
+            "label": study["title"] + " · " + study["label"],
+            "reason": study["summary"],
+        }
+        report["unresolved_issues"] = study["limitations"]
     # 八段式报告文档（阶段 18）：把上面这些既有事实整理成有顺序的文档，前端按文档渲染
     try:
         from aegis.agents.hazards.manager_agent.report_document import build_report_document
 
         report["report_document"] = build_report_document(
-            state,
-            report,
+            dict(state),
+            dict(report),
             evidence=report.get("evidence_summary") or {},
             advice=_response_advice,
         )
@@ -845,8 +876,8 @@ def finalize_node(state: dict) -> dict:
 
     # 可选 LLM 润色（llm_polish=True 时启用；失败自动走确定性兜底，
     # 只生成叙述文字，不改变任何结构化事实）
-    if state.get("llm_polish"):
-        report["llm_summary"], report["llm_summary_used_llm"] = _llm_polish(report)
+    if state.get("llm_polish") and not study:
+        report["llm_summary"], report["llm_summary_used_llm"] = _llm_polish(dict(report))
 
     log.info(
         f"[Manager/Finalize] task_status={task_status} | "
@@ -895,7 +926,7 @@ def _llm_polish(report: dict) -> tuple:
         return fallback
 
 
-def _summary_text(state: dict, task_status: str, agent_status: dict) -> str:
+def _summary_text(state: ManagerState, task_status: str, agent_status: dict) -> str:
     """确定性摘要文本（不引入任何新结论，只复述结构化事实）。"""
     cn = {a: AGENT_CN_NAME[a] for a in AGENT_ORDER}
     lines = [f"任务 {state.get('event_id', '')}（灾种 {state.get('hazard_type', '')}）最终状态：{task_status}。"]

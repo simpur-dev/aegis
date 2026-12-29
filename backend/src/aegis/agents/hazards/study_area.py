@@ -21,9 +21,19 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import TypedDict
+
+
+class StudyBounds(TypedDict):
+    name: str
+    lon_west: float
+    lon_east: float
+    lat_south: float
+    lat_north: float
+
 
 #: 研究区范围（与 `real_data_source._in_tibet` 同口径）
-STUDY_AREA = {
+STUDY_AREA: StudyBounds = {
     "name": "青藏高原",
     "lon_west": 76.0,
     "lon_east": 102.0,

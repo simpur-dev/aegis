@@ -15,6 +15,8 @@ import type { ReportDocument, ReportDocumentSection } from '@/api/hazards'
 import { exportReportDocument } from '@/api/hazardsRuns'
 
 import StudyAreaMap from './StudyAreaMap.vue'
+import StudyFindings from './StudyFindings.vue'
+import type { StudySummary } from '@/api/hazards'
 
 interface KeyValue {
   [key: string]: unknown
@@ -40,6 +42,7 @@ function sectionOf(id: string): KeyValue | undefined {
   return found as KeyValue | undefined
 }
 
+const study = computed(() => sectionOf('study') as unknown as StudySummary | undefined)
 const conclusion = computed(() => sectionOf('conclusion'))
 const advice = computed(() => sectionOf('advice'))
 const dataRequests = computed(() => sectionOf('data_requests'))
@@ -313,6 +316,7 @@ async function exportAs(format: 'markdown' | 'html'): Promise<void> {
     <p v-if="document?.error" class="report-doc__error" data-testid="report-document-error">{{ document.error }}</p>
 
     <!-- 1. 总结论：先看结果 -->
+    <StudyFindings v-if="study && show('study')" :study="study" />
     <section v-if="conclusion && show('conclusion')" class="report-doc__conclusion" data-testid="doc-conclusion">
       <header class="report-doc__conclusion-head">
         <h3>{{ titleOf(conclusion, '总结论') }}</h3>
@@ -412,17 +416,20 @@ async function exportAs(format: 'markdown' | 'html'): Promise<void> {
         <div v-if="regionFilter.mode"><dt>区域筛选</dt><dd>{{ regionModeLabel(regionFilter.mode) }}</dd></div>
         <div v-if="location.precision"><dt>定位精度</dt><dd>{{ precisionLabel(location.precision) }}</dd></div>
         <div v-if="location.source_name"><dt>数据来源</dt><dd>{{ shortSource(location.source_name) }}</dd></div>
-        <div v-if="terrain.available !== undefined || environment.available !== undefined">
+        <div v-if="!study && (terrain.available !== undefined || environment.available !== undefined)">
           <dt>地形 / 环境</dt>
           <dd>{{ terrain.available ? '地形可用' : '地形不可用' }}｜{{ environment.available ? '环境可用' : '环境不可用' }}</dd>
         </div>
       </dl>
-      <p class="report-doc__note">
+      <p v-if="!study" class="report-doc__note">
         研究区内命中 {{ asText(regionFilter.matched) }} 条历史记录；文本匹配 {{ asText(regionFilter.text_matched) }} 条，其中
         {{ asText(regionFilter.text_matched_outside_area) }} 条落在研究区外（不计入）。
       </p>
       <p v-if="regionFilter.unresolved_reason" class="report-doc__warn">区域无法定位：{{ regionFilter.unresolved_reason }}</p>
 
+      <template v-if="study && Array.isArray(location.warnings)">
+        <p v-for="note in location.warnings" :key="note" class="report-doc__note">{{ note }}</p>
+      </template>
       <StudyAreaMap
         v-if="mapBlock.available"
         data-testid="doc-map"
@@ -539,10 +546,10 @@ async function exportAs(format: 'markdown' | 'html'): Promise<void> {
         </button>
       </div>
       <p v-if="exportError" class="report-doc__warn" data-testid="doc-export-error">{{ exportError }}</p>
-      <p class="report-doc__note">需要核对原始记录时，可在上方"智能体执行记录"与"证据与数据来源"里查看。</p>
+      <p v-if="!study" class="report-doc__note">需要核对原始记录时，可在上方"智能体执行记录"与"证据与数据来源"里查看。</p>
     </section>
 
-    <footer v-if="document?.disclaimer" class="report-doc__footer">{{ document.disclaimer }}</footer>
+    <footer v-if="!study && document?.disclaimer" class="report-doc__footer">{{ document.disclaimer }}</footer>
   </article>
 </template>
 

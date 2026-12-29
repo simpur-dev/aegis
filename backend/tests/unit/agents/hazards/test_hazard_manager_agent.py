@@ -747,7 +747,7 @@ def test_P5_checkpoint_separate_from_feedback_memory():
 def test_P7_history_only_no_simulation():
     install_mocks()
     r = run_manager_agent(
-        "lake_outburst", task_type="full_analysis", user_request="查询冰湖溃决历史案例", region="西藏波密", event_id="EVT-P7-HIST"
+        "lake_outburst", task_type="full_analysis", study_kind="standard", user_request="查询冰湖溃决历史案例", region="西藏波密", event_id="EVT-P7-HIST"
     )
     # 阶段 18：历史案例对比仍要跑研究腿（它正是"案例/依据"这一类交付物的出处），
     # 但不追加 Risk/Simulation/Warning/Feedback。
@@ -756,6 +756,16 @@ def test_P7_history_only_no_simulation():
     assert r["final_report"]["execution_summary"].get("dynamic_adjustments", []) == []
     assert r["task_status"] == "completed"
     print("✅ P7-G1：历史案例查询只做取数+研究检索，无 Risk/Simulation")
+
+
+def test_history_study_requires_evidence_and_audit():
+    install_mocks()
+    result = run_manager_agent("lake_outburst", user_request="查询冰湖溃决历史案例", region="西藏波密", event_id="EVT-OFFLINE-HIST")
+    assert CALL_LOG == [AGENT_DATA, AGENT_RESEARCH, AGENT_FEEDBACK]
+    # These legacy test agents return no verifiable study. Never promote that to a successful study.
+    assert result["final_report"]["study"]["status"] == "unavailable"
+    assert result["task_status"] == "partially_completed"
+    assert not result["final_report"]["response_advice"]
 
 
 def test_P7_insufficient_data_no_sim_append():

@@ -153,9 +153,10 @@ onBeforeUnmount(stopPolling)
     <article v-for="runId in runIds" :key="runId" class="async-runs__card" :data-testid="`async-run-${runId}`">
       <header class="async-runs__head">
         <strong v-if="runs[runId]?.region">{{ runs[runId]?.region }}</strong>
+        <span v-if="runs[runId]?.origin === 'acceptance'" class="async-runs__hazard">验收归档 · 仅供研究</span>
         <span v-if="runs[runId]?.hazard_type" class="async-runs__hazard">{{ hazardName(runs[runId]?.hazard_type ?? '') }}</span>
         <span class="async-runs__status" :data-status="runs[runId]?.status ?? 'pending'">
-          {{ label(runs[runId]?.status ?? 'pending') }}
+          {{ runs[runId]?.study_kind === 'live' && runs[runId]?.task_status === 'insufficient_data' ? '已跳过' : label(runs[runId]?.status ?? 'pending') }}
         </span>
       </header>
 

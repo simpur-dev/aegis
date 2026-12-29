@@ -15,6 +15,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 from aegis.agents.hazards.response_kb import as_reference, kb_version, search_knowledge
+from aegis.agents.hazards.warning_agent.state import WarningAgentState
 
 _FORBIDDEN = (
     "红色预警",
@@ -116,7 +117,7 @@ def _advice_text(entry: dict, evidence: dict) -> tuple[str, list[str]]:
     return text, facts
 
 
-def collect_enrichment(state: dict) -> dict:
+def collect_enrichment(state: WarningAgentState) -> dict:
     """汇总真实证据与知识库匹配，供正式路径与研究性路径共用。"""
     hazard = str(state.get("hazard_type") or "")
     data_result = state.get("data_result") or {}
@@ -185,7 +186,7 @@ def collect_enrichment(state: dict) -> dict:
     }
 
 
-def build_research_advisory(state: dict) -> dict:
+def build_research_advisory(state: WarningAgentState) -> dict:
     """生成研究性风险提示 + 防范建议（不含正式等级）。"""
     enrichment = collect_enrichment(state)
     matched = enrichment["matched_knowledge"]

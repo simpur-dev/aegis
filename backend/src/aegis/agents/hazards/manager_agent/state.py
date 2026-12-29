@@ -114,6 +114,7 @@ class ManagerState(TypedDict, total=False):
     user_request: str  # 用户原始输入文本
     research_intent: dict  # 研究意图解析结果（focus/triggers/time_window/data_needs…）
     task_type: str  # 六类之一（空则按 full_analysis）
+    study_kind: str  # 研究目标与执行范围分别解析
     hazard_type: str  # 标准灾种键（task_analyze 归一化后写入）
     region: str  # 关注区域；Data Agent 据此对历史目录做真实文本过滤（见 real_data_source）
     analysis_time: str  # 仅记入上下文（同上）

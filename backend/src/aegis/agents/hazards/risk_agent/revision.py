@@ -168,7 +168,7 @@ def _downgrade_conditions(result: dict, predicate, note: str, category: str, app
             continue
         condition["status"] = "unknown"
         condition["evidence"] = _append_reason(condition.get("evidence", ""), note)
-        downgraded.append(condition.get("label") or condition.get("key"))
+        downgraded.append(str(condition.get("label") or condition.get("key") or "未命名条件"))
     if downgraded:
         result["qualitative"] = qual
         applied.append(

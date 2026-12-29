@@ -41,7 +41,7 @@ import {
 
 import { useDocumentStore } from './document'
 import { useEditorStore, type EditorMode } from './editor'
-import { describeFailure } from './shared'
+import { describeFailure, readIssue, type ReadIssue } from './shared'
 
 const POLL_INTERVAL_MS = 1_500
 const QUEUE_POLL_INTERVAL_MS = 15_000
@@ -70,6 +70,7 @@ export function createRunStore(gateway: WorkflowGateway = workflowApi) {
 
     const instances = ref<InstanceDetail[]>([])
     const instancesUpdatedAt = ref<string | null>(null)
+    const instancesIssue = ref<ReadIssue | null>(null)
     const instance = ref<InstanceDetail | null>(null)
     /** 试运行结果：与正式实例分开存放，实例列表/轮询都不认它。 */
     const preview = ref<InstanceDetail | null>(null)
@@ -160,21 +161,23 @@ export function createRunStore(gateway: WorkflowGateway = workflowApi) {
       return Array.isArray(options) ? options.filter((item): item is string => typeof item === 'string') : []
     }
 
-    async function loadInstances(): Promise<void> {
+    async function loadInstances(quiet = false): Promise<void> {
       const token = ++listToken
-      const next = (await gateway.instances()).items
-      // 后发的那一趟赢：旧快照晚到会把数字往回带（7 条又变回 6 条）。
-      if (token !== listToken) return
-      instances.value = next
-      instancesUpdatedAt.value = new Date().toISOString()
+      try {
+        const next = (await gateway.instances()).items
+        if (token !== listToken) return
+        instances.value = next
+        instancesUpdatedAt.value = new Date().toISOString()
+        instancesIssue.value = null
+      } catch (caught) {
+        if (token !== listToken) return
+        if (!quiet) throw caught
+        instancesIssue.value = readIssue('实例列表没刷新', caught)
+      }
     }
 
-    async function syncInstancesQuietly(): Promise<void> {
-      try {
-        await loadInstances()
-      } catch (caught) {
-        editorStore.setError(`实例列表没刷新：${describeFailure(caught)}`)
-      }
+    function syncInstancesQuietly(): Promise<void> {
+      return loadInstances(true)
     }
 
     /**
@@ -421,9 +424,10 @@ export function createRunStore(gateway: WorkflowGateway = workflowApi) {
     }
 
     async function refreshAll(): Promise<boolean> {
-      return editorStore.runAction(async () => {
-        await Promise.all([refreshInstance(), loadInstances()])
+      const ok = await editorStore.runAction(async () => {
+        await Promise.all([refreshInstance(), syncInstancesQuietly()])
       }, '刷新实例失败')
+      return ok && !instancesIssue.value
     }
 
     function startPolling(): void {
@@ -537,6 +541,8 @@ export function createRunStore(gateway: WorkflowGateway = workflowApi) {
     return {
       instances,
       instancesUpdatedAt,
+      instancesIssue,
+      syncInstancesQuietly,
       instance,
       preview,
       polling,

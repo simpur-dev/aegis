@@ -129,6 +129,26 @@ describe('目录层：节点面板与定义列表', () => {
     expect(catalog().error).toContain('断网')
   })
 
+  it('连接恢复后清除读取失败，迟到的旧错误不会覆盖新结果或归档失败', async () => {
+    const held = deferred<void>()
+    const offline = new WorkflowError('network_error', 0, '断网')
+    const definitions = vi.fn<WorkflowGateway['definitions']>()
+      .mockRejectedValueOnce(offline)
+      .mockImplementationOnce(async () => { await held.promise; throw offline })
+      .mockResolvedValue(definitionsOf([summary(WF)]))
+    bootstrap({ definitions, archiveDefinition: vi.fn().mockRejectedValue(new Error('归档受限')) })
+    await catalog().archiveDefinition(WF)
+    await catalog().syncDefinitionsQuietly()
+    expect(catalog().definitionsIssue?.unavailable).toBe(true)
+    const stale = catalog().syncDefinitionsQuietly()
+    await catalog().syncDefinitionsQuietly()
+    held.resolve()
+    await stale
+    expect(catalog().definitions).toHaveLength(1)
+    expect(catalog().definitionsIssue).toBeNull()
+    expect(catalog().error).toContain('归档受限')
+  })
+
   it('归档后重拉列表；取消归档同理', async () => {
     const definitions = vi.fn<WorkflowGateway['definitions']>()
     definitions
@@ -181,6 +201,26 @@ describe('目录层：节点目录的加载与重试', () => {
       ...overrides,
     }
   }
+
+  it('服务短暂不可用时自查补读节点目录，成功后不再轮询该目录', async () => {
+    vi.useFakeTimers()
+    const restore = setVisibility('visible')
+    try {
+      const nodeTypes = vi.fn<WorkflowGateway['nodeTypes']>()
+        .mockRejectedValueOnce(new WorkflowError('internal', 503, '服务暂停'))
+        .mockResolvedValue(nodeTypesOf([entry('join')]))
+      bootstrap({ nodeTypes, definitions: vi.fn(async () => definitionsOf([])) })
+      await catalog().loadNodeTypes()
+      expect(catalog().nodeTypesIssue?.unavailable).toBe(true)
+      catalog().startDefinitionPolling()
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(nodeTypes).toHaveBeenCalledTimes(2)
+      expect(catalog().nodeTypesError).toBeNull()
+      expect(catalog().nodeTypes).toHaveLength(1)
+    } finally {
+      restore()
+    }
+  })
 
   function nodeTypesOf(items: NodeTypeEntry[]): NodeTypesResponse {
     return { count: items.length, items }

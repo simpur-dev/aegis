@@ -379,7 +379,7 @@ def risk_assess_node(state: RiskAgentState) -> dict[str, Any]:
     quantitative_level = assessment["provisional_level"]
     qualitative_level = qualitative.get("risk_level")
     _ORDER = {"low": 0, "medium": 1, "high": 2}
-    agreement = "consistent" if _ORDER.get(quantitative_level) == _ORDER.get(qualitative_level) else "divergent"
+    agreement = "consistent" if quantitative_level in _ORDER and quantitative_level == qualitative_level else "divergent"
 
     risk_result = {
         "hazard_type": hazard_key,

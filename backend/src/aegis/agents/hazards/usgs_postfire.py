@@ -15,7 +15,10 @@
 from __future__ import annotations
 
 import math
-from datetime import date, timedelta
+import re
+from collections import Counter, defaultdict
+from dataclasses import dataclass
+from datetime import UTC, date, datetime, timedelta
 
 from aegis.agents.hazards.negative_samples import EVIDENCE_CONFIRMED, build_negative_samples
 
@@ -68,7 +71,64 @@ def utm_to_wgs84(zone: int, easting: float, northing: float, northern: bool = Tr
 
 def excel_serial_to_date(serial: float) -> date:
     """Excel 日期序列值 → date（1900 历法）。"""
-    return date(1899, 12, 30) + timedelta(days=round(float(serial)))
+    serial = float(serial)
+    if not math.isfinite(serial) or serial < 1 or serial >= 2958466 or int(serial) == 60:
+        raise ValueError("Excel 日期无效")
+    # Excel 多算了不存在的 1900-02-29，且小数部分是时刻，不能四舍五入到次日。
+    return date(1899, 12, 30) + timedelta(days=int(serial) + int(serial < 60))
+
+
+def _storm_dates(raw: str) -> tuple[date, date]:
+    # 附表有 5 条明示的跨日日期，例如 9/10-9/12/2002。不能把整段看成某一天。
+    span = re.fullmatch(r"(\d{1,2})/(\d{1,2})-(\d{1,2})/(\d{1,2})/(\d{4})", raw)
+    if span:
+        m1, d1, m2, d2, year = map(int, span.groups())
+        first, last = date(year, m1, d1), date(year, m2, d2)
+        if last < first:
+            raise ValueError("日期区间倒置")
+        return first, last
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw):
+        day = date.fromisoformat(raw)
+    elif re.fullmatch(r"\d{1,2}/\d{1,2}/\d{4}", raw):
+        day = datetime.strptime(raw, "%m/%d/%Y").date()
+    else:
+        day = excel_serial_to_date(float(raw))
+    return day, day
+
+
+def _gmt(raw: str) -> datetime:
+    """附表 DataDescription 指明 StormStart/End 采用 GMT，精度到分钟。"""
+    serial = float(raw)
+    day = excel_serial_to_date(serial)
+    return datetime(day.year, day.month, day.day, tzinfo=UTC) + timedelta(seconds=round((serial % 1) * 86400))
+
+
+@dataclass(frozen=True)
+class _Window:
+    start: str
+    end: str
+    status: str
+
+
+def _storm_window(first: date, last: date, row: dict) -> _Window:
+    # StormDate 未标时区，跨时区或日期偏差不宜直接判错，也不按猜测修正序列值。
+    raw = [str(row.get(key, "")).strip() for key in ("StormStart", "StormEnd")]
+    if all(value.lower() in ("", "nan") for value in raw):
+        status = "missing"
+    else:
+        try:
+            start, end = map(_gmt, raw)
+        except (ValueError, OverflowError):
+            status = "invalid_clock"
+        else:
+            if end <= start:
+                status = "non_positive_interval"
+            elif (first == last and start.date() <= first <= end.date()) or (start.date(), end.date()) == (first, last):
+                return _Window(start.isoformat(), end.isoformat(), "verified")
+            else:
+                status = "date_not_verified"
+    # 只保留原表的日历范围 [开始日, 结束日次日)，不补零点或虚构精确时刻。
+    return _Window(first.isoformat(), (last + timedelta(days=1)).isoformat(), status)
 
 
 def build_usgs_postfire_same_frame(xlsx_path, *, max_rows: int | None = None) -> dict:
@@ -79,32 +139,32 @@ def build_usgs_postfire_same_frame(xlsx_path, *, max_rows: int | None = None) ->
     positives: list[dict] = []
     negative_candidates: list[dict] = []
     problems: list[dict] = []
-    seen_keys: set[tuple[str, str]] = set()
-
+    groups: dict[str, dict[tuple[str, str], list[dict]]] = defaultdict(lambda: defaultdict(list))
     for row in rows:
-        if max_rows is not None and len(positives) + len(negative_candidates) >= max_rows:
-            break
-        response = str(row.get("Response") or "").strip()
+        segment = str(row.get("Fire_SegID") or "").strip()
+        if not segment:
+            problems.append({"row": segment, "reason": "缺少流域段编号"})
+            continue
+        response = str(row.get("Response", "")).strip()
         if response not in ("0", "1"):
             problems.append({"row": row.get("Fire_SegID"), "reason": f"Response 值异常：{response}"})
             continue
-        key = (str(row.get("Fire_SegID") or ""), str(row.get("StormDate") or ""))
-        if key in seen_keys:
-            # 同一流域段 + 同一场暴雨出现多行：只留一行，其余记为重复（不重复计数）
-            problems.append({"row": row.get("Fire_SegID"), "reason": f"重复行（{key[0]} / {key[1]}），只保留首行"})
-            continue
-        seen_keys.add(key)
         try:
-            zone = int(float(row.get("UTM_Zone") or 0))
+            first, last = _storm_dates(str(row.get("StormDate", "")).strip())
+            window = _storm_window(first, last, row)
+        except (ValueError, OverflowError):
+            problems.append({"row": segment, "reason": f"暴雨日期无效：{row.get('StormDate')}"})
+            continue
+        try:
+            zone = float(row.get("UTM_Zone") or 0)
             easting = float(row.get("UTM_X") or "")
             northing = float(row.get("UTM_Y") or "")
-            storm_serial = float(row.get("StormDate") or "")
-        except (TypeError, ValueError):
-            problems.append({"row": row.get("Fire_SegID"), "reason": "UTM 坐标或暴雨日期缺失"})
+            if not (zone.is_integer() and 1 <= zone <= 60 and math.isfinite(easting) and math.isfinite(northing)):
+                raise ValueError("UTM")
+            latitude, longitude = utm_to_wgs84(int(zone), easting, northing)
+        except (TypeError, ValueError, ArithmeticError):
+            problems.append({"row": segment, "reason": "UTM 坐标缺失或无效"})
             continue
-
-        latitude, longitude = utm_to_wgs84(zone, easting, northing)
-        storm_date = excel_serial_to_date(storm_serial)
         try:
             area_km2 = float(row.get("ContributingArea_km2") or 0)
         except (TypeError, ValueError):
@@ -116,13 +176,14 @@ def build_usgs_postfire_same_frame(xlsx_path, *, max_rows: int | None = None) ->
             gauge_km = None
         spatial_cell = f"{math.floor(latitude)}_ {math.floor(longitude)}".replace(" ", "")
 
+        key = f"{segment}:{first.isoformat()}"
         sample = {
-            "sample_id": f"usgs-postfire:{row.get('Fire_SegID')}:{storm_date.isoformat()}",
             "hazard_type": "debris_flow",
             "label": "event" if response == "1" else "non_event",
-            "time": f"{storm_date.isoformat()}T00:00:00",
-            "time_start": f"{storm_date.isoformat()}T00:00:00",
-            "time_end": f"{storm_date.isoformat()}T23:59:59",
+            "time": first.isoformat(),
+            "time_start": window.start,
+            "time_end": window.end,
+            "source_storm": {name: row.get(name) for name in ("Fire_SegID", "StormDate", "StormStart", "StormEnd")},
             "sample_unit": "storm_basin_segment",
             "time_window_granularity": "event",
             "observation_system": USGS_POSTFIRE_SYSTEM,
@@ -140,7 +201,6 @@ def build_usgs_postfire_same_frame(xlsx_path, *, max_rows: int | None = None) ->
             "source_id": USGS_POSTFIRE_SOURCE_ID,
             "source_name": USGS_POSTFIRE_SYSTEM,
             "source_link": f"https://doi.org/{USGS_POSTFIRE_DOI}",
-            "observation_record_ref": f"ofr20161106:{row.get('Fire_SegID')}:{storm_date.isoformat()}",
             "observation_basis": (
                 "野外核实的火后水文响应：Response=1 表示发生泥石流"
                 if response == "1"
@@ -149,7 +209,7 @@ def build_usgs_postfire_same_frame(xlsx_path, *, max_rows: int | None = None) ->
             "semantics": "同一场暴雨 × 同一火场流域段、同一野外核实流程；"
             "作者提示该清单时空范围有限，不能当作所有流域所有火后暴雨的完整记录；"
             "经纬度由 UTM 换算，不是实测经纬度",
-            "evidence_class": EVIDENCE_CONFIRMED,
+            "evidence_class": "confirmed_event" if response == "1" else EVIDENCE_CONFIRMED,
             "confidence": "medium",
             "quality": {
                 "has_time": True,
@@ -157,6 +217,9 @@ def build_usgs_postfire_same_frame(xlsx_path, *, max_rows: int | None = None) ->
                 "region_level": False,
                 "time_precision": "date_only",
                 "event_timezone": "unknown",
+                "storm_window_status": window.status,
+                "storm_window_precision": "minute" if window.status == "verified" else "date_only",
+                "storm_window_timezone": "GMT" if window.status == "verified" else "unknown",
                 # 降雨协变量来自源表的雨量计：匹配误差取"雨量计到流域的距离"
                 "covariate_reliability": (
                     "high"
@@ -186,10 +249,29 @@ def build_usgs_postfire_same_frame(xlsx_path, *, max_rows: int | None = None) ->
             "fire_name": row.get("Fire Name"),
             "database_split": row.get("Database"),
         }
-        if response == "1":
-            positives.append(sample)
-        else:
-            negative_candidates.append(sample)
+        groups[key][window.start, window.end].append(sample)
+
+    # 先按整张表判定歧义，因而行序和 max_rows 不会改变已有的样本编号。
+    counts: Counter[str] = Counter()
+    for key, windows in groups.items():
+        for (start, end), records in windows.items():
+            sample = records[0]
+            status = sample["quality"]["storm_window_status"]
+            if any(other != sample for other in records[1:]) or (len(windows) > 1 and status != "verified"):
+                problems.append({"row": key, "reason": "同日同流域段记录冲突，无法唯一确定暴雨场次", "count": len(records)})
+                continue
+            if len(records) > 1:
+                problems.append({"row": key, "reason": "重复行，仅保留一条", "count": len(records) - 1})
+            if max_rows is not None and len(positives) + len(negative_candidates) >= max_rows:
+                continue
+            identity = key
+            if len(windows) > 1:
+                stamps = [datetime.fromisoformat(t).strftime("%Y%m%dT%H%M%SZ") for t in (start, end)]
+                identity += f":{stamps[0]}-{stamps[1]}"
+            sample["sample_id"] = f"usgs-postfire:{identity}"
+            sample["observation_record_ref"] = f"ofr20161106:{identity}"
+            counts[status] += 1
+            (positives if sample["label"] == "event" else negative_candidates).append(sample)
 
     negatives = build_negative_samples("debris_flow", negative_candidates)
     return {
@@ -202,6 +284,7 @@ def build_usgs_postfire_same_frame(xlsx_path, *, max_rows: int | None = None) ->
         "negatives": negatives["admitted"],
         "rejected_negatives": negatives["rejected"],
         "cross_file_conflicts": problems,
+        "storm_window_counts": dict(counts),
     }
 
 

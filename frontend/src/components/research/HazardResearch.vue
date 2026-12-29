@@ -4,37 +4,31 @@
  *
  * 同步研判返回报告，后台任务按运行编号恢复。演练和上报只预填研究条件。
  */
-import { message, Alert as AAlert, Button as AButton, Checkbox as ACheckbox, Input as AInput, Modal as AModal, Select as ASelect, Spin as ASpin, Textarea as ATextarea } from 'ant-design-vue'
+import { Alert as AAlert, Button as AButton, Checkbox as ACheckbox, Input as AInput, Modal as AModal, Select as ASelect, Spin as ASpin, Textarea as ATextarea } from 'ant-design-vue'
 import { PlayCircleOutlined, PlusOutlined, DeleteOutlined, EyeOutlined } from '@ant-design/icons-vue'
-import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 
 import {
   emptyHazardDraft,
   HAZARD_LIMITS,
   HAZARD_IMAGE_LIMITS,
-  preflightHazardWorkflow,
   resolveStudyRegion,
-  runHazardWorkflow,
-  runHazardWorkflowMulti,
-  toHazardWorkflowBody,
-  describeHazardError,
   uploadHazardImage,
   deleteHazardImage,
   type AgentCallLogEntry,
   type ErrorHistoryEntry,
-  type HazardWorkflowReport,
-  type HazardMultiWorkflowResponse,
   type HazardImageMeta,
 } from '@/api/hazards'
-import { REVIEW_STATUS_LABELS } from '@/api/hazardsReview'
+import { useResearchRuns } from './useResearchRuns'
 import { HAZARD_LABELS, type HazardType } from '@/api/types'
 import { formatOperatingTime } from '@/utils/clock'
 
 import AgentResultPanel from './AgentResultPanel.vue'
 import ReportDocument from './ReportDocument.vue'
+import type { StudyKind } from '@/api/hazards'
 import ReportOverview from './ReportOverview.vue'
 import AsyncRunPanel from './AsyncRunPanel.vue'
-import { createHazardRun, listHazardRuns, RUN_STATUS_LABELS, type HazardRunSummary } from '@/api/hazardsRuns'
+import { RUN_STATUS_LABELS } from '@/api/hazardsRuns'
 import ResearchTopology from './ResearchTopology.vue'
 import {
   AGENT_RESULT_KEY,
@@ -56,109 +50,48 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{ (event: 'entry-consumed'): void }>()
 const entryHint = ref('')
-const topologyOpen = ref(!(typeof window !== 'undefined' && window.matchMedia?.('(max-width: 720px)').matches))
-const asyncSection = ref<HTMLElement | null>(null)
+const showAllRuns = ref(false)
+const historyQuery = ref('')
+const topologyOpen = ref(false)
 const formSection = ref<HTMLElement | null>(null)
-const draft = ref(emptyHazardDraft())
-const report = ref<HazardWorkflowReport | null>(null)
-const running = ref(false)
-const failure = ref<string | null>(null)
-const resultsRef = ref<HTMLElement | null>(null)
-const multiResultsRef = ref<HTMLElement | null>(null)
-/** 多灾种响应（阶段 18）：每个灾种独立跑完整闭环，不合并成单一结论。 */
-const multiReport = ref<HazardMultiWorkflowResponse | null>(null)
-/** 显式选中的多个灾种；留空且未开自动识别时仍走单灾种入口（既有行为不变）。 */
-const hazardTypes = ref<string[]>([])
-/** 由研究内容自动识别灾种（只认注册表的五类；识别不到后端会 422 并说明）。 */
-const autoInferHazards = ref(false)
-/** 异步任务模式（阶段 19）：创建任务 → 后台执行 → 轮询真实状态。 */
-const asyncMode = ref(false)
-const runIds = ref<string[]>([])
-const asyncReports = ref<Record<string, Record<string, unknown>>>({})
-/** 异步任务的结果数组（给多灾种总览用）。 */
-const asyncRunResults = computed(() =>
-  runIds.value.flatMap((id) => asyncReports.value[id] ? [asyncReports.value[id]] : []).map((payload) => ({
-    hazard_type: String((payload as Record<string, unknown>).hazard_type ?? ''),
-    task_status: String((payload as Record<string, unknown>).task_status ?? ''),
-    error_message: String((payload as Record<string, unknown>).error_message ?? ''),
-    final_report: (payload as Record<string, unknown>).final_report as never,
-  })),
-)
-const activeReports = computed(() => {
-  if (report.value) return [report.value]
-  if (multiReport.value) return multiReport.value.results
-  return runIds.value.flatMap((id) => {
-    const payload = asyncReports.value[id]
-    return payload ? [payload as unknown as HazardWorkflowReport] : []
+const {
+  asyncSection, draft, report, running, failure, resultsRef, multiResultsRef,
+  multiReport, hazardTypes, autoInferHazards, asyncMode, runIds, asyncReports,
+  asyncRunResults, activeReports, reviewLinks, reviewError, recentRuns,
+  loadStoredRunIds, onRunFinished, onRunFailed, selectRuns, resumeRun, run,
+} = useResearchRuns(() => emit('entry-consumed'))
+draft.value.study_kind = 'history'
+
+const goals = [
+  { id: 'auto', name: '自动识别', hint: '按研究请求选择目标。未指明目标时沿用下方的执行模式。' },
+  { id: 'history', name: '历史灾害', hint: '核验目录和空间范围，统计事件年份、地点与触发因素。' },
+  { id: 'terrain', name: '地形环境', hint: '按区域提取高程、坡度和沟道，核对河网与冰川覆盖。' },
+  { id: 'susceptibility', name: '易发性', hint: '筛查候选区，比较正负样本。缺少本地对照时不划分等级。' },
+  { id: 'reconstruction', name: '事件复原', hint: '按日期和地点核对降水。留空时取最近的目录事件，可选吉隆县 2026-08-26 查看同期雨量。' },
+] as const
+const goal = computed(() => goals.find(item => item.id === draft.value.study_kind) ?? goals[0])
+const offline = computed(() => goal.value.id !== 'auto')
+function selectGoal(id: StudyKind) {
+  if (goal.value.id !== id) draft.value.analysis_time = ''
+  draft.value.study_kind = id
+  if (id !== 'auto') {
+    draft.value.task_type = 'full_analysis'
+    draft.value.require_simulation = false
+  }
+}
+function goalName(id?: StudyKind | null) {
+  if (id === 'live') return '实时研判'
+  return goals.find(item => item.id === id && id !== 'auto')?.name ?? ''
+}
+const matchedRuns = computed(() => {
+  const terms = historyQuery.value.trim().toLowerCase().split(/\s+/)
+  return recentRuns.value.filter(item => {
+    const hazard = HAZARD_LABELS[item.hazard_type as HazardType] ?? item.hazard_type
+    const text = [item.region, hazard, goalName(item.study_kind), item.run_id].join(' ').toLowerCase()
+    return terms.every(term => text.includes(term))
   })
 })
-const reviewLinks = computed(() => activeReports.value.flatMap((result) => {
-  const hazard = HAZARD_LABELS[result.hazard_type as HazardType] ?? result.hazard_type
-  return [
-    { label: '防范建议', draft: result.final_report?.response_advice },
-    { label: '风险提示', draft: result.warning_result },
-  ].flatMap(({ label, draft }) => {
-    const id = draft?.review_id
-    if (typeof id !== 'string' || !id) return []
-    const status = String(draft?.review_status ?? 'ai_draft')
-    return [{ id, hazard, label, status, text: REVIEW_STATUS_LABELS[status] ?? '状态待核实' }]
-  })
-}))
-const reviewError = computed(() => activeReports.value.find((item) => item.review_error)?.review_error)
-const recentRuns = ref<HazardRunSummary[]>([])
-const RUNS_STORAGE_KEY = 'aegis.hazard.run_ids'
-
-function loadStoredRunIds(): string[] {
-  try {
-    const raw = window.localStorage.getItem(RUNS_STORAGE_KEY)
-    const parsed = raw ? JSON.parse(raw) : []
-    return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === 'string' && /^run_[a-f0-9]{16}$/.test(item)) : []
-  } catch {
-    return []
-  }
-}
-
-function storeRunIds(ids: string[]): void {
-  try {
-    window.localStorage.setItem(RUNS_STORAGE_KEY, JSON.stringify(ids))
-  } catch {
-    // 存不了就算了：任务本身在后端，刷新后仍可用「最近任务」找回
-  }
-}
-
-async function refreshRecentRuns(): Promise<void> {
-  try {
-    recentRuns.value = (await listHazardRuns(10)).runs
-  } catch {
-    recentRuns.value = []
-  }
-}
-
-function onRunFinished(payload: { runId: string; report: Record<string, unknown> }): void {
-  if (!runIds.value.includes(payload.runId)) return
-  asyncReports.value = { ...asyncReports.value, [payload.runId]: payload.report }
-  void refreshRecentRuns()
-}
-
-function onRunFailed(payload: { runId: string; error: string }): void {
-  failure.value = `任务 ${payload.runId} 失败：${payload.error}`
-  void refreshRecentRuns()
-}
-
-function selectRuns(ids: string[]): void {
-  runIds.value = ids
-  asyncReports.value = {}
-  report.value = null
-  multiReport.value = null
-  failure.value = null
-}
-
-function resumeRun(runId: string): void {
-  if (runIds.value.length !== 1 || runIds.value[0] !== runId) selectRuns([runId])
-  storeRunIds([runId])
-  emit('entry-consumed')
-  void nextTick(() => asyncSection.value?.scrollIntoView?.({ block: 'start' }))
-}
+const visibleRuns = computed(() => showAllRuns.value ? matchedRuns.value : matchedRuns.value.slice(0, 5))
 
 watch(() => props.entry, async (entry, old, onCleanup) => {
   if (entry?.run) {
@@ -169,7 +102,9 @@ watch(() => props.entry, async (entry, old, onCleanup) => {
     selectRuns([])
     const type = HAZARD_OPTIONS.find((item) => item.value === entry.hazard)
     const origin = `${entry.origin}区划 ${entry.regionCode}`
-    draft.value = emptyHazardDraft()
+    hazardTypes.value = []
+    autoInferHazards.value = false
+    draft.value = { ...emptyHazardDraft(), study_kind: 'history' }
     if (type) draft.value.hazard_type = type.value
     entryHint.value = `${origin} · 正在核对平台站点表…`
     let active = true
@@ -187,8 +122,6 @@ watch(() => props.entry, async (entry, old, onCleanup) => {
     entryHint.value = ''
   }
 }, { immediate: true })
-
-onMounted(refreshRecentRuns)
 
 // ---------- 图片上传（可选功能；不影响纯文本流程） ----------
 const images = ref<HazardImageMeta[]>([])
@@ -1097,7 +1030,7 @@ const taskHint = computed<string>(() => {
   const meta = taskTypeMeta(draft.value.task_type)
   if (meta === null) return ''
   const names = meta.agents.map((id) => RESEARCH_AGENTS.find((agent) => agent.id === id)?.name ?? id)
-  return `将串行调度：${names.join(' → ')}`
+  return `默认流程 · ${names.join(' → ')}。实际按研究请求调整。`
 })
 
 /**
@@ -1144,83 +1077,6 @@ const rawReportText = computed<string>(() => {
     return '（报告无法序列化为 JSON）'
   }
 })
-
-async function run(): Promise<void> {
-  if (running.value) return
-  const body = toHazardWorkflowBody(draft.value)
-  const useMulti = autoInferHazards.value || hazardTypes.value.length > 1
-
-  if (!useMulti) {
-    const blocked = preflightHazardWorkflow(body)
-    if (blocked !== '') {
-      failure.value = blocked
-      message.error(blocked)
-      return
-    }
-  } else if (autoInferHazards.value && body.user_request.trim() === '') {
-    // 自动识别必须有研究内容可认；没有就如实拦下，不替用户猜灾种
-    const blocked = '已勾选「由研究内容自动识别灾种」，但研究内容为空：请先写明要研究什么。'
-    failure.value = blocked
-    message.error(blocked)
-    return
-  }
-
-  running.value = true
-  failure.value = null
-  try {
-    if (asyncMode.value) {
-      // 异步：创建任务后立即返回，进度由 AsyncRunPanel 轮询真实状态
-      const created = await createHazardRun({
-        hazard_types: autoInferHazards.value ? [] : hazardTypes.value.length > 0 ? [...hazardTypes.value] : [draft.value.hazard_type],
-        task_type: body.task_type,
-        region: body.region,
-        user_request: body.user_request,
-        analysis_time: body.analysis_time,
-        require_simulation: body.require_simulation,
-        image_ids: body.image_ids,
-        timeout_ms: body.timeout_ms,
-      })
-      selectRuns(created.runs.map((item) => item.run_id))
-      emit('entry-consumed')
-      storeRunIds(runIds.value)
-      await nextTick()
-      asyncSection.value?.scrollIntoView?.({ block: 'start' })
-      void refreshRecentRuns()
-    } else if (useMulti) {
-      const result = await runHazardWorkflowMulti({
-        hazard_types: autoInferHazards.value ? [] : [...hazardTypes.value],
-        task_type: body.task_type,
-        region: body.region,
-        user_request: body.user_request,
-        event_id: body.event_id,
-        analysis_time: body.analysis_time,
-        require_simulation: body.require_simulation,
-        timeout_ms: body.timeout_ms,
-        image_ids: body.image_ids,
-      })
-      selectRuns([])
-      storeRunIds([])
-      emit('entry-consumed')
-      multiReport.value = result
-      await nextTick()
-      multiResultsRef.value?.scrollIntoView({ behavior: 'smooth', block: 'start' })
-    } else {
-      const result = await runHazardWorkflow(body)
-      selectRuns([])
-      storeRunIds([])
-      emit('entry-consumed')
-      report.value = result
-      // 闭环同步执行完成后，把结果区带到视野里——结果在表单下方，不滚过去会以为没跑出来。
-      await nextTick()
-      resultsRef.value?.scrollIntoView({ behavior: 'smooth', block: 'start' })
-    }
-  } catch (error) {
-    failure.value = describeHazardError(error)
-    message.error(failure.value)
-  } finally {
-    running.value = false
-  }
-}
 </script>
 
 <template>
@@ -1229,7 +1085,7 @@ async function run(): Promise<void> {
       <header class="research__head">
         <h2 class="research__title">智能体研究</h2>
         <p class="research__caption">
-          选择灾种和区域，同步查看报告或提交后台研判。防范建议与风险提示分别送审。
+          选择研究目标、灾种和区域。可直接查看报告，或提交后台任务再回来查看。
         </p>
       </header>
 
@@ -1237,26 +1093,35 @@ async function run(): Promise<void> {
         <h3 class="research__card-title">
           <button type="button" class="research__topology-toggle" :aria-expanded="topologyOpen"
             aria-controls="research-topology" @click="topologyOpen = !topologyOpen">
-            <span>编排关系 · {{ RESEARCH_AGENTS.length }} 个智能体</span>
+            <span>{{ offline ? '专题流程 · 3 个智能体' : '可用智能体 · ' + RESEARCH_AGENTS.length + ' 个' }}</span>
             <span>{{ topologyOpen ? '收起' : '展开' }}</span>
           </button>
         </h3>
         <div v-show="topologyOpen" id="research-topology">
           <p class="research__hint">连线表示数据传递，字段对应后端交接键。软依赖标为「可选」。</p>
-          <ResearchTopology />
+          <ResearchTopology :offline="offline" />
         </div>
       </section>
 
       <section ref="formSection" class="research__card">
         <h3 class="research__card-title">发起研究</h3>
         <p v-if="entryHint" class="research__hint" data-testid="research-origin">{{ entryHint }}</p>
-        <div class="research__form">
+        <div class="goals">
+          <div class="goals__head"><strong>研究目标</strong><span>{{ offline ? '本地资料 · 跳过现场研判' : '根据请求选择执行流程' }}</span></div>
+          <div role="group" aria-label="研究目标" class="goals__list">
+            <button v-for="item in goals" :key="item.id" type="button" :aria-pressed="goal.id === item.id"
+              :disabled="running" @click="selectGoal(item.id)">{{ item.name }}</button>
+          </div>
+          <p aria-live="polite">{{ goal.hint }}</p>
+          <div v-if="offline" class="goals__flow">数据核验 <span>→</span> 专题分析 <span>→</span> 证据复核</div>
+        </div>
+        <div class="research__form" :class="{ 'research__form--replay': goal.id === 'reconstruction' }">
           <label class="research__field">
             <span class="research__label">灾种 <em>必填</em></span>
-            <a-select v-model:value="draft.hazard_type" :options="HAZARD_OPTIONS" :disabled="running" aria-label="灾种" />
+            <a-select v-model:value="draft.hazard_type" :options="HAZARD_OPTIONS" :disabled="running || autoInferHazards || hazardTypes.length > 0" aria-label="灾种" />
           </label>
-          <label class="research__field research__field--wide">
-            <span class="research__label">多灾种 / 自动识别 <em>可选</em></span>
+          <details class="research__advanced more-options">
+            <summary class="research__advanced-label">多灾种与自动识别 {{ autoInferHazards ? '· 已启用自动识别' : hazardTypes.length ? '· 已选 ' + hazardTypes.length + ' 个灾种' : '' }}</summary>
             <a-select
               v-model:value="hazardTypes"
               mode="multiple"
@@ -1266,23 +1131,24 @@ async function run(): Promise<void> {
               data-testid="research-hazard-types"
             />
             <a-checkbox v-model:checked="autoInferHazards" :disabled="running" data-testid="research-auto-infer">
-              由研究内容自动识别灾种（只认注册表的五类；识别不到会明确提示，不猜）
+              根据研究请求自动识别灾种
             </a-checkbox>
             <span class="research__hint">
-              选了两个及以上灾种、或勾选自动识别时走多灾种入口：每个灾种独立研判、独立结论。
+              这里的选择优先于单灾种，多个灾种分别生成报告。
             </span>
-            <a-checkbox v-model:checked="asyncMode" :disabled="running" data-testid="research-async-mode">
-              异步执行（创建任务后后台跑，可离开页面；刷新后可恢复）
-            </a-checkbox>
-          </label>
-          <label class="research__field">
-            <span class="research__label">任务类型</span>
+          </details>
+          <label v-if="!offline" class="research__field">
+            <span class="research__label">执行模式</span>
             <a-select v-model:value="draft.task_type" :options="TASK_OPTIONS" :disabled="running" aria-label="任务类型" />
             <span v-if="taskHint !== ''" class="research__hint">{{ taskHint }}</span>
           </label>
           <label class="research__field">
-            <span class="research__label">区域</span>
+            <span class="research__label">区域 <em v-if="offline">必填</em></span>
             <a-input v-model:value="draft.region" :disabled="running" :maxlength="HAZARD_LIMITS.region.max" placeholder="如 西藏波密" aria-label="区域" />
+          </label>
+          <label v-if="goal.id === 'reconstruction'" class="research__field">
+            <span class="research__label">事件日期 <em>可选</em></span>
+            <a-input v-model:value="draft.analysis_time" :disabled="running" type="date" aria-label="事件日期" />
           </label>
           <label class="research__field research__field--wide">
             <span class="research__label">研究请求</span>
@@ -1290,7 +1156,7 @@ async function run(): Promise<void> {
           </label>
 
           <!-- 可选：图片上传。不上传不影响纯文本分析。 -->
-          <div class="research__field research__field--wide">
+          <div v-show="!offline" class="research__field research__field--wide">
             <span class="research__label">现场/遥感图片 <em>可选</em></span>
             <div class="research__upload">
               <input
@@ -1332,7 +1198,7 @@ async function run(): Promise<void> {
             <p v-if="imageError !== null" class="research__error" role="alert" data-testid="research-image-error">{{ imageError }}</p>
           </div>
 
-          <label class="research__field research__field--wide">
+          <label v-if="!offline" class="research__field research__field--wide">
             <a-checkbox v-model:checked="draft.require_simulation" :disabled="running">强制包含模拟推演</a-checkbox>
           </label>
 
@@ -1343,7 +1209,7 @@ async function run(): Promise<void> {
                 <span class="research__label">事件编号</span>
                 <a-input v-model:value="draft.event_id" :disabled="running" placeholder="留空由后端生成" aria-label="事件编号" />
               </label>
-              <label class="research__field">
+              <label v-if="!offline" class="research__field">
                 <span class="research__label">研判时间</span>
                 <a-input v-model:value="draft.analysis_time" :disabled="running" :maxlength="HAZARD_LIMITS.analysis_time.max" placeholder="如 2026-11-30 10:00" aria-label="研判时间" />
               </label>
@@ -1352,10 +1218,12 @@ async function run(): Promise<void> {
         </div>
 
         <div class="research__submit">
-          <p class="research__hint">闭环同步执行，五条腿串行，最长约 5 分钟；请勿在等待中关闭页面。</p>
+          <a-checkbox v-model:checked="asyncMode" :disabled="running" data-testid="research-async-mode">
+            后台运行并保存报告
+          </a-checkbox>
           <a-button type="primary" :loading="running" :disabled="running" data-testid="research-run" @click="run">
             <template #icon><PlayCircleOutlined aria-hidden="true" /></template>
-            {{ running ? '闭环执行中…' : '发起研究' }}
+            {{ running ? '正在执行…' : asyncMode ? '提交后台任务' : '发起研究' }}
           </a-button>
         </div>
         <p v-if="failure !== null" class="research__error" role="alert" data-testid="research-error">{{ failure }}</p>
@@ -1379,7 +1247,7 @@ async function run(): Promise<void> {
 
       <div v-if="runIds.length || reviewLinks.length || reviewError" ref="asyncSection" class="research__active">
         <section v-if="reviewLinks.length || reviewError" class="research__card" aria-label="研究审核">
-          <h3 class="research__card-title">人工审核</h3>
+          <h3 class="research__card-title">{{ reviewLinks.length && reviewLinks.every(link => link.archived) ? '验收草稿' : '人工审核' }}</h3>
           <p v-if="reviewError" role="alert">{{ reviewError }}</p>
           <div class="research__reviews">
             <template v-for="link in reviewLinks" :key="link.id">
@@ -1398,42 +1266,52 @@ async function run(): Promise<void> {
           <!-- 多个灾种：先给总览（结论/建议/要补的数据），各灾种明细默认折叠 -->
           <ReportOverview
             v-if="asyncRunResults.length > 1"
-            :results="asyncRunResults as any"
+            :results="asyncRunResults"
             :region="activeReports[0]?.region ?? ''"
             :user-request="''"
           />
           <div v-else v-for="(payload, runId) in asyncReports" :key="runId" class="research__async-report">
-            <h4 class="research__card-title">研判报告</h4>
+            <h4 class="research__card-title">{{ payload.final_report.study ? '研究报告' : '研判报告' }}</h4>
             <ReportDocument
-              v-if="(payload as any)?.final_report?.report_document"
-              :document="(payload as any).final_report.report_document"
+              v-if="payload.final_report.report_document"
+              :document="payload.final_report.report_document"
             />
             <p v-else class="research__hint">该任务没有产出报告文档。</p>
           </div>
         </section>
       </div>
       <section v-if="recentRuns.length > 0" class="research__card" data-testid="research-recent-runs">
-        <h3 class="research__card-title">最近任务</h3>
-        <ul class="research__limits">
-          <li v-for="item in recentRuns" :key="item.run_id">
-            <span :title="item.run_id">{{ item.region || '区域未指定' }} · {{ HAZARD_LABELS[item.hazard_type as HazardType] ?? item.hazard_type }} ｜ {{ RUN_STATUS_LABELS[item.status] ?? item.status }} · {{ formatOperatingTime(item.created_at) }}</span>
-            <a-button size="small" :disabled="running" @click="resumeRun(item.run_id)">恢复查看</a-button>
+        <div class="recent-head">
+          <h3 class="research__card-title">最近任务 · {{ recentRuns.length }} 项</h3>
+          <input v-model="historyQuery" type="search" aria-label="筛选最近任务" placeholder="地区、灾种、目标或任务编号" />
+          <span v-if="historyQuery.trim()" role="status">匹配 {{ matchedRuns.length }} 项</span>
+          <a-button v-if="matchedRuns.length > 5" size="small" :aria-expanded="showAllRuns" @click="showAllRuns = !showAllRuns">
+            {{ showAllRuns ? '收起任务' : `展开${historyQuery.trim() ? '匹配的' : '最近'} ${matchedRuns.length} 项` }}
+          </a-button>
+        </div>
+        <ul class="recent-runs">
+          <li v-for="item in visibleRuns" :key="item.run_id" :class="{ selected: runIds.includes(item.run_id) }">
+            <strong>{{ item.region || '区域未指定' }} · {{ HAZARD_LABELS[item.hazard_type as HazardType] ?? item.hazard_type }}<template v-if="goalName(item.study_kind)"> · {{ goalName(item.study_kind) }}</template></strong>
+            <code>{{ item.run_id }}</code>
+            <span class="recent-state" :data-status="item.status">{{ item.study_kind === 'live' && item.task_status === 'insufficient_data' ? '已跳过' : RUN_STATUS_LABELS[item.status] ?? item.status }}</span>
+            <time :datetime="item.created_at">{{ item.origin === 'acceptance' ? '验收归档 · ' : '' }}{{ formatOperatingTime(item.created_at) }}</time>
+            <a-button size="small" :disabled="running" @click="resumeRun(item.run_id)">查看任务</a-button>
           </li>
         </ul>
       </section>
 
       <div v-if="running" class="research__empty research__running" data-testid="research-loading" role="status">
         <a-spin size="small" />
-        <span>闭环执行中：五个智能体串行调度，最长约 5 分钟，请勿关闭页面…</span>
+        <span>正在按研究目标调度智能体，请保持页面打开…</span>
       </div>
 
-      <div v-else-if="!runIds.length && report === null && multiReport === null" class="research__empty" data-testid="research-empty" role="status">
+      <div v-else-if="!recentRuns.length && !runIds.length && report === null && multiReport === null" class="research__empty" data-testid="research-empty" role="status">
         尚未运行。选择灾种与任务类型后点「发起研究」。
       </div>
 
       <div v-else-if="multiReport !== null" ref="multiResultsRef" class="research__results-root" data-testid="research-multi">
         <ReportOverview
-          :results="multiReport.results as any"
+          :results="multiReport.results"
           :region="multiReport.region"
           :user-request="multiReport.user_request"
           :aggregate-status="multiReport.aggregate.task_status"
@@ -1441,6 +1319,11 @@ async function run(): Promise<void> {
         />
       </div>
 
+      <div v-else-if="report?.final_report.study" ref="resultsRef" class="research__results-root">
+        <section class="research__card" data-testid="research-report-document">
+          <ReportDocument :document="report.final_report.report_document" />
+        </section>
+      </div>
       <div v-else-if="report !== null" ref="resultsRef" class="research__results-root">
         <section v-if="report.final_report.report_document" class="research__card" data-testid="research-report-document">
           <h3 class="research__card-title">研判报告（八段）</h3>
@@ -2070,6 +1953,19 @@ async function run(): Promise<void> {
 </template>
 
 <style scoped>
+.goals { color: var(--aeg-color-text); }
+.goals__head, .goals__flow { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.goals__head { justify-content: space-between; }
+.goals__head span, .goals p { color: var(--aeg-color-text-muted); font-size: 13px; }
+.goals p { margin: 8px 0; line-height: 1.65; }
+.goals__list { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+.goals button { flex: 1 0 84px; padding: 10px 5px; background: var(--aeg-color-sunken); color: inherit;
+  border: 1px solid var(--aeg-color-border-surface); border-radius: 12px; cursor: pointer; font: inherit; font-size: 14px; }
+.goals button:hover, .goals button[aria-pressed="true"] { border-color: var(--aeg-color-status-info); }
+.goals button[aria-pressed="true"] { background: linear-gradient(120deg, #49d5ff36, #538bfa38); font-weight: 700;
+  box-shadow: inset 0 0 14px #46beee28, 0 3px 12px #368ad91a; }
+.goals__flow { font-size: 13px; }
+.goals__flow span { color: var(--aeg-color-status-info); }
 .research {
   position: absolute;
   inset: 0;
@@ -2244,6 +2140,14 @@ async function run(): Promise<void> {
 .research__form--nested {
   margin-top: var(--aeg-space-s2);
 }
+@media (min-width: 850px) {
+  .research__form--replay { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+.more-options { order: 1; min-width: 0; }
+.more-options ~ details { order: 2; }
+.more-options :deep(.ant-select) { width: 100%; margin: 8px 0; }
+.more-options .research__hint { display: block; }
+.research__advanced-label { padding: 5px 0; }
 .research__field {
   display: flex;
   flex-direction: column;
@@ -2369,6 +2273,52 @@ async function run(): Promise<void> {
   grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
   gap: var(--aeg-space-s3);
 }
+.recent-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  color: var(--aeg-color-text-secondary);
+}
+.recent-head input {
+  width: min(100%, 22rem);
+  padding: 8px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--aeg-color-border-surface);
+  color: var(--aeg-color-text);
+  background: var(--aeg-color-sunken);
+  font: inherit;
+  font-size: 13px;
+}
+.recent-head input::placeholder { color: var(--aeg-color-text-secondary); }
+.recent-runs {
+  container-type: inline-size;
+  padding: 0;
+  margin: 0;
+  list-style: none;
+  color: var(--aeg-color-text-secondary);
+  font-size: 13px;
+}
+.recent-runs li {
+  display: grid;
+  grid-template-columns: minmax(11rem, 1fr) 12rem 6rem minmax(15rem, 1fr) auto;
+  gap: 8px 14px;
+  align-items: center;
+  padding: 10px 8px;
+  border-top: 1px solid var(--aeg-color-border-surface);
+}
+.recent-runs strong { color: var(--aeg-color-text); overflow-wrap: anywhere; }
+.recent-runs code { font-size: 12px; overflow-wrap: anywhere; }
+.recent-runs time { font-variant-numeric: tabular-nums; }
+.recent-runs .selected { background: var(--aeg-color-brand-soft); }
+.recent-state[data-status="completed"] { color: var(--aeg-color-status-success); }
+.recent-state[data-status="partial"] { color: var(--aeg-color-status-warning); }
+@container (max-width: 56rem) {
+  .recent-runs li { grid-template-columns: minmax(0, 1fr) auto; padding-inline: 0; }
+  .recent-state { grid-row: 1; grid-column: 2; justify-self: end; }
+  .recent-runs button { grid-row: 2 / span 2; grid-column: 2; min-height: 36px; }
+  .recent-runs time { font-size: 12px; }
+}
 .research__limits {
   margin: 0;
   padding: 0 0 0 var(--aeg-space-s4);
@@ -2465,6 +2415,11 @@ async function run(): Promise<void> {
   gap: var(--aeg-space-s4);
 }
 @media (max-width: 720px) {
+  .research__submit { margin-top: 0; gap: 6px; }
+  .research__submit :deep(.ant-checkbox-wrapper) { font-size: 13px; }
+  .research__submit :deep(.ant-btn) { padding-inline: 12px; min-height: 40px; }
+  .research__form { gap: 9px; }
+  .goals__list { gap: 5px; }
   .research__form {
     grid-template-columns: minmax(0, 1fr);
   }

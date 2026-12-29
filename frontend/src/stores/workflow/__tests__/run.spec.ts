@@ -579,8 +579,9 @@ describe('运行层：人工核签与数据飞轮', () => {
     await focusedWaiting()
     expect(await runtime().submitDecision('review_1', 'approve', '同意')).toBe(true)
     expect(runtime().instance?.status).toBe('running')
-    expect(editor.error).toContain('实例列表没刷新')
-    expect(editor.error).not.toContain('核签失败')
+    expect(runtime().instancesIssue?.message).toContain('实例列表没刷新')
+    expect(runtime().instancesIssue?.unavailable).toBe(true)
+    expect(editor.error).toBeNull()
   })
 
   it('签掉一张等人签的工单后列表跟着对账', async () => {
@@ -780,6 +781,26 @@ describe('运行层：旁路、中止与实例队列', () => {
     await runtime().loadInstances()
     expect(await runtime().openFirstWaiting()).toBe(false)
     expect(gateway.instance).not.toHaveBeenCalled()
+  })
+
+  it('实例列表重连不覆盖操作错误，迟到的失败也不会让提示复现', async () => {
+    const held = deferred<void>()
+    const offline = new WorkflowError('network_error', 0, '断网')
+    const instances = vi.fn<WorkflowGateway['instances']>()
+      .mockRejectedValueOnce(offline)
+      .mockImplementationOnce(async () => { await held.promise; throw offline })
+      .mockResolvedValue(rows(2))
+    bootstrap({ instances })
+    editor.setError('操作受限')
+    await runtime().syncInstancesQuietly()
+    expect(runtime().instancesIssue?.unavailable).toBe(true)
+    const stale = runtime().syncInstancesQuietly()
+    await runtime().syncInstancesQuietly()
+    held.resolve()
+    await stale
+    expect(runtime().instancesIssue).toBeNull()
+    expect(runtime().instances).toHaveLength(2)
+    expect(editor.error).toBe('操作受限')
   })
 
   it('先发后回的旧队列快照不许把数字往回带', async () => {
