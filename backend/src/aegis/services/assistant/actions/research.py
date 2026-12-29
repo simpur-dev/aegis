@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 from collections.abc import Awaitable, Callable
 from datetime import date
@@ -13,6 +14,7 @@ from aegis.agents.hazards.hazard_inference import infer_hazards
 from aegis.agents.hazards.hazard_registry import HAZARD_CN_NAME
 from aegis.agents.hazards.study_kind import STUDIES, classify_study
 from aegis.domain.operator import OperatorRole
+from aegis.services.access import current_access
 from aegis.services.assistant.actions.research_filters import STUDY_WORDS, TOPIC, ResearchQueryParams, query_args, region_names
 from aegis.services.assistant.base import (
     Action,
@@ -24,6 +26,8 @@ from aegis.services.assistant.base import (
     ImpactPreview,
     ResolvedTargets,
 )
+from aegis.services.runs.evidence import input_version
+from aegis.services.runs.ownership import ProjectStudyError, project_study
 from aegis.services.runs.service import get_run_service
 from aegis.services.runs.store import RunFilters
 from aegis.services.runs.submission import HazardWorkflowRequest
@@ -34,6 +38,12 @@ _START = re.compile(
 )
 _STATUS = {"pending": "等待执行", "running": "执行中", "completed": "已完成", "partial": "部分完成", "failed": "执行失败"}
 _EXAMPLE = "请明确一个区域和一个灾种，例如「发起多智能体研究 西藏波密 泥石流」。多灾种请在研究页选择。"
+
+
+def _check_access(*, write: bool) -> None:
+    access = current_access()
+    if access is not None and (not access.project_id or (write and not access.can_start)):
+        raise ActionError("E_RESEARCH_ACCESS", "当前身份没有相应的科研项目权限。")
 
 
 def match_research(text: str) -> str | None:
@@ -101,6 +111,10 @@ def _summary(record: dict) -> dict:
     }
     row["hazard_label"] = HAZARD_CN_NAME.get(row["hazard_type"] or "", "灾种未识别")
     row["status_label"] = _STATUS.get(row["status"] or "", "状态待核实")
+    row["receipt_ref"] = f"/api/v1/hazards/runs/{row['run_id']}/evidence"
+    version = record.get("input_version") or (record.get("request") or {}).get("input_version")
+    if version:
+        row["input_version"] = version
     if record.get("study_kind") == "live" and row["task_status"] == "insufficient_data":
         row["status_label"] = "已跳过"
     if record.get("origin"):
@@ -138,8 +152,12 @@ class ResearchStart(Action):
         return region
 
     async def preview(self, targets: ResolvedTargets, params: BaseModel, ctx: ActionContext) -> ImpactPreview:
+        _check_access(write=True)
         assert isinstance(params, ResearchStartParams)
-        kind = classify_study(params.user_request)
+        try:
+            kind = project_study(params.model_dump()) if current_access() else classify_study(params.user_request)
+        except ProjectStudyError as exc:
+            raise ActionError("E_RESEARCH_OFFLINE_ONLY", str(exc)) from exc
         if kind in STUDIES:
             return ImpactPreview(
                 channels=("多智能体研究",),
@@ -153,14 +171,24 @@ class ResearchStart(Action):
         )
 
     async def execute(self, targets: ResolvedTargets, params: BaseModel, ctx: ActionContext) -> ActionResult:
+        _check_access(write=True)
         assert isinstance(params, ResearchStartParams)
-        record = await self._submit(
-            HazardWorkflowRequest(
-                region=self._region(params),
-                hazard_type=params.hazard_type,
-                user_request=params.user_request,
-            )
+        request = HazardWorkflowRequest(
+            region=self._region(params),
+            hazard_type=params.hazard_type,
+            user_request=params.user_request,
         )
+        try:
+            if current_access():
+                project_study(request.model_dump())
+                if not ctx.input_version or ctx.input_version != await asyncio.to_thread(input_version):
+                    raise ActionError("E_RESEARCH_VERSION", "研究输入版本已变化或无法核验，请重新发起研究。")
+                request._approved_version = ctx.input_version
+            record = await self._submit(request)
+        except ProjectStudyError as exc:
+            raise ActionError("E_RESEARCH_VERSION", str(exc)) from exc
+        except PermissionError as exc:
+            raise ActionError("E_RESEARCH_ACCESS", "项目权限已变化，请重新确认。") from exc
         return ActionResult(data={"research_runs": [_summary(record)]}, summary="已提交后台研究，可查看进度及报告。")
 
 
@@ -178,6 +206,7 @@ class ResearchQuery(Action):
         self._resolve_code = resolve_code
 
     async def execute(self, targets: ResolvedTargets, params: BaseModel, ctx: ActionContext) -> ActionResult:
+        _check_access(write=False)
         assert isinstance(params, ResearchQueryParams)
         region = params.region
         if region and region.isdigit():
@@ -185,7 +214,6 @@ class ResearchQuery(Action):
             if not region:
                 raise ActionError("E_RESEARCH_REGION", "站点表无法确认该区划，请改用明确的地名。")
         filters = RunFilters(
-            unscoped_only=True,
             include_outcome=not params.run_id,
             run_id=params.run_id,
             regions=region_names(region) if region else None,

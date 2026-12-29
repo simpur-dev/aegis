@@ -1,4 +1,5 @@
 import { message } from 'ant-design-vue'
+import { canStart, enforced } from '@/api/access'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 
 import {
@@ -62,7 +63,7 @@ export function useResearchRuns(onConsumed: () => void) {
   /** 由研究内容自动识别灾种（只认注册表的五类；识别不到后端会 422 并说明）。 */
   const autoInferHazards = ref(false)
   /** 异步任务模式（阶段 19）：创建任务 → 后台执行 → 轮询真实状态。 */
-  const asyncMode = ref(false)
+  const asyncMode = ref(enforced.value)
   const runIds = ref<string[]>([])
   const asyncReports = ref<Record<string, HazardWorkflowReport>>({})
   const asyncRunResults = computed(() =>
@@ -88,9 +89,12 @@ export function useResearchRuns(onConsumed: () => void) {
   }))
   const reviewError = computed(() => activeReports.value.find((item) => item.review_error)?.review_error)
   const recentRuns = ref<HazardRunSummary[]>([])
+  const loadingRecent = ref(false)
+  const recentError = ref('')
   const RUNS_STORAGE_KEY = 'aegis.hazard.run_ids'
 
   function loadStoredRunIds(): string[] {
+    if (enforced.value) return []
     try {
       const raw = window.localStorage.getItem(RUNS_STORAGE_KEY)
       const parsed = raw ? JSON.parse(raw) : []
@@ -101,6 +105,7 @@ export function useResearchRuns(onConsumed: () => void) {
   }
 
   function storeRunIds(ids: string[]): void {
+    if (enforced.value) return
     try {
       window.localStorage.setItem(RUNS_STORAGE_KEY, JSON.stringify(ids))
     } catch {
@@ -111,11 +116,18 @@ export function useResearchRuns(onConsumed: () => void) {
   let recentRequest = 0
   async function refreshRecentRuns(): Promise<void> {
     const id = ++recentRequest
+    loadingRecent.value = true
+    recentError.value = ''
     try {
       const { runs } = await listHazardRuns(100)
       if (id === recentRequest) recentRuns.value = runs
     } catch {
-      if (id === recentRequest) recentRuns.value = []
+      if (id === recentRequest) {
+        recentRuns.value = []
+        recentError.value = '任务列表暂不可用，请核对权限或重试。'
+      }
+    } finally {
+      if (id === recentRequest) loadingRecent.value = false
     }
   }
 
@@ -148,12 +160,12 @@ export function useResearchRuns(onConsumed: () => void) {
   }
 
   let generation = 0
-  onBeforeUnmount(() => { generation++ })
+  onBeforeUnmount(() => { generation++; recentRequest++ })
   onMounted(refreshRecentRuns)
 
   async function run(): Promise<void> {
-    if (running.value) return
-    const request = prepareResearchRequest(draft.value, hazardTypes.value, autoInferHazards.value, asyncMode.value)
+    if (running.value || !canStart.value) return
+    const request = prepareResearchRequest(draft.value, hazardTypes.value, autoInferHazards.value, enforced.value || asyncMode.value)
     if (request.kind === 'invalid') {
       failure.value = request.error
       message.error(request.error)
@@ -165,8 +177,8 @@ export function useResearchRuns(onConsumed: () => void) {
     try {
       if (request.kind === 'background') {
         const created = await createHazardRun(request.body)
-        void refreshRecentRuns()
         if (current !== generation) return
+        void refreshRecentRuns()
         selectRuns(created.runs.map(item => item.run_id))
       } else if (request.kind === 'multi') {
         const result = await runHazardWorkflowMulti(request.body)
@@ -200,6 +212,7 @@ export function useResearchRuns(onConsumed: () => void) {
     asyncSection, draft, report, running, failure, resultsRef, multiResultsRef,
     multiReport, hazardTypes, autoInferHazards, asyncMode, runIds, asyncReports,
     asyncRunResults, activeReports, reviewLinks, reviewError, recentRuns,
+    loadingRecent, recentError, refreshRecentRuns,
     loadStoredRunIds, onRunFinished, onRunFailed, selectRuns, resumeRun, run,
   }
 }

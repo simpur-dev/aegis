@@ -18,6 +18,7 @@
  */
 
 import axios, { AxiosError, type AxiosInstance, type AxiosRequestConfig } from 'axios'
+import { researchRequest } from './access'
 
 import { installServiceToken } from '@/api/serviceToken'
 import { describeValidationDetail } from '@/utils/validationDetail'
@@ -56,7 +57,7 @@ export async function uploadHazardImage(file: File): Promise<HazardImageMeta> {
   const form = new FormData()
   form.append('file', file)
   try {
-    const response = await http.request<HazardImageMeta>({
+    const response = await researchRequest<HazardImageMeta>(http, {
       url: HAZARD_IMAGE_ENDPOINT,
       method: 'post',
       data: form,
@@ -75,7 +76,7 @@ export async function uploadHazardImage(file: File): Promise<HazardImageMeta> {
 
 /** 删除已上传图片（失败不抛出，前端按"本地移除 + 提示"处理）。 */
 export async function deleteHazardImage(imageId: string): Promise<void> {
-  await http.request({ url: `${HAZARD_IMAGE_ENDPOINT}/${encodeURIComponent(imageId)}`, method: 'delete' })
+  await researchRequest(http, { url: `${HAZARD_IMAGE_ENDPOINT}/${encodeURIComponent(imageId)}`, method: 'delete' })
 }
 
 export class HazardApiError extends Error {
@@ -110,7 +111,7 @@ export function describeHazardError(error: unknown): string {
 
 async function dispatch<T>(instance: AxiosInstance, config: AxiosRequestConfig): Promise<T> {
   try {
-    const response = await instance.request<T>(config)
+    const response = await researchRequest<T>(instance, config)
     return response.data
   } catch (error) {
     if (error instanceof AxiosError) {

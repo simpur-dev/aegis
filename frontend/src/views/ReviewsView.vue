@@ -7,6 +7,7 @@
  * 这里不做任何自动判定——状态迁移完全由人工动作驱动。
  */
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { account, canStart, enforced } from '@/api/access'
 import { onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from 'vue-router'
 import { HAZARD_LABELS, type HazardType } from '@/api/types'
 
@@ -37,7 +38,7 @@ const needsKey = ref(false)
 const current = ref<ReviewItem | null>(null)
 const loading = ref(false)
 const error = ref('')
-const reviewer = ref('')
+const reviewer = ref(enforced.value ? account.value : '')
 const note = ref('')
 const editableAdvice = ref<string[]>([])
 const submitting = ref(false)
@@ -56,6 +57,7 @@ function clearDraft(item: ReviewItem): void {
   restored.value = false
 }
 function keepDraft(): boolean {
+  if (enforced.value) return !dirty.value
   const item = current.value
   if (!item) return true
   if (!dirty.value) { clearDraft(item); return true }
@@ -68,6 +70,7 @@ function keepDraft(): boolean {
   } catch { return false }
 }
 function restoreDraft(item: ReviewItem): void {
+  if (enforced.value) return
   try {
     const raw = sessionStorage.getItem(draftKey(item))
     if (!raw) return
@@ -202,7 +205,7 @@ watch(
 )
 
 async function submit(action: ReviewAction): Promise<void> {
-  if (!current.value || current.value.archived || submitting.value || (locked.value && action !== 'revise')) return
+  if (!canStart.value || !current.value || current.value.archived || submitting.value || (locked.value && action !== 'revise')) return
   const selected = current.value
   const request = selection
   if (action === 'modify' && editableAdvice.value.some((text) => !text.trim())) {
@@ -303,6 +306,7 @@ onMounted(() => {
   window.addEventListener('pagehide', keepDraft)
 })
 onBeforeUnmount(() => {
+  selection++
   queueRequest?.abort()
   window.removeEventListener('online', retryQueue)
   window.removeEventListener('pagehide', keepDraft)
@@ -418,7 +422,7 @@ onBeforeUnmount(() => {
       <h3>{{ current.archived ? '原始建议草稿' : locked ? '已发布建议' : '建议草稿（可修改后通过）' }}</h3>
       <ol data-testid="review-advice">
         <li v-for="(_, index) in editableAdvice" :key="index">
-          <textarea :readonly="locked || submitting" v-model="editableAdvice[index]" rows="2"></textarea>
+          <textarea :readonly="!canStart || locked || submitting" v-model="editableAdvice[index]" rows="2"></textarea>
         </li>
       </ol>
 
@@ -426,12 +430,12 @@ onBeforeUnmount(() => {
         已恢复当前标签页的未提交意见。<button type="button" @click="discardDraft(current)">清除草稿</button>
       </p>
       <p v-if="locked && !current.archived" class="review__hint" data-testid="review-published">已发布，原记录只读。修订将在独立草稿中进行，需重新审核。</p>
-      <h3 v-if="!locked">审核意见</h3>
-      <label v-if="!current.archived" class="review__field">
+      <h3 v-if="canStart && !locked">审核意见</h3>
+      <label v-if="canStart && !current.archived" class="review__field">
         <span>审核人</span>
-        <input v-model="reviewer" maxlength="64" data-testid="review-reviewer" placeholder="姓名" />
+        <input v-model="reviewer" :readonly="enforced" maxlength="64" data-testid="review-reviewer" placeholder="姓名" />
       </label>
-      <label v-if="!locked" class="review__field">
+      <label v-if="canStart && !locked" class="review__field">
         <span>意见</span>
         <textarea
           v-model="note"
@@ -441,7 +445,7 @@ onBeforeUnmount(() => {
           placeholder="审核意见（必填建议写明理由）"
         ></textarea>
       </label>
-      <label v-if="needsKey && !current.archived" class="review__field">
+      <label v-if="needsKey && !current.archived && !enforced" class="review__field">
         <span>审核席位个人令牌 · 本次提交后清空</span>
         <input v-model="personalKey" type="password" autocomplete="off" />
       </label>
@@ -449,7 +453,7 @@ onBeforeUnmount(() => {
         {{ error }}
         <button type="button" @click="reloadItem(current.review_id)">重新读取审核单</button>
       </div>
-      <div v-if="!current.archived" class="review__actions">
+      <div v-if="canStart && !current.archived" class="review__actions">
         <button
           v-for="action in (locked ? ['revise'] : ['approve', 'modify', 'reject', 'request_more_evidence', 'publish']) as ReviewAction[]"
           :key="action"

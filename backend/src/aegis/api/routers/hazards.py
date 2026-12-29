@@ -15,15 +15,18 @@ import os
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from aegis.agents.hazards.hazard_inference import resolve_request_hazards
 from aegis.agents.hazards.study_kind import StudyKind
 from aegis.api.deps import get_container
+from aegis.api.routers.hazards_image import validate_image_ids
 from aegis.container import PlatformContainer
 from aegis.domain.enums import Action, AgentType
 from aegis.domain.messages import new_trace_id
 from aegis.errors import AegisError
+from aegis.services.access import current_access
+from aegis.services.runs.ownership import ProjectStudyError, project_study
 from aegis.services.runs.submission import (
     _DEFAULT_DEADLINE_MS,
     _MAX_DEADLINE_MS,
@@ -44,6 +47,7 @@ class HazardMultiWorkflowRequest(BaseModel):
     兼容字段 `hazard_type`：单灾种调用方可以继续用它。
     """
 
+    model_config = ConfigDict(extra="forbid")
     hazard_types: list[str] = Field(default_factory=list, max_length=5)
     study_kind: StudyKind = "auto"
     hazard_type: str = Field(default="", max_length=32)
@@ -85,6 +89,11 @@ def _multi_concurrency() -> int:
     return max(1, min(value, 5))
 
 
+def _require_legacy_workflow() -> None:
+    if current_access() is not None:
+        raise HTTPException(403, detail={"code": "RESEARCH_RUN_REQUIRED", "message": "已认证的项目请通过研究任务运行离线专题。"})
+
+
 def build_router() -> APIRouter:
     router = APIRouter()
 
@@ -116,6 +125,8 @@ def build_router() -> APIRouter:
         闭环找不到承接本体（灾种模块没装配）或某条腿超期/报错时，闭环报告里会如实
         记录（`task_status` / `error_history`）——只有"闭环本体根本不在册"才走 503。
         """
+        _require_legacy_workflow()
+        validate_image_ids(payload.image_ids)
         try:
             reply = await ctn.gateway.dispatch(
                 AgentType.PLAN,
@@ -142,6 +153,8 @@ def build_router() -> APIRouter:
         灾种来源：显式 `hazard_types` 优先；否则从 `user_request` 识别（只认五类）。
         识别不到就 422 并说明——**不猜灾种**。某个灾种失败不影响其他灾种的结果。
         """
+        _require_legacy_workflow()
+        validate_image_ids(payload.image_ids)
         explicit = list(payload.hazard_types) or ([payload.hazard_type] if payload.hazard_type else [])
         resolved = resolve_request_hazards(explicit, payload.user_request)
         hazards = resolved["hazards"]
@@ -251,6 +264,14 @@ def build_router() -> APIRouter:
         灾种解析口径与同步多灾种端点一致：显式 `hazard_types` 优先，否则从研究内容识别
         （只认五类；识别不到 422，不猜）。多灾种时**每个灾种一个独立任务**。
         """
+        if current_access():
+            try:
+                project_study(payload.model_dump())
+            except ProjectStudyError as exc:
+                raise HTTPException(422, detail={"code": "RESEARCH_OFFLINE_ONLY", "message": str(exc)}) from exc
+            except PermissionError as exc:
+                raise HTTPException(403, detail={"code": "RESEARCH_START_FORBIDDEN"}) from exc
+        validate_image_ids(payload.image_ids)
         explicit = list(payload.hazard_types) or ([payload.hazard_type] if payload.hazard_type else [])
         resolved = resolve_request_hazards(explicit, payload.user_request)
         hazards = resolved["hazards"]
@@ -271,13 +292,19 @@ def build_router() -> APIRouter:
         runs = []
         for hazard in hazards:
             single = payload.single_payload(hazard)
-            record = await submit_research_run(ctn, single)
+            try:
+                record = await submit_research_run(ctn, single)
+            except ProjectStudyError as exc:
+                raise HTTPException(409, detail={"code": "RESEARCH_INPUT_UNAVAILABLE", "message": str(exc)}) from exc
+            except PermissionError as exc:
+                raise HTTPException(403, detail={"code": "RESEARCH_START_FORBIDDEN"}) from exc
             runs.append(
                 {
                     "run_id": record["run_id"],
                     "hazard_type": hazard,
                     "status": record["status"],
                     "created_at": record["created_at"],
+                    "input_version": (record.get("request") or {}).get("input_version"),
                 }
             )
         return {
@@ -315,6 +342,16 @@ def build_router() -> APIRouter:
             raise HTTPException(status_code=404, detail={"code": "RUN_NOT_FOUND", "message": f"没有这个任务：{run_id}"})
         return record
 
+    @router.get("/api/v1/hazards/runs/{run_id}/evidence", tags=["hazards"])
+    async def get_research_receipt(run_id: str) -> dict[str, Any]:
+        """本次运行封存的输入与产物回执，旧任务不补推来源。"""
+        from aegis.services.runs import get_run_service
+
+        receipt = await asyncio.to_thread(get_run_service().store.evidence, run_id)
+        if receipt is None:
+            raise HTTPException(404, detail={"code": "RUN_NOT_FOUND", "message": "研究任务不存在"})
+        return receipt
+
     @router.get("/api/v1/hazards/runs/{run_id}/report", tags=["hazards"])
     async def get_hazard_run_report(run_id: str) -> dict[str, Any]:
         """最终报告（任务未结束时 409，不返回半成品冒充结论）。"""
@@ -344,6 +381,9 @@ def build_router() -> APIRouter:
         from aegis.agents.hazards.manager_agent.report_export import render_html, render_markdown
         from aegis.services.runs import get_run_service
 
+        access = current_access()
+        if access is not None and (not access.project_id or not access.can_export):
+            raise HTTPException(403, detail={"code": "RESEARCH_EXPORT_FORBIDDEN"})
         service = get_run_service()
         record = service.status(run_id)
         if record is None:
@@ -367,6 +407,8 @@ def build_router() -> APIRouter:
         """同步链路的导出入口：直接对一份八段式报告文档渲染（不落库、不新增结论）。"""
         from aegis.agents.hazards.manager_agent.report_export import render_html, render_markdown
 
+        if current_access() is not None:
+            raise HTTPException(403, detail={"code": "RESEARCH_EXPORT_RUN_REQUIRED", "message": "请从当前项目的研究任务按编号导出。"})
         document = payload.get("report_document") if isinstance(payload.get("report_document"), dict) else payload
         if not isinstance(document, dict) or not document.get("sections"):
             raise HTTPException(status_code=422, detail={"code": "REPORT_DOCUMENT_REQUIRED", "message": "需要带 sections 的八段式报告文档"})

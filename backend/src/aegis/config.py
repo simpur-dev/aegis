@@ -190,8 +190,13 @@ class Settings(BaseSettings):
     # ---------- P4：强认证 + 外部通知（设计 §14.4） ----------
     #: 按人令牌（`X-Aegis-Operator-Key`）是否启用。默认**关**：D2 定的是声明身份，
     #: 强认证是部署方的安全档位——平台不该替他们决定"人要不要先管起来"。
-    #: 打开后写动作必须有有效令牌（只带席位头 → 401），读动作仍允许匿名。
+    #: 开启后业务读写均需个人凭证与已登记的人员/项目。生产环境强制启用。
     operator_key_auth_enabled: bool = False
+
+    @property
+    def secured_access(self) -> bool:
+        return self.operator_key_auth_enabled or self.env == "prod"
+
     #: 连续认证失败多少次锁定该席位。计数按人存（按哈希存等于换一把随机令牌就清零）。
     operator_key_max_failed_attempts: int = 5
     #: 锁定时长（分钟）。锁定期内一律拒，正确令牌也拒——锁定的目的是拖慢爆破。

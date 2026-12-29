@@ -149,6 +149,11 @@ def create_app(settings: Settings | None = None, *, container: PlatformContainer
         allow_headers=["*"],
     )
 
+    from aegis.api import access
+
+    app.add_middleware(access.AccessMiddleware)
+    app.include_router(access.build_router())
+
     @app.middleware("http")
     async def enforce_service_token(request: Request, call_next: Any) -> Any:
         """§4.8.1：配了 `service_token` 就整个业务 API 面都要带凭据（常量时间比对）；没配则照旧开放。
@@ -162,6 +167,11 @@ def create_app(settings: Settings | None = None, *, container: PlatformContainer
         天然开放；`/mcp/` 工具面在 ASGI 包层里自闸（同一把令牌、同一个 `presented_token`）。
         CORS 预检不带凭据也不该带，按 `OPTIONS` 放行给 CORSMiddleware 处理。
         """
+        if cfg.secured_access and request.method == "GET" and request.url.path in access.AGENT_READS:
+            expected = getattr(getattr(app.state, "container", None), "agent_read_token", "")
+            if expected and _token_matches(presented_token(request.headers), expected):
+                request.state.agent_read = True
+                return await call_next(request)
         if not cfg.service_token or request.method == "OPTIONS" or not request.url.path.startswith("/api/"):
             return await call_next(request)
         presented = presented_token(request.headers)
@@ -273,14 +283,19 @@ def create_app(settings: Settings | None = None, *, container: PlatformContainer
                     media_type="application/json",
                 )
 
-            if cfg.service_token:
+            if cfg.service_token or cfg.secured_access:
                 headers = {str(key.decode("latin-1")).lower(): value.decode("latin-1") for key, value in scope.get("headers") or []}
                 presented = presented_token(headers)
-                if not presented or not _token_matches(presented, cfg.service_token):
+                expected = (
+                    getattr(getattr(app.state, "container", None), "agent_read_token", "") if cfg.secured_access else cfg.service_token
+                )
+                if not expected or not presented or not _token_matches(presented, expected):
                     await _reject(
                         401,
                         "E_UNAUTHORIZED",
-                        "MCP 工具面需要有效服务令牌（X-Aegis-Token 或 Authorization: Bearer），与数据 API 同一鉴权面",
+                        "MCP 工具面需要有效的智能体凭证。"
+                        if cfg.secured_access
+                        else "MCP 工具面需要有效服务令牌（X-Aegis-Token 或 Authorization: Bearer）",
                     )(scope, receive, send)
                     return
             inner = getattr(app.state, "mcp_inner", None)

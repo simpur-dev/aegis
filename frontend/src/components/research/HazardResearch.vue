@@ -6,7 +6,8 @@
  */
 import { Alert as AAlert, Button as AButton, Checkbox as ACheckbox, Input as AInput, Modal as AModal, Select as ASelect, Spin as ASpin, Textarea as ATextarea } from 'ant-design-vue'
 import { PlayCircleOutlined, PlusOutlined, DeleteOutlined, EyeOutlined } from '@ant-design/icons-vue'
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { canStart, enforced } from '@/api/access'
 
 import {
   emptyHazardDraft,
@@ -58,6 +59,7 @@ const {
   asyncSection, draft, report, running, failure, resultsRef, multiResultsRef,
   multiReport, hazardTypes, autoInferHazards, asyncMode, runIds, asyncReports,
   asyncRunResults, activeReports, reviewLinks, reviewError, recentRuns,
+  loadingRecent, recentError, refreshRecentRuns,
   loadStoredRunIds, onRunFinished, onRunFailed, selectRuns, resumeRun, run,
 } = useResearchRuns(() => emit('entry-consumed'))
 draft.value.study_kind = 'history'
@@ -131,6 +133,12 @@ const fileInputRef = ref<HTMLInputElement | null>(null)
 const previewImage = ref<HazardImageMeta | null>(null)
 /** image_id → 本地 object URL（仅用于前端缩略图/预览，后端不提供下载端点） */
 const previewUrls = new Map<string, string>()
+let active = true
+onBeforeUnmount(() => {
+  active = false
+  for (const url of previewUrls.values()) URL.revokeObjectURL(url)
+  previewUrls.clear()
+})
 
 function pickImages(): void {
   fileInputRef.value?.click()
@@ -144,7 +152,7 @@ async function onFilesPicked(event: Event): Promise<void> {
   const input = event.target as HTMLInputElement
   const picked = Array.from(input.files ?? [])
   input.value = '' // 允许重复选择同一文件
-  if (picked.length === 0) return
+  if (!canStart.value || picked.length === 0) return
   imageError.value = null
   const remaining = HAZARD_IMAGE_LIMITS.max_count - images.value.length
   if (remaining <= 0) {
@@ -168,6 +176,7 @@ async function onFilesPicked(event: Event): Promise<void> {
   try {
     for (const file of accepted) {
       const meta = await uploadHazardImage(file)
+      if (!active || !canStart.value) return
       images.value.push(meta)
       // 本地生成缩略图（后端无下载端点时前端仍可预览）
       previewUrls.set(meta.image_id, URL.createObjectURL(file))
@@ -1085,7 +1094,7 @@ const rawReportText = computed<string>(() => {
       <header class="research__head">
         <h2 class="research__title">智能体研究</h2>
         <p class="research__caption">
-          选择研究目标、灾种和区域。可直接查看报告，或提交后台任务再回来查看。
+          {{ !canStart ? '当前项目只读，可查看已有任务和报告。' : enforced ? '使用已登记的离线资料，按研究目标、灾种和区域提交后台任务。' : '选择研究目标、灾种和区域。可直接查看报告，或提交后台任务再回来查看。' }}
         </p>
       </header>
 
@@ -1103,13 +1112,13 @@ const rawReportText = computed<string>(() => {
         </div>
       </section>
 
-      <section ref="formSection" class="research__card">
+      <section v-if="canStart" ref="formSection" class="research__card">
         <h3 class="research__card-title">发起研究</h3>
         <p v-if="entryHint" class="research__hint" data-testid="research-origin">{{ entryHint }}</p>
         <div class="goals">
           <div class="goals__head"><strong>研究目标</strong><span>{{ offline ? '本地资料 · 跳过现场研判' : '根据请求选择执行流程' }}</span></div>
           <div role="group" aria-label="研究目标" class="goals__list">
-            <button v-for="item in goals" :key="item.id" type="button" :aria-pressed="goal.id === item.id"
+            <button v-for="item in (enforced ? goals.slice(1) : goals)" :key="item.id" type="button" :aria-pressed="goal.id === item.id"
               :disabled="running" @click="selectGoal(item.id)">{{ item.name }}</button>
           </div>
           <p aria-live="polite">{{ goal.hint }}</p>
@@ -1156,7 +1165,7 @@ const rawReportText = computed<string>(() => {
           </label>
 
           <!-- 可选：图片上传。不上传不影响纯文本分析。 -->
-          <div v-show="!offline" class="research__field research__field--wide">
+          <div v-if="!enforced" v-show="!offline" class="research__field research__field--wide">
             <span class="research__label">现场/遥感图片 <em>可选</em></span>
             <div class="research__upload">
               <input
@@ -1168,7 +1177,7 @@ const rawReportText = computed<string>(() => {
                 data-testid="research-image-input"
                 @change="onFilesPicked"
               />
-              <a-button :disabled="running || uploading" :loading="uploading" data-testid="research-image-pick" @click="pickImages">
+              <a-button :disabled="!canStart || running || uploading" :loading="uploading" data-testid="research-image-pick" @click="pickImages">
                 <template #icon><PlusOutlined aria-hidden="true" /></template>
                 {{ uploading ? '上传中…' : '添加图片' }}
               </a-button>
@@ -1202,7 +1211,7 @@ const rawReportText = computed<string>(() => {
             <a-checkbox v-model:checked="draft.require_simulation" :disabled="running">强制包含模拟推演</a-checkbox>
           </label>
 
-          <details class="research__advanced">
+          <details v-if="!enforced" class="research__advanced">
             <summary class="research__advanced-label">可选参数</summary>
             <div class="research__form research__form--nested">
               <label class="research__field">
@@ -1218,10 +1227,10 @@ const rawReportText = computed<string>(() => {
         </div>
 
         <div class="research__submit">
-          <a-checkbox v-model:checked="asyncMode" :disabled="running" data-testid="research-async-mode">
+          <a-checkbox v-model:checked="asyncMode" :disabled="enforced || running" data-testid="research-async-mode">
             后台运行并保存报告
           </a-checkbox>
-          <a-button type="primary" :loading="running" :disabled="running" data-testid="research-run" @click="run">
+          <a-button type="primary" :loading="running" :disabled="!canStart || running" data-testid="research-run" @click="run">
             <template #icon><PlayCircleOutlined aria-hidden="true" /></template>
             {{ running ? '正在执行…' : asyncMode ? '提交后台任务' : '发起研究' }}
           </a-button>
@@ -1265,7 +1274,7 @@ const rawReportText = computed<string>(() => {
           <AsyncRunPanel :run-ids="runIds" @finished="onRunFinished" @failed="onRunFailed" />
           <!-- 多个灾种：先给总览（结论/建议/要补的数据），各灾种明细默认折叠 -->
           <ReportOverview
-            v-if="asyncRunResults.length > 1"
+            v-if="!enforced && asyncRunResults.length > 1"
             :results="asyncRunResults"
             :region="activeReports[0]?.region ?? ''"
             :user-request="''"
@@ -1274,6 +1283,7 @@ const rawReportText = computed<string>(() => {
             <h4 class="research__card-title">{{ payload.final_report.study ? '研究报告' : '研判报告' }}</h4>
             <ReportDocument
               v-if="payload.final_report.report_document"
+              :run-id="String(runId)"
               :document="payload.final_report.report_document"
             />
             <p v-else class="research__hint">该任务没有产出报告文档。</p>
@@ -1305,8 +1315,11 @@ const rawReportText = computed<string>(() => {
         <span>正在按研究目标调度智能体，请保持页面打开…</span>
       </div>
 
+      <div v-else-if="recentError" class="research__empty" role="alert">
+        {{ recentError }} <a-button size="small" @click="refreshRecentRuns">重试</a-button>
+      </div>
       <div v-else-if="!recentRuns.length && !runIds.length && report === null && multiReport === null" class="research__empty" data-testid="research-empty" role="status">
-        尚未运行。选择灾种与任务类型后点「发起研究」。
+        {{ loadingRecent ? '正在核对任务…' : !canStart ? '该项目暂无可查阅的研究任务。' : enforced ? '该项目暂无任务，请选择目标与区域后提交后台任务。' : '尚未运行。选择灾种与任务类型后点「发起研究」。' }}
       </div>
 
       <div v-else-if="multiReport !== null" ref="multiResultsRef" class="research__results-root" data-testid="research-multi">
@@ -1332,8 +1345,8 @@ const rawReportText = computed<string>(() => {
         <section v-if="userReport" class="research__card" data-testid="research-user-report">
           <h3 class="research__card-title">
             灾害研判报告
-            <a-button size="small" data-testid="research-export" @click="downloadReport">导出报告（JSON）</a-button>
-            <a-button size="small" data-testid="research-export-md" @click="downloadMarkdown">导出可读报告（Markdown）</a-button>
+            <a-button v-if="!enforced" size="small" data-testid="research-export" @click="downloadReport">导出报告（JSON）</a-button>
+            <a-button v-if="!enforced" size="small" data-testid="research-export-md" @click="downloadMarkdown">导出可读报告（Markdown）</a-button>
           </h3>
           <p class="research__summary">{{ userReport.overall_conclusion }}</p>
           <dl class="research__identity">

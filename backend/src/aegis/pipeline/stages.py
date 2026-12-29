@@ -362,7 +362,7 @@ class HazardStages:
                 refs=evidence,
                 agent=response.source if response is not None else None,
                 outcome=outcome,
-                detail={**detail, "replay": bool(result.stage_notes.get("data.replay"))},
+                detail={**detail, "event_id": result.event_id, "replay": bool(result.stage_notes.get("data.replay"))},
             )
 
     # ---------- ① 感知 ----------
@@ -939,12 +939,19 @@ class HazardStages:
             result.stage_models["plan"] = receipt
         citations = [item["dataset_ref"] for item in context if "dataset_ref" in item]
         allowed = {item["doc_id"] for item in citations}
-        used = [ref.id for unit in units for ref in unit.input_data_refs if ref.id in allowed][:20]
+        # A plan may produce several tasks. A citation by one task is not
+        # evidence that its siblings used the same document.
+        cited_by: dict[str, list[str]] = {}
+        for unit in units:
+            for doc_id in dict.fromkeys(ref.id for ref in unit.input_data_refs if ref.id in allowed):
+                cited_by.setdefault(doc_id, []).append(unit.task_unit_id)
+        used = list(cited_by)
+        task_citations = [{**ref, "task_unit_ids": cited_by.get(ref["doc_id"], [])} for ref in citations]
         case_refs = [{"dataset_id": "knowledge-cases", "version": "runtime", "record_id": case} for case in result.reference_cases]
         await self._record_data(
             result,
             "plan",
-            [*citations, *case_refs],
+            [*task_citations, *case_refs],
             response,
             {
                 "input": {"retrieved_context": context, "reference_cases": references},

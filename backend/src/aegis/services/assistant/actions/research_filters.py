@@ -85,6 +85,7 @@ def query_args(text: str, region_code: str | None = None) -> tuple[dict, str]:
             return {}, "请提供一个完整的研究任务编号（run_ 后接 16 位字符）。"
         args["run_id"] = ids[0].lower()
         text = _RUN_ID.sub("", text)
+    text = re.sub("当前项目|本项目", "", text)
     if "项目" in text:
         return {}, "当前会话无法核实项目访问范围，请在对应科研项目内查看。"
     if re.search(r"排除|不含|不要|不包括|未完成|除了|去掉|非已|不考虑|不涉及|不需要", text):

@@ -372,6 +372,16 @@ class PostgresStore:
     async def get_operator(self, operator_id: str) -> Operator | None:
         return await operators.get_operator(await self.connect(), operator_id)
 
+    async def access_snapshot(self, operator_id: str, key_digest: str) -> dict[str, Any] | None:
+        from aegis.persistence.access import snapshot
+
+        return await snapshot(await self.connect(), operator_id, key_digest)
+
+    async def record_access(self, *args: Any) -> None:
+        from aegis.persistence.access import record
+
+        await record(await self.connect(), *args)
+
     async def list_operators(self, *, active_only: bool = True, limit: int = 200) -> list[Operator]:
         return await operators.list_operators(await self.connect(), active_only=active_only, limit=limit)
 
@@ -506,6 +516,7 @@ class PostgresStore:
         """审计读面（设计 §14.3）。只 SELECT——读面自己不产生审计行。"""
         return await audit_ops.query(
             await self.connect(),
+            duty_only=True,
             operator_id=operator_id,
             action=action,
             phase=phase,

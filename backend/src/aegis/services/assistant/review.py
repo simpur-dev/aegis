@@ -94,14 +94,25 @@ class DualReview:
             "role": operator.role.value,
             "at": datetime.now(UTC).isoformat(),
         }
+        from aegis.services.access import current_access
+
+        access = current_access()
+        if access:
+            if access.project_id or access.operator_id != operator.operator_id or not await access.valid():
+                raise ActionError("E_ACTION_REVIEW_FORBIDDEN", "请重新核实值班权限。")
+            vote["person_id"] = access.person_id
+            vote["revision"] = access.revision
         moved = await self._ledger.review_action(action_id, vote)
         if moved is None:
             current = await self._ledger.get_action(action_id)
             votes = [] if current is None else list(current.get("reviewers") or [])
-            if any(str(item.get("operator_id")) == operator.operator_id for item in votes):
+            if any(
+                str(item.get("operator_id")) == operator.operator_id or (access is not None and item.get("person_id") == access.person_id)
+                for item in votes
+            ):
                 raise ActionError(
                     "E_ACTION_DUPLICATE_REVIEW",
-                    f"席位 {operator.operator_id} 已经投过复核票；第二票必须来自另一名席位",
+                    "当前人员已经投过复核票，第二票须由另一人确认。",
                 )
             raise ActionError("E_ACTION_CONFLICT", "动作已被处置或已过期，本次复核没有生效")
         record, ready = moved

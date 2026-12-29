@@ -10,12 +10,15 @@ import './styles/tab-glide.css'
 import App from './App.vue'
 import { router } from './router'
 import { initTheme } from './theme/useTheme'
+import { startAccess } from '@/api/access'
 
 /**
  * 主题变量必须在 `mount()` 之前落到 `documentElement` 上：
  * 晚一步首屏就会有一段"CSS 里 `var(--aeg-*)` 还没值"的空窗（浅色下是白闪、深色下是黑闪）。
  */
 initTheme()
+const stopAccess = startAccess()
+if (import.meta.hot) import.meta.hot.dispose(stopAccess)
 
 const app = createApp(App)
 // pinia 必须在这里装上：`stores/workflow.ts` 被六个画布组件在 setup 顶层取用，

@@ -10,6 +10,7 @@ import { computed, ref, watch } from 'vue'
 
 import type { CapabilitiesDto } from '@/api/assistant'
 import { assistantApi, assistantIdentity, isAssistantDisabled, isAssistantUnavailable } from '@/api/assistant'
+import { canChat } from '@/api/access'
 
 export type CapabilitiesKind = 'none' | 'unavailable' | 'disabled' | 'other'
 
@@ -52,7 +53,7 @@ async function fetchCapabilities(id: number): Promise<void> {
 // 与后端实际权限对不上（席位头本身已随请求实时发送，这里只补"读回来的那份清单"）。
 watch(assistantIdentity, () => {
   resetAssistantCapabilities()
-  void load()
+  if (canChat.value) void load()
 }, { flush: 'sync' })
 
 /** 换席位或更新凭据时，先撤下原来的权限，迟到的旧请求也不能再覆盖。 */

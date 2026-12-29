@@ -1,4 +1,5 @@
-import { onBeforeUnmount, ref } from 'vue'
+import { onBeforeUnmount, ref, watch as observe, effectScope } from 'vue'
+import { accessHeaders, accessRevision, isDuty, rejectAccess } from '@/api/access'
 import type { Ref } from 'vue'
 
 import { tokenHeaders } from '@/api/serviceToken'
@@ -78,7 +79,7 @@ export function useEventStream(limit = 200, fetchImpl?: StreamFetch): StreamHand
 }
 
 const browserFetch: StreamFetch = async (path, init) => {
-  const response = await fetch(path, { ...init, cache: 'no-store' })
+  const response = await fetch(path, { ...init, cache: 'no-store', redirect: 'error' })
   const reader = response.body?.getReader()
   return {
     ok: response.ok,
@@ -99,11 +100,12 @@ function createStream(limit: number, fetchImpl: StreamFetch): StreamHandle {
   let lastBeatAt = 0
   let watchdog: ReturnType<typeof setInterval> | null = null
 
-  async function readLoop(reader: StreamBody): Promise<void> {
+  async function readLoop(reader: StreamBody, local: AbortController): Promise<void> {
     const decoder = new TextDecoder()
     let buffer = ''
     for (;;) {
       const chunk = await reader.read()
+      if (controller !== local) return
       if (chunk.done) break
       buffer += decoder.decode(chunk.value ?? new Uint8Array(), { stream: true })
       const { frames, rest } = splitSseData(buffer)
@@ -131,12 +133,15 @@ function createStream(limit: number, fetchImpl: StreamFetch): StreamHandle {
   }
 
   async function connect(): Promise<void> {
-    if (controller !== null || closedByUser) return
+    if (controller !== null || closedByUser || !isDuty.value) return
     const local = new AbortController()
     controller = local
     try {
-      const response = await fetchImpl(STREAM_PATH, { headers: { Accept: 'text/event-stream', ...tokenHeaders() }, signal: local.signal })
+      const response = await fetchImpl(STREAM_PATH, { headers: { Accept: 'text/event-stream', ...tokenHeaders(), ...accessHeaders(STREAM_PATH) }, signal: local.signal })
+      if (controller !== local) return
       if (!response.ok) {
+        rejectAccess(response.status, local.signal)
+        if (controller !== local) return
         connected.value = false
         // 401 单独说一句：这台开了令牌，页脚还没填对——别让值班员以为是后端挂了
         lastError.value = response.status === 401 ? '事件流被拒（401）：缺少或不对的服务令牌' : `事件流读取失败（HTTP ${response.status}）`
@@ -150,7 +155,7 @@ function createStream(limit: number, fetchImpl: StreamFetch): StreamHandle {
       lastBeatAt = Date.now()
       lastError.value = null
       if (response.body === null) throw new Error('这条响应没有可读主体')
-      await readLoop(response.body.getReader())
+      await readLoop(response.body.getReader(), local)
       // 后端正常收尾（例如进程重启）也要重连：一条不再有新帧的流不算"已连接"
       if (controller === local) {
         connected.value = false
@@ -184,6 +189,7 @@ function createStream(limit: number, fetchImpl: StreamFetch): StreamHandle {
   }
 
   function disconnect(): void {
+    scope.stop()
     closedByUser = true
     if (watchdog !== null) {
       clearInterval(watchdog)
@@ -197,6 +203,16 @@ function createStream(limit: number, fetchImpl: StreamFetch): StreamHandle {
 
   // 关流交给 useEventStream 的引用计数：这里再挂一个 onBeforeUnmount 的话，
   // 第一个使用者卸载就把共享流掐了，后面的人拿到一条已关的流（实测三条用例因此红）。
+  const scope = effectScope(true)
+  scope.run(() => observe(accessRevision, () => {
+    controller?.abort()
+    controller = null
+    events.value = []
+    connected.value = stalled.value = false
+    lastError.value = null
+    attempts = 0
+    void connect()
+  }, { flush: 'sync' }))
   void connect()
   watch()
 

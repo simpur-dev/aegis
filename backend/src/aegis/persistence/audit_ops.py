@@ -91,6 +91,7 @@ def audit_row_to_dict(row: Any) -> dict[str, Any]:
 async def query(
     pool_or_conn: Any,
     *,
+    duty_only: bool = False,
     operator_id: str | None = None,
     action: str | None = None,
     phase: str | None = None,
@@ -107,6 +108,9 @@ async def query(
     拼的是列名与比较符，不含任何用户输入。
     """
     clauses: list[str] = []
+    if duty_only:
+        # Filter before counting/offset, including refused duty tools called from a project.
+        clauses.extend(["action NOT LIKE 'research.%'", "resolved_args #>> '{_access,project_id}' IS NULL"])
     params: list[Any] = []
 
     def bind(value: Any) -> str:

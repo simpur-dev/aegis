@@ -8,11 +8,12 @@
  * 面向使用者而不是开发者：界面不出现英文标识、字段名、文件名；
  * 技术信息（任务编号等）收进最后的"技术信息"折叠里。
  */
-import { computed, ref } from 'vue'
+import { computed, onBeforeUnmount, ref } from 'vue'
+import { accessSignal, canExport, enforced } from '@/api/access'
 
 import { REVIEW_STATUS_LABELS } from '@/api/hazardsReview'
 import type { ReportDocument, ReportDocumentSection } from '@/api/hazards'
-import { exportReportDocument } from '@/api/hazardsRuns'
+import { exportHazardRun, exportReportDocument, type RunFormat } from '@/api/hazardsRuns'
 
 import StudyAreaMap from './StudyAreaMap.vue'
 import StudyFindings from './StudyFindings.vue'
@@ -23,6 +24,7 @@ interface KeyValue {
 }
 
 const props = defineProps<{
+  runId?: string
   document?: ReportDocument | null
   /** 多灾种时由外层统一展示"研究区/执行记录/导出"，这里不再重复 */
   hideShared?: boolean
@@ -292,12 +294,27 @@ function download(filename: string, content: string, mime: string): void {
   URL.revokeObjectURL(url)
 }
 
-async function exportAs(format: 'markdown' | 'html'): Promise<void> {
-  if (!props.document) return
+let active = true
+onBeforeUnmount(() => { active = false })
+
+async function exportAs(format: RunFormat): Promise<void> {
+  if (!props.document || exporting.value || !canExport.value) return
+  const scope = accessSignal()
+  const runId = props.runId
   exporting.value = true
   exportError.value = ''
   try {
+    if (enforced.value) {
+      if (!runId) return
+      const file = await exportHazardRun(runId, format)
+      if (!active || scope.aborted || runId !== props.runId || !canExport.value) return
+      if (file.format !== format || !file.content) throw new Error('导出内容不完整，请重试。')
+      const mime = { markdown: 'text/markdown', html: 'text/html', json: 'application/json' }[format]
+      download(file.filename, typeof file.content === 'string' ? file.content : JSON.stringify(file.content, null, 2), mime + ';charset=utf-8')
+      return
+    }
     const result = await exportReportDocument(props.document)
+    if (!active || scope.aborted) return
     if (format === 'markdown') {
       download('研判报告.md', result.markdown, 'text/markdown;charset=utf-8')
     } else {
@@ -534,10 +551,11 @@ async function exportAs(format: 'markdown' | 'html'): Promise<void> {
     </details>
 
     <!-- 导出与技术信息（多灾种时由外层统一处理） -->
-    <section v-if="exportSection && show('export')" class="report-doc__section" data-testid="doc-export">
+    <section v-if="show('export') && (enforced ? canExport && runId : exportSection)" class="report-doc__section" data-testid="doc-export">
       <h3>导出</h3>
       <div class="report-doc__exports">
-        <button type="button" class="report-doc__btn" data-testid="doc-print" @click="printReport">打印 / 另存为 PDF</button>
+        <button v-if="!enforced" type="button" class="report-doc__btn" data-testid="doc-print" @click="printReport">打印 / 另存为 PDF</button>
+        <button v-else type="button" class="report-doc__btn" :disabled="exporting" data-testid="doc-export-json" @click="exportAs('json')">导出 JSON</button>
         <button type="button" class="report-doc__btn" :disabled="exporting" data-testid="doc-export-md" @click="exportAs('markdown')">
           导出 Markdown
         </button>

@@ -348,6 +348,67 @@ async def _lookup_chain(source: Any, wanted: str, *, event_id: str | None = None
     return None
 
 
+class _DutyEvidence(Protocol):
+    async def lineage_report(
+        self,
+        *,
+        trace: str | None = None,
+        event: str | None = None,
+        warning: str | None = None,
+        task: str | None = None,
+        limit: int = 20,
+    ) -> dict[str, Any]: ...
+
+
+async def _lineage(datasets: _DutyEvidence | None, **key: str | None) -> dict[str, Any]:
+    """Keep the receipt index stable; the assistant never needs raw request/response samples."""
+    if datasets is None:
+        return {}
+    report = await datasets.lineage_report(
+        trace=key.get("trace"),
+        event=key.get("event"),
+        warning=key.get("warning"),
+        task=key.get("task"),
+    )
+    fields = ("dataset_id", "version", "batch_id", "batch_refs", "batch_status", "trace_id", "stage", "agent", "usage", "relation", "href")
+    items = [{field: item.get(field) for field in fields} for item in report["items"]]
+    return {"lineage": {**report, "items": items}}
+
+
+def _receipt_text(data: dict[str, Any]) -> str:
+    if not (report := data.get("lineage")):
+        return ""
+    result = "\n数据依据 · " + report["summary"]
+    labels = {"replay": "回放", "clean": "清洗", "import": "导入", "index": "索引", "ingest": "接入"}
+    for batch in report["batches"][:2]:
+        result += f"\n{batch['dataset_id']} · 版本 {batch['version']} · {labels.get(batch['operation'], '处理')}批次 {batch['batch_id']}"
+    if report["items"] and not report["batches"]:
+        result += "。没有可核对的处理批次。"
+    return result
+
+
+def _duty_brief(scope: str, chain: dict[str, Any] | None, data: dict[str, Any], warning: dict[str, Any] | None = None) -> dict[str, Any]:
+    """The compact answer and expandable stage notes use the same verified receipts."""
+    result = evidence_brief(scope, chain, warning)
+    report = data.get("lineage")
+    if not chain or not result or not report:
+        return result
+    result["brief"] += "\n数据依据 · " + report["summary"]
+    link = next(
+        (row for row in report["links"] if row["trace_id"] == chain.get("trace_id") and row["event_id"] == chain.get("event_id")), None
+    )
+    if link:
+        receipts = {step["name"]: step for step in link["stages"]}
+        stages = [s for s in chain.get("stages") or [] if s.get("name")]
+        for source, display in zip(stages, result["evidence"]["stages"], strict=True):
+            step = receipts.get(source["name"])
+            if not step or not step["summary"]:
+                continue
+            datasets = dict.fromkeys(report["items"][index]["dataset_id"] for index in step["receipt_indexes"])
+            display["note"] = " · ".join(filter(None, [display["note"], step["summary"], "、".join(datasets)]))
+    return result
+
+
 class WarningExplain(Action):
     spec = ActionSpec(
         name="warning.explain",
@@ -358,9 +419,10 @@ class WarningExplain(Action):
         example="解释 wrn_0123456789abcdef0123 为什么定这个等级",
     )
 
-    def __init__(self, warnings: Any, store: Any) -> None:
+    def __init__(self, warnings: Any, store: Any, datasets: _DutyEvidence | None = None) -> None:
         self._warnings = warnings
         self._store = store  # 用 get_chain（旁路索引），不再全量扫 chains
+        self._datasets = datasets
 
     async def resolve(self, params: BaseModel, ctx: ActionContext) -> ResolvedTargets:
         assert isinstance(params, WarningExplainParams)
@@ -386,15 +448,19 @@ class WarningExplain(Action):
         scope = chain_source(chain)
         if hasattr(self._store, "warning_sources"):
             scope = (await self._store.warning_sources([record])).get(params.warning_id, "unverified")
-        facts = f"{_SCOPE_LABEL[scope]} · {narrate_warning(dumped, chain)}"
+        evidence = await _lineage(self._datasets, warning=params.warning_id)
+        facts = f"{_SCOPE_LABEL[scope]} · {narrate_warning(dumped, chain)}" + _receipt_text(evidence)
         regions = dumped.get("region_codes") or []
         return ActionResult(
             # hazard_type 带出来：会话级灾种承接要从这一轮实际涉及的对象取
             # （此前只回 warning_id/facts，复检实测"先解释预警再问那该怎么办"承接不到）。
             data={
                 "warning_id": params.warning_id,
-                **evidence_brief(_SCOPE_LABEL[scope], chain, dumped),
+                **evidence,
+                **_duty_brief(_SCOPE_LABEL[scope], chain, evidence, dumped),
                 "trace_id": trace_id,
+                "event_id": dumped.get("event_id"),
+                "task_unit_ids": (chain or {}).get("task_units") or [],
                 "scope": scope,
                 "found": True,
                 "hazard_type": str(dumped.get("hazard_type") or ""),
@@ -539,8 +605,9 @@ class ChainExplain(Action):
         example="链路追踪 trc_0123456789abcdef 每段耗时",
     )
 
-    def __init__(self, store: Any) -> None:
+    def __init__(self, store: Any, datasets: _DutyEvidence | None = None) -> None:
         self._store = store
+        self._datasets = datasets
 
     async def resolve(self, params: BaseModel, ctx: ActionContext) -> ResolvedTargets:
         assert isinstance(params, ChainExplainParams)
@@ -551,22 +618,34 @@ class ChainExplain(Action):
         assert isinstance(params, ChainExplainParams)
         wanted = str(params.trace_id or params.event_id)
         chain = await _lookup_chain(self._store, wanted, event_id=params.event_id)
+        evidence = await _lineage(self._datasets, trace=params.trace_id, event=params.event_id)
+        links = evidence.get("lineage", {}).get("links", [])
+        if len(links) > 1:
+            return ActionResult(
+                data={"trace_id": wanted, "found": False, "note": "该标识匹配多条记录，请同时指定链路和事件编号。", **evidence},
+            )
+        if chain is None and links and links[0]["source_scope"] == "replay":
+            chain = links[0]
         if chain is None:
+            if evidence.get("lineage", {}).get("state") == "unavailable":
+                return ActionResult(data=evidence, summary="处置链未命中，历史回放台账暂不可查，请稍后重试。")
             return ActionResult(data={"trace_id": wanted, "found": False, "note": "未查到该处置链，请核对链路或事件编号"})
-        facts = f"{_context_label(chain)} · " + (narrate_chain(chain) or "该链路未登记阶段详情")
+        facts = f"{_context_label(chain)} · " + (narrate_chain(chain) or "该链路未登记阶段详情") + _receipt_text(evidence)
         risk = chain.get("risk") or {}
         return ActionResult(
             data={
                 "trace_id": chain.get("trace_id") or wanted,
                 "event_id": chain.get("event_id"),
                 "warning_id": chain.get("warning_id"),
+                "task_unit_ids": chain.get("task_units") or chain.get("task_unit_ids") or [],
+                **evidence,
                 "scope": chain_source(chain),
                 "hazard_type": risk.get("hazard_type"),
                 "region_code": risk.get("region_code"),
                 "found": True,
                 "facts": facts,
                 "text": facts,
-                **evidence_brief(_context_label(chain), chain),
+                **_duty_brief(_context_label(chain), chain, evidence),
             },
             summary=facts,
         )
@@ -635,9 +714,10 @@ class TaskGet(Action):
         example="查看任务单元 stu_0123456789abcdef 的详情",
     )
 
-    def __init__(self, tasks: Any, store: Any = None) -> None:
+    def __init__(self, tasks: Any, store: Any = None, datasets: _DutyEvidence | None = None) -> None:
         self._tasks = tasks
         self._store = store
+        self._datasets = datasets
 
     async def resolve(self, params: BaseModel, ctx: ActionContext) -> ResolvedTargets:
         assert isinstance(params, TaskGetParams)
@@ -659,9 +739,10 @@ class TaskGet(Action):
             dumped["scope"] = pairs[0][1]
         elif dumped:
             await _attach_scope(self._store, [dumped])
+        evidence = await _lineage(self._datasets, task=params.task_unit_id) if dumped else {}
         return ActionResult(
-            data={"task": dumped},
-            summary="未找到该任务单元" if dumped is None else str(dumped.get("objective", "")),
+            data={"task": dumped, **evidence},
+            summary="未找到该任务单元" if dumped is None else str(dumped.get("objective", "")) + _receipt_text(evidence),
         )
 
 

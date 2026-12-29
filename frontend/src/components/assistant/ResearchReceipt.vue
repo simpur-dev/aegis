@@ -3,6 +3,7 @@ import { computed } from 'vue'
 import { RouterLink } from 'vue-router'
 import { REVIEW_STATUS_LABELS } from '@/api/hazardsReview'
 import { formatOperatingTime } from '@/utils/clock'
+import RunEvidence from '@/components/research/RunEvidence.vue'
 
 const props = defineProps<{ rows: unknown; accepted?: boolean }>()
 const emit = defineEmits<{ (event: 'navigate'): void }>()
@@ -19,6 +20,7 @@ const runs = computed(() => Array.isArray(props.rows) ? props.rows.filter(isItem
   return [{
     id, region: row.region, hazard: row.hazard_label, status: row.status_label, reviews,
     acceptance: row.origin === 'acceptance',
+    hasEvidence: row.receipt_ref === '/api/v1/hazards/runs/' + id + '/evidence',
     created: typeof row.created_at === 'string' ? row.created_at : '',
     outcome: typeof row.outcome === 'string' ? row.outcome : '',
   }]
@@ -36,6 +38,7 @@ const runs = computed(() => Array.isArray(props.rows) ? props.rows.filter(isItem
         <time v-if="run.created && !accepted" :datetime="run.created" title="北京时间">{{ run.acceptance ? '验收归档 · ' : '' }}创建于 {{ formatOperatingTime(run.created) }}</time>
         <em v-if="run.outcome">研究结果 · {{ run.outcome }}</em>
       </RouterLink>
+      <RunEvidence v-if="run.hasEvidence && !accepted" :run-id="run.id" />
       <RouterLink v-for="review in run.reviews" :key="review.id"
         :to="{ name: 'reviews', query: { review: review.id } }" @click.exact="emit('navigate')">
         {{ review.label }} · {{ review.status }} ↗

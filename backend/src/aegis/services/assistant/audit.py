@@ -22,6 +22,7 @@ from typing import Any
 from pydantic import BaseModel
 
 from aegis.domain.operator import Operator
+from aegis.services.access import current_access, scoped_key
 from aegis.services.assistant.base import Action, ActionContext, ResolvedTargets
 from aegis.storage.store import AuditRecord, SupportsControlActions
 
@@ -31,9 +32,11 @@ UNKNOWN = "unknown"
 
 def _args_of(params: Any) -> dict[str, Any]:
     """解析后的参数模型 → JSON 形态；confirm 路径拿到的已是 dict，原样透传。"""
-    if isinstance(params, BaseModel):
-        return params.model_dump(mode="json")
-    return dict(params or {})
+    args = params.model_dump(mode="json") if isinstance(params, BaseModel) else dict(params or {})
+    access = current_access()
+    if access:
+        args["_access"] = access.binding()
+    return args
 
 
 def _target_of(targets: ResolvedTargets) -> str:
@@ -74,7 +77,7 @@ class AuditTrail:
             target=_target_of(targets),
             utterance=ctx.utterance,
             resolved_args=_args_of(params),
-            idempotency_key=ctx.idempotency_key,
+            idempotency_key=scoped_key(ctx.idempotency_key),
         )
 
     def result(
@@ -98,7 +101,7 @@ class AuditTrail:
             target=_target_of(targets),
             utterance=ctx.utterance,
             resolved_args=_args_of(params),
-            idempotency_key=ctx.idempotency_key,
+            idempotency_key=scoped_key(ctx.idempotency_key),
             after=after,
         )
 
@@ -126,7 +129,7 @@ class AuditTrail:
             action=action if isinstance(action, str) else action.spec.name,
             space_id=space_id,
             utterance=utterance,
-            resolved_args=dict(resolved_args or {}),
+            resolved_args=_args_of(resolved_args),
             # `ActionError` 用 code、`OperatorKeyError` 用 reason：两种拒绝都要留下机器可读的原因码
             after={
                 "rejected": getattr(error, "code", getattr(error, "reason", type(error).__name__)),

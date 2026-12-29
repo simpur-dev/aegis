@@ -212,16 +212,20 @@ async function runAction(task: HandlingTaskDto, run: () => Promise<{ task: Handl
 
 /** 测试之间要能拿到干净状态：清掉 watch 句柄与去抖计时器，避免跨用例串状态。 */
 export function resetHandlingSpace(nextClient: SpaceApiClient = spaceApi): void {
+  for (const stop of stops) stop()
+  stops = []
+  attached = null
+  client = nextClient
+  clearHandlingSpace()
+}
+
+export function clearHandlingSpace(): void {
   ++detailRevision
   ++listRevision
   selectionPinned = false
   loadingSpaceId = ''
-  for (const stop of stops) stop()
-  stops = []
-  attached = null
   if (syncTimer !== undefined) window.clearTimeout(syncTimer)
   syncTimer = undefined
-  client = nextClient
   recentSpaces.value = []
   currentSpaceId.value = ''
   detail.value = null

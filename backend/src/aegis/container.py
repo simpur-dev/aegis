@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import secrets
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
@@ -251,6 +252,8 @@ class PlatformContainer:
     rulebook_rejected: list[str] = field(default_factory=list)
     mock_agents: list[MockAgent] = field(default_factory=list)
     real_agents: list[AgentKit] = field(default_factory=list)
+    # Only the built-in loopback assessment clients receive this process-local credential.
+    agent_read_token: str = field(default_factory=lambda: secrets.token_urlsafe(32), repr=False, init=False)
     #: 智能体运行时的实际形态（含互斥压制的事实），启动日志与状态面都要能看见
     agent_runtime_state: str = ""
     #: 真智能体佐证取数当前走的门面（§4.2 阶段 2）：`mcp` / `rest` / "" = 还没起真运行时。
@@ -451,7 +454,7 @@ class PlatformContainer:
                 llm=self.llm_gateway,
                 parser=self.parser,
                 contracts=self.contracts,
-                service_token=self.settings.service_token,
+                service_token=self.agent_read_token if self.settings.secured_access else self.settings.service_token,
                 memory=self.memory,
                 mcp_url=mcp_url,
                 context_face=self.agent_context_face,
@@ -1154,7 +1157,7 @@ def create_container(
     container.operator_auth = OperatorAuthService(
         operator_key_port(store),
         container.operators,
-        enabled=cfg.operator_key_auth_enabled,
+        enabled=cfg.secured_access,
         max_failed_attempts=cfg.operator_key_max_failed_attempts,
         lock_minutes=cfg.operator_key_lock_minutes,
     )
@@ -1242,12 +1245,12 @@ def _build_assistant_registry(
     actions: list[Action] = [
         WarningList(store.warnings, store),
         *([PendingWarnings(store)] if container.alerts is not None else []),
-        WarningExplain(store.warnings, store),
+        WarningExplain(store.warnings, store, container.datasets),
         HistoryQuery(store),
         ChainList(store.chains, store),
-        ChainExplain(store),
+        ChainExplain(store, container.datasets),
         TaskList(store.tasks, store),
-        TaskGet(store.tasks, store),
+        TaskGet(store.tasks, store, container.datasets),
         StationList(store, container.datasets.station_references),
         AgentList(registry, gateway),
         ResearchQuery(lambda code: resolve_duty_region(settings, code)),

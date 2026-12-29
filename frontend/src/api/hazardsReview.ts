@@ -13,6 +13,7 @@ import axios, { AxiosError, type AxiosInstance, type AxiosRequestConfig } from '
 
 import { operatorHeaders } from '@/api/operatorSeat'
 import { installServiceToken } from '@/api/serviceToken'
+import { researchRequest } from './access'
 
 const http: AxiosInstance = axios.create({ baseURL: '/', timeout: 60_000 })
 installServiceToken(http)
@@ -80,7 +81,7 @@ export class ReviewApiError extends Error {
 
 async function request<T>(config: AxiosRequestConfig): Promise<T> {
   try {
-    const response = await http.request<T>(config)
+    const response = await researchRequest<T>(http, config)
     return response.data
   } catch (error) {
     if (error instanceof AxiosError) {

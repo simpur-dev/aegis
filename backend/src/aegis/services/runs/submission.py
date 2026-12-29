@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
 from aegis.agents.hazards.study_kind import StudyKind, classify_study
 from aegis.services.runs.service import get_run_service
@@ -25,6 +25,9 @@ _DEFAULT_DEADLINE_MS = 300_000
 class HazardWorkflowRequest(BaseModel):
     """灾种闭环入参。`hazard_type` 显式必填——闭环不猜灾种。"""
 
+    model_config = ConfigDict(extra="forbid")
+    # Assigned by the assistant from the server-side approval, never a client field.
+    _approved_version: str = PrivateAttr(default="")
     hazard_type: str = Field(min_length=2, max_length=32)
     study_kind: StudyKind = "auto"
     task_type: str = Field(
@@ -69,7 +72,7 @@ async def submit_research_run(container: PlatformContainer, request: HazardWorkf
     payload = request.model_dump()
     if request.study_kind == "auto" and request.task_type == "full_analysis" and not request.require_simulation:
         payload["study_kind"] = classify_study(request.user_request)
-    return await service.create(payload)
+    return await service.create(payload, approved_version=request._approved_version)
 
 
 def _register_review(payload: dict[str, Any]) -> None:

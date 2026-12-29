@@ -15,11 +15,12 @@ import asyncio
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from aegis.api.assistant_api import OperatorHeader, _identity, _require_strong_identity
 from aegis.api.deps import OperatorKeyHeader, get_container
 from aegis.container import PlatformContainer
+from aegis.services.access import current_access
 from aegis.services.review import get_review_store
 from aegis.services.review.store import ReviewArchived, ReviewConflict, ReviewPublished
 
@@ -32,6 +33,7 @@ class AdviceItemIn(BaseModel):
 
 
 class ReviewActionIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     action: str = Field(pattern="^(approve|modify|reject|regenerate|publish|request_more_evidence|revise)$")
     reviewer: str = Field(min_length=1, max_length=64)
     advice: list[AdviceItemIn] | None = None
@@ -84,7 +86,12 @@ def build_router() -> APIRouter:
     ) -> dict[str, Any]:
         """提交审核动作：通过/修改/驳回/重生成/发布。发布要求先审核通过。"""
         reviewer = payload.reviewer.strip()
-        if ctn.operator_auth is not None and ctn.operator_auth.enabled:
+        access = current_access()
+        if access is not None:
+            if not access.project_id or not access.can_start:
+                raise HTTPException(403, detail={"code": "RESEARCH_REVIEW_FORBIDDEN"})
+            reviewer = access.operator_id
+        elif ctn.operator_auth is not None and ctn.operator_auth.enabled:
             operator, identity = await _identity(ctn, x_operator, x_operator_key)
             _require_strong_identity(ctn, operator, identity)
             if operator is not None:

@@ -55,7 +55,9 @@ class ActionStatus(Action):
         assert isinstance(params, ActionStatusParams)
         if self._ledger is None:
             raise ActionError("E_ACTION_EXECUTION_FAILED", "动作台账未装配")
+        from aegis.services.access import visible_action
+
         record = await self._ledger.get_action(params.action_id)
-        if record is None:
+        if record is None or not visible_action(record):
             raise ActionError("E_TARGET_NOT_FOUND", f"动作不存在：{params.action_id}")
         return ActionResult(data={"action": record}, summary=f"动作 {params.action_id} 状态 {record.get('status', '')}")

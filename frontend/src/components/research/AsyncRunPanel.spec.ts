@@ -12,7 +12,7 @@ describe('后台研究任务', () => {
   afterEach(() => { vi.useRealTimers(); vi.resetAllMocks() })
   it('报告加载失败可以重试，成功后停止轮询', async () => {
     vi.useFakeTimers()
-    vi.mocked(getHazardRun).mockResolvedValue(done)
+    vi.mocked(getHazardRun).mockImplementation(async run_id => ({ ...done, run_id }))
     vi.mocked(getHazardRunReport).mockRejectedValueOnce(new Error('连接中断')).mockResolvedValue({ region: '波密' })
     const wrapper = mount(AsyncRunPanel, { props: { runIds: ['run_a'] } })
     await flushPromises()
@@ -27,7 +27,7 @@ describe('后台研究任务', () => {
 
   it('切换到另一个编号后忽略前一份迟到的报告', async () => {
     let finish!: (report: Record<string, unknown>) => void
-    vi.mocked(getHazardRun).mockResolvedValue(done)
+    vi.mocked(getHazardRun).mockImplementation(async run_id => ({ ...done, run_id }))
     vi.mocked(getHazardRunReport).mockReturnValueOnce(new Promise(resolve => { finish = resolve })).mockResolvedValue({ id: 'new' })
     const wrapper = mount(AsyncRunPanel, { props: { runIds: ['run_old'] } })
     await flushPromises()
@@ -37,5 +37,18 @@ describe('后台研究任务', () => {
     await flushPromises()
     expect(wrapper.emitted('finished')).toEqual([[{ runId: 'run_new', report: { id: 'new' } }]])
     wrapper.unmount()
+  })
+
+  it('旧深链不能把跨项目拒绝伪装成正在运行，错配的任务也不取报告', async () => {
+    for (const failure of [403, 404, 0]) {
+      if (failure) vi.mocked(getHazardRun).mockRejectedValueOnce({ status: failure })
+      else vi.mocked(getHazardRun).mockResolvedValueOnce({ ...done, run_id: 'run_other' })
+      const wrapper = mount(AsyncRunPanel, { props: { runIds: ['run_old'] } })
+      await flushPromises()
+      expect(wrapper.text()).toContain(failure ? '不在当前可访问范围' : '任务编号不匹配')
+      expect(wrapper.text()).not.toContain('正在等待')
+      expect(getHazardRunReport).not.toHaveBeenCalled()
+      wrapper.unmount()
+    }
   })
 })

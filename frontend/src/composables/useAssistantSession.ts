@@ -1,4 +1,5 @@
 import { computed, reactive, ref, watch, watchEffect } from 'vue'
+import { isDuty, enforced, refreshAccess } from '@/api/access'
 
 import type { AssistantFrame, ChatRequestDto, ConfirmResultDto, ProposalFrame } from '@/api/assistant'
 import {
@@ -30,7 +31,7 @@ const sessionId = ref<string | null>(null)
 const handlingWarning = ref('')
 const decisions = reactive<Record<string, Decision>>(Object.create(null))
 const draft = ref('')
-const reporter = ref('值班员')
+const reporter = ref(isDuty.value ? '值班员' : '')
 const regionCode = ref('')
 const streaming = ref(false)
 const streamError = ref('')
@@ -249,6 +250,7 @@ async function send(): Promise<void> {
     }
     if (inflight !== controller) return
     if (!recorded || (versioned && !ended)) {
+      if (enforced.value) void refreshAccess()
       if (proposalIds.size) streamError.value = '回复中断，提案已收到，请核对提案。'
       else if (draft.value) streamError.value = '回复中断，已保留正在编辑的内容。'
       else streamError.value = '回复中断，草稿已保留。可直接重新发送。'
@@ -284,6 +286,7 @@ function forgetSaved(): void {
 
 /** 恢复同席位的对话。上次尚未终结的提案只能在核对台账后重新启用。 */
 function rehydrate(): void {
+  if (enforced.value) return
   try {
     const raw = globalThis.sessionStorage?.getItem(STORAGE_KEY)
     if (!raw) return
@@ -334,7 +337,7 @@ function rehydrate(): void {
 }
 
 function persist(): void {
-  if (assistantIdentity.value.hasKey || (!frames.value.length && !sessionId.value && !pendingSend.value)) {
+  if (enforced.value || assistantIdentity.value.hasKey || (!frames.value.length && !sessionId.value && !pendingSend.value)) {
     forgetSaved()
     return
   }
@@ -406,7 +409,7 @@ function clearSessionMemory(): void {
   clearLocalTimeline()
   sessionId.value = null
   draft.value = ''
-  reporter.value = '值班员'
+  reporter.value = isDuty.value ? '值班员' : ''
   regionCode.value = ''
 }
 

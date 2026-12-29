@@ -4,6 +4,7 @@ import { ref } from 'vue'
 import { ReloadOutlined } from '@ant-design/icons-vue'
 
 import PageHero from '@/components/PageHero.vue'
+import { project } from '@/api/access'
 import AssistantPanel from '@/components/assistant/AssistantPanel.vue'
 import { useAssistantCapabilities } from '@/composables/useAssistantCapabilities'
 
@@ -17,7 +18,7 @@ defineExpose({ showPendingAlerts })
 
 <template>
   <div class="assistant">
-    <PageHero class="assistant-heading" title="智能助手" caption="处置操作需确认" hide-ridge>
+    <PageHero class="assistant-heading" title="智能助手" :caption="project ? '科研项目 · ' + project.name : '处置操作需确认'" hide-ridge>
       <template #actions>
         <span v-if="capabilitiesError" class="assistant-heading__status is-error" role="status" data-testid="caps-state">连接异常</span>
         <span v-else-if="capabilities && !llmConfigured" class="assistant-heading__status is-rules" role="status" data-testid="caps-state" title="使用内置规则查询">规则问答</span>

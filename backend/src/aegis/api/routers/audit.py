@@ -83,6 +83,13 @@ def build_router() -> APIRouter:
             limit=limit,
             offset=offset,
         )
+        # The duty audit feed cannot be used to recover a project's assistant results.
+        items = [
+            item
+            for item in items
+            if not str(item.get("action") or "").startswith("research.")
+            and not ((item.get("resolved_args") or {}).get("_access") or {}).get("project_id")
+        ]
         return {
             "items": items,
             "count": len(items),

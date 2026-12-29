@@ -3,7 +3,7 @@
 钉四件事：
 1. **开关默认关时行为不变**：只带席位头的写动作照样能走（D5「指令即执行」不受影响）；
 2. **开关打开后写动作必须带有效令牌**：只带席位头 → 401 `E_OPERATOR_KEY_REQUIRED`；
-3. **读动作不受影响**：强认证不等于"什么都得登录"（capabilities 仍可匿名读）；
+3. **强认证同时保护读取、提案与复核**，匿名只能读登录状态；
 4. **令牌错/席位不匹配 → 401**（"带了但不对"与"没带"是两种事实）。
 """
 
@@ -13,13 +13,16 @@ import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
+from unittest.mock import AsyncMock
 
 import httpx
+import pytest
 
 from aegis.api.app import create_app
 from aegis.config import Settings
 from aegis.container import PlatformContainer, create_container
 from aegis.domain.operator import Operator
+from aegis.services.access import Access, request_access
 from aegis.services.operator_auth import OperatorAuthService, hash_key
 from aegis.services.operators import OperatorService
 
@@ -95,6 +98,7 @@ def _settings(*, key_auth: bool) -> Settings:
         delivery_mode="mock",
         llm_api_key="",
         operator_key_auth_enabled=key_auth,
+        dataset_research_enabled=True,
     )
 
 
@@ -116,6 +120,20 @@ async def _build(*, key_auth: bool) -> tuple[PlatformContainer, str]:
     auth = OperatorAuthService(keys, operators, enabled=key_auth)
     ctn.operator_auth = auth
     issued = await auth.issue_key("duty-01")
+
+    async def snapshot(account, digest):
+        if digest != hash_key(issued.plaintext) or account != "duty-01":
+            return None
+        return {
+            "operator_id": account,
+            "person_id": "alice",
+            "duty_role": "duty",
+            "revision": "1",
+            "projects": [{"project_id": "geo", "can_start": True, "can_export": False, "revision": "1.1.1"}],
+        }
+
+    ctn.store.access_snapshot = snapshot
+    ctn.store.record_access = AsyncMock()
     assert hash_key(issued.plaintext) in keys.by_hash
     return ctn, issued.plaintext
 
@@ -199,27 +217,30 @@ class Test开关开时写动作要令牌:
             await ctn.shutdown()
 
 
-class Test读动作不受影响:
-    async def test_capabilities_匿名仍可读(self) -> None:
+class Test读动作也受项目限制:
+    async def test_capabilities_匿名只读登录状态(self) -> None:
         ctn, _ = await _build(key_auth=True)
         try:
             async with _client(ctn) as client:
                 response = await client.get("/api/v1/assistant/capabilities")
-            assert response.status_code == 200
-            assert "actions" in response.json()
-            assert response.json()["strong_auth"] is True
-            assert response.json()["key_verified"] is False
+                login = await client.get("/api/v1/access/me")
+            assert response.status_code == 401
+            assert "actions" not in response.json()
+            assert login.json()["enforced"] and not login.json()["projects"]
         finally:
             await ctn.shutdown()
 
-    async def test_capabilities_只带席位头也可读(self) -> None:
+    async def test_capabilities_席位和令牌缺一不可(self) -> None:
         ctn, key = await _build(key_auth=True)
         try:
             async with _client(ctn) as client:
                 response = await client.get("/api/v1/assistant/capabilities", headers={"X-Aegis-Operator": "duty-01"})
-                verified = await client.get("/api/v1/assistant/capabilities", headers={"X-Aegis-Operator-Key": key})
-            assert response.status_code == 200
-            assert response.json()["key_verified"] is False
+                assert (await client.get("/api/v1/assistant/capabilities", headers={"X-Aegis-Operator-Key": key})).status_code == 401
+                verified = await client.get(
+                    "/api/v1/assistant/capabilities", headers={"X-Aegis-Operator-Key": key, "X-Aegis-Operator": "duty-01"}
+                )
+            assert response.status_code == 401
+            assert all(not r["action"].startswith("research.") for r in verified.json()["actions"])
             assert verified.json()["strong_auth"] is True
             assert verified.json()["key_verified"] is True
             assert key not in verified.text
@@ -238,7 +259,7 @@ def _frames(body: str) -> list[dict[str, Any]]:
 class TestChat路径写动作也要令牌:
     async def test_只带席位头经chat发写动作被拒且不产生提案(self) -> None:
         """P0 复现：/chat 漏了强身份闸，仅声明身份就能落一张提案（脏数据），
-        而 /actions、/confirm、/revoke 三个写端点都有强身份闸。修复后应是 error 帧、无提案。"""
+        受保护入口应在启动流式响应之前就返回 401。"""
         ctn, _ = await _build(key_auth=True)
         try:
             async with _client(ctn) as client:
@@ -249,8 +270,8 @@ class TestChat路径写动作也要令牌:
                 )
                 frames = _frames(response.text)
             assert not any(frame.get("type") == "proposal" for frame in frames), frames
-            error = next(frame for frame in frames if frame.get("type") == "error")
-            assert error["code"] == "E_OPERATOR_KEY_REQUIRED"
+            assert response.status_code == 401
+            assert response.json()["detail"]["code"] == "E_OPERATOR_KEY_REQUIRED"
         finally:
             await ctn.shutdown()
 
@@ -269,8 +290,7 @@ class TestChat路径写动作也要令牌:
         finally:
             await ctn.shutdown()
 
-    async def test_强认证开启时匿名经chat读动作仍可用(self) -> None:
-        """读动作不受强身份闸影响：匿名 chat 查询照常。"""
+    async def test_强认证开启时匿名经chat读动作不能绕过权限(self) -> None:
         ctn, _ = await _build(key_auth=True)
         try:
             async with _client(ctn) as client:
@@ -279,13 +299,21 @@ class TestChat路径写动作也要令牌:
                     json={"message": "在线智能体有几个"},
                 )
                 frames = _frames(response.text)
-            assert any(frame.get("type") == "result" for frame in frames), frames
-            assert not any(frame.get("type") == "error" for frame in frames), frames
+            assert response.status_code == 401 and not frames
         finally:
             await ctn.shutdown()
 
 
-async def test_review_page_is_bounded_and_stable_during_edits(monkeypatch) -> None:
+@pytest.fixture
+def research_owner():
+    token = request_access.set(Access("duty-01", "alice", "geo", "1.1.1", can_start=True))
+    try:
+        yield
+    finally:
+        request_access.reset(token)
+
+
+async def test_review_page_is_bounded_and_stable_during_edits(monkeypatch, research_owner) -> None:
     from aegis.services.review import store as reviews
 
     store = reviews.ReviewStore()
@@ -300,6 +328,7 @@ async def test_review_page_is_bounded_and_stable_during_edits(monkeypatch) -> No
     params = {"status": "ai_draft", "limit": 2}
     try:
         async with _client(ctn) as client:
+            client.headers.update({"X-Aegis-Operator": "duty-01", "X-Aegis-Operator-Key": _key, "X-Aegis-Project": "geo"})
             first = (await client.get(path, params=params)).raise_for_status().json()
             assert first["total"] == 5 and first["count"] == 2
             assert [r["review_id"] for r in first["items"]] == ids[:2]
@@ -318,7 +347,7 @@ async def test_review_page_is_bounded_and_stable_during_edits(monkeypatch) -> No
         store.close()
 
 
-async def test_review_requires_authenticated_actor_and_rejects_stale_revision(monkeypatch) -> None:
+async def test_review_requires_authenticated_actor_and_rejects_stale_revision(monkeypatch, research_owner) -> None:
     from aegis.services.review import store as reviews
 
     store = reviews.ReviewStore()
@@ -327,7 +356,7 @@ async def test_review_requires_authenticated_actor_and_rejects_stale_revision(mo
     ctn, key = await _build(key_auth=True)
     path = f"/api/v1/hazards/reviews/{row['review_id']}/actions"
     payload = {"action": "approve", "reviewer": "untrusted", "expected_revision": 1}
-    headers = {"X-Aegis-Operator": "duty-01"}
+    headers = {"X-Aegis-Operator": "duty-01", "X-Aegis-Project": "geo"}
     try:
         async with _client(ctn) as client:
             assert (await client.post(path, json=payload, headers=headers)).status_code == 401
@@ -338,7 +367,7 @@ async def test_review_requires_authenticated_actor_and_rejects_stale_revision(mo
             conflict = await client.post(path, json={**payload, "action": "reject"}, headers=headers)
             assert conflict.status_code == 409
             assert store.get(row["review_id"]) == result.json()
-            summary = (await client.get("/api/v1/hazards/reviews?compact=true")).json()["items"][0]
+            summary = (await client.get("/api/v1/hazards/reviews?compact=true", headers=headers)).json()["items"][0]
             assert summary["status"] == "reviewed" and "ai_advice" not in summary
             approved = {**payload, "action": "publish", "expected_revision": 2}
             published = (await client.post(path, json=approved, headers=headers)).raise_for_status().json()

@@ -142,12 +142,32 @@ async def review_action(pool: Any, action_id: str, reviewer: dict[str, Any]) -> 
           AND NOT EXISTS (
               SELECT 1 FROM jsonb_array_elements(reviewers) AS vote
               WHERE vote->>'operator_id' = $3::text
+                 OR COALESCE(vote->>'person_id',vote->>'operator_id') = $4::text
           )
+          AND ($5::boolean IS FALSE OR (
+              EXISTS (
+                  SELECT 1 FROM access_people p JOIN operators o USING (operator_id)
+                  WHERE p.operator_id = control_actions.operator_id AND o.active AND p.duty_enabled
+                    AND p.person_id = impact_scope->'access'->>'person_id'
+                    AND p.revision::text = impact_scope->'access'->>'revision'
+              )
+              AND NOT EXISTS (
+                  SELECT 1 FROM jsonb_array_elements(reviewers || $2::jsonb) AS v
+                  WHERE NOT EXISTS (
+                      SELECT 1 FROM access_people p JOIN operators o USING (operator_id)
+                      WHERE p.operator_id = v->>'operator_id' AND o.active AND p.duty_enabled
+                        AND p.person_id = v->>'person_id' AND p.revision::text = v->>'revision'
+                        AND o.role = v->>'role'
+                  )
+              )
+          ))
         RETURNING {_COLUMNS}
         """,
         action_id,
         [reviewer],
         str(reviewer["operator_id"]),
+        str(reviewer.get("person_id") or reviewer["operator_id"]),
+        "person_id" in reviewer,
     )
     if row is None:
         return None

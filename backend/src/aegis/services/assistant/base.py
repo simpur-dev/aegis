@@ -121,6 +121,7 @@ class ActionContext:
     approved: bool = False
     idempotency_key: str | None = None
     now: float = field(default_factory=time.monotonic)
+    input_version: str = ""
 
 
 class ActionError(RuntimeError):

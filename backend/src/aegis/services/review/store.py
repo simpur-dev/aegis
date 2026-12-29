@@ -22,6 +22,9 @@ import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 
+from aegis.services.access import current_access
+from aegis.services.runs import ownership
+
 DRAFT = "ai_draft"
 REVIEWED = "reviewed"
 PUBLISHED = "published"
@@ -61,6 +64,7 @@ class ReviewStore:
         )
         # 归档草稿只通过原编号读取。与日常队列表分开，避免影响计数、分页和审批。
         self._db.execute("CREATE TABLE IF NOT EXISTS archived_hazard_reviews (review_id TEXT PRIMARY KEY, item_json TEXT NOT NULL)")
+        ownership.install(self._db)
         for columns in ("status, created_at DESC, review_id DESC", "created_at DESC, review_id DESC"):
             prefix = "by_status" if columns.startswith("status") else "all"
             self._db.execute(f"CREATE INDEX IF NOT EXISTS reviews_{prefix} ON hazard_reviews ({columns})")
@@ -119,23 +123,32 @@ class ReviewStore:
             ],
         }
         with self._lock, self._db:
+            ownership.register(self._db, review_id)
             self._save(item)
         return copy.deepcopy(item)
 
     def get(self, review_id: str) -> dict | None:
+        where, args = ownership.visibility("review")
         with self._lock:
-            row = self._db.execute("SELECT item_json FROM hazard_reviews WHERE review_id = ?", (review_id,)).fetchone()
+            row = self._db.execute(f"SELECT item_json FROM hazard_reviews WHERE review_id=? AND {where}", (review_id, *args)).fetchone()
             if row:
                 return json.loads(row[0])
-            archived = self._db.execute("SELECT item_json FROM archived_hazard_reviews WHERE review_id = ?", (review_id,)).fetchone()
+            # Imported review archives have no verified owner.
+            if current_access() is not None:
+                return None
+            archived = self._db.execute(
+                f"SELECT item_json FROM archived_hazard_reviews WHERE review_id=? AND {where}", (review_id, *args)
+            ).fetchone()
         return {**json.loads(archived[0]), "archived": True} if archived else None
 
     def list(self, *, status: str | None = None) -> builtins.list[dict]:
-        query = "SELECT item_json FROM hazard_reviews"
+        where, args = ownership.visibility("review")
+        query = f"SELECT item_json FROM hazard_reviews WHERE {where}"
         if status:
-            query += " WHERE status = ?"
+            query += " AND status = ?"
+            args.append(status)
         with self._lock:
-            rows = self._db.execute(query + " ORDER BY created_at DESC", (status,) if status else ()).fetchall()
+            rows = self._db.execute(query + " ORDER BY created_at DESC, review_id DESC", args).fetchall()
         return [json.loads(row[0]) for row in rows]
 
     def summaries(self, *, status: str | None = None) -> builtins.list[dict]:
@@ -145,9 +158,13 @@ class ReviewStore:
         """Read only the requested summaries. A cursor survives a status change of its boundary row."""
         if limit is not None and not 1 <= limit <= 100:
             raise ValueError("每页可读取 1 至 100 条审核单")
-        where = ["status = ?"] if status else []
-        args: builtins.list[str | int] = [status] if status else []
-        count_sql = "SELECT count(*) FROM hazard_reviews" + (" WHERE status = ?" if status else "")
+        predicate, scope_args = ownership.visibility("review")
+        where = [predicate]
+        if status:
+            where.append("status = ?")
+            scope_args.append(status)
+        args: builtins.list[str | int] = [*scope_args]
+        count_sql = "SELECT count(*) FROM hazard_reviews WHERE " + " AND ".join(where)
         if after:
             scope, timestamp, review_id = after.split("|")
             if scope != (status or "*") or not review_id.startswith("rev_") or len(review_id) != 20:
@@ -170,7 +187,7 @@ class ReviewStore:
         with self._lock, self._db:
             # Count and page share one read snapshot across worker processes.
             self._db.execute("BEGIN")
-            total = self._db.execute(count_sql, (status,) if status else ()).fetchone()[0] if limit else None
+            total = self._db.execute(count_sql, scope_args).fetchone()[0] if limit else None
             cursor = self._db.execute(query, args)
             columns = [col[0] for col in cursor.description]
             items = [dict(zip(columns, row, strict=True)) for row in cursor]
@@ -227,6 +244,7 @@ class ReviewStore:
                         {"at": now, "action": "revise", "actor": reviewer, "note": note, "status": DRAFT, "revision_of": review_id}
                     ],
                 }
+                ownership.register(self._db, successor)
                 self._save(draft)
                 return draft
             if published:

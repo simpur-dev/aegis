@@ -298,7 +298,11 @@ class ControlActionStore:
         if row["expires_at"] is not None and row["expires_at"] < self._now():
             return None
         operator_id = str(reviewer["operator_id"])
-        if any(str(vote.get("operator_id")) == operator_id for vote in row["reviewers"]):
+        person_id = reviewer.get("person_id") or operator_id
+        if any(
+            str(vote.get("operator_id")) == operator_id or (vote.get("person_id") or vote.get("operator_id")) == person_id
+            for vote in row["reviewers"]
+        ):
             return None
         row["reviewers"] = [*row["reviewers"], dict(reviewer)]
         ready = len(row["reviewers"]) >= int(row["review_required"])

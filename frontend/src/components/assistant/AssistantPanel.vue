@@ -17,6 +17,7 @@ import { AssistantApiError, assistantApi, assistantIdentity, CHAT_LIMITS, hasPla
 import { operatorSeat } from '@/api/operatorSeat'
 import { pendingOverview } from './pendingOverview'
 import { useAssistantContext } from './assistantContext'
+import { enforced, isDuty, project } from '@/api/access'
 import AssistantProcess from './AssistantProcess.vue'
 import AssistantResult from './AssistantResult.vue'
 import ResearchReceipt from './ResearchReceipt.vue'
@@ -282,7 +283,7 @@ function onDockEscape(ev: KeyboardEvent): void {
 onMounted(() => {
   window.addEventListener('keydown', onDockEscape, true)
   // 面板随抽屉首开才挂载；挂载即对账一次，徽标在展开前就是真数
-  if (compact.value) {
+  if (compact.value && isDuty.value) {
     refreshAlerts()
     refreshHandling()
   }
@@ -425,7 +426,7 @@ function submitPrompt(): void {
     return
   }
   if (deniedExample.value) {
-    void showSeatSetup()
+    if (!enforced.value) void showSeatSetup()
     return
   }
   replacementExample.value = ''
@@ -446,6 +447,7 @@ const QUICK_TASKS = [
   { action: 'history.query', title: '历史灾情', icon: HistoryOutlined },
   { action: 'agent.list', title: '在线智能体', icon: TeamOutlined },
   { action: 'research.query', title: '研究进展', icon: ExperimentOutlined },
+  { action: 'research.start', title: '发起研究', icon: PlayCircleOutlined },
   { action: 'drill.start', title: '发起演练', icon: PlayCircleOutlined },
   { action: 'report.submit', title: '上报险情', icon: UploadOutlined },
 ] as const
@@ -456,6 +458,7 @@ const DOMAIN_LABELS = {
 const ROLE_LABELS: Record<string, string> = { duty: '值班员', lead: '值班长', admin: '管理员' }
 
 const quickTasks = computed(() => QUICK_TASKS.flatMap((task) => {
+  if (!project.value && task.action === 'research.start') return []
   const spec = capabilities.value?.actions.find((action) => action.action === task.action)
   return spec ? [{ ...task, spec }] : []
 }).slice(0, 6))
@@ -512,6 +515,7 @@ const sampleId = computed(() => {
 })
 
 function roleNote(spec: ActionSpecDto): string {
+  if (project.value) return spec.action === 'research.start' ? '项目发起权限' : '项目权限'
   return ROLE_LABELS[spec.required_role] ?? spec.required_role
 }
 
@@ -565,8 +569,7 @@ async function confirmProposal(proposal: ProposalFrame): Promise<void> {
     }
     decisions[proposal.action_id] = { kind: 'result', result }
     if (result.status === 'executed') {
-      refreshAlerts()
-      refreshHandling()
+      if (isDuty.value) reportReceived()
     } else {
       message.warning(`确认结果：${CONFIRM_STATUS_LABELS[result.status] ?? result.status}`)
     }
@@ -1004,7 +1007,7 @@ const emit = defineEmits<{ (event: 'navigate'): void }>()
 </script>
 
 <template>
-  <div ref="panelRoot" class="panel" :class="[`panel--${props.mode}`, { 'panel--compact': compact }]" data-testid="assistant-panel">
+  <div ref="panelRoot" class="panel" :class="[`panel--${props.mode}`, { 'panel--compact': compact, 'panel--research': project }]" data-testid="assistant-panel">
     <!-- page 模式值班台：左会话占满全高，右栏告警/处置竖排；抽屉模式 desk 退化为 contents -->
     <div
       ref="deskRef"
@@ -1014,7 +1017,7 @@ const emit = defineEmits<{ (event: 'navigate'): void }>()
     >
       <div class="chat">
         <!-- 窄屏一次只展示对话、在案告警、处置空间中的一块。 -->
-        <template v-if="compact">
+        <template v-if="compact && isDuty">
           <div v-glide class="dockbar" role="group" aria-label="值班工具" data-testid="dock-bar">
             <button
               type="button"
@@ -1098,11 +1101,12 @@ const emit = defineEmits<{ (event: 'navigate'): void }>()
           :data-testid="hasConversation ? undefined : 'timeline-empty'"
         >
           <section v-if="!hasConversation && !catalogVisible && !capabilitiesError" class="welcome__intro">
-            <div v-if="syncClock && !selectedContext && !syncError" class="welcome__sync">
+            <div v-if="isDuty && syncClock && !selectedContext && !syncError" class="welcome__sync">
               <span aria-hidden="true"></span>告警台账 · {{ syncClock }} 更新
             </div>
-            <h2>{{ selectedContext ? selectedContext.title || selectedContext.verb : pendingHeadline }}</h2>
+            <h2>{{ selectedContext ? selectedContext.title || selectedContext.verb : project ? project.name : pendingHeadline }}</h2>
             <p v-if="selectedContext">点上方「{{ selectedContext.verb }}」填入问题，确认后发送。</p>
+            <p v-else-if="project">{{ project.can_start ? '可发起研究，也可以按地区、灾种或任务编号查询进展。' : '当前项目只读，可按地区、灾种或任务编号查询进展。' }}</p>
             <p v-else-if="syncError" role="status">告警同步暂停{{ lastSyncAt ? '，显示上次记录' : '' }}。<button type="button" @click="refreshAlerts()">重试</button></p>
             <p v-else-if="atListLimit" role="status">已显示 {{ openCards.length }} / {{ badgeCount }} 条在案告警，可在列表中继续加载。</p>
             <div v-else-if="urgentCount" class="welcome__sources">
@@ -1113,7 +1117,7 @@ const emit = defineEmits<{ (event: 'navigate'): void }>()
             </div>
             <p v-else>选择常用查询，或直接输入想了解的问题。</p>
           </section>
-          <button v-if="compact && !selectedContext && recentAlert?.warning_id && !catalogVisible && !hasConversation" type="button"
+          <button v-if="isDuty && compact && !selectedContext && recentAlert?.warning_id && !catalogVisible && !hasConversation" type="button"
             data-testid="recent-alert" class="recent-alert" @click="fillExample('解释预警 ' + recentAlert.warning_id)">
             <span class="recent-alert__meta">
               <span>{{ OVERVIEW_SOURCE_LABELS[alertSource(recentAlert)] }} · 待确认</span>
@@ -1338,7 +1342,7 @@ const emit = defineEmits<{ (event: 'navigate'): void }>()
                   <span class="kind">{{ frameLabels[frame.type] }}</span>
                   <span class="body">{{ frameText(frame) }}</span>
                   <button
-                    v-if="frame.type === 'error' && frame.code && ['E_OPERATOR_REQUIRED', 'E_OPERATOR_INVALID', 'E_OPERATOR_KEY_REQUIRED', 'E_ACTION_NOT_ALLOWED'].includes(frame.code)"
+                    v-if="!enforced && frame.type === 'error' && frame.code && ['E_OPERATOR_REQUIRED', 'E_OPERATOR_INVALID', 'E_OPERATOR_KEY_REQUIRED', 'E_ACTION_NOT_ALLOWED'].includes(frame.code)"
                     type="button"
                     class="composer__tool"
                     data-testid="resolve-seat"
@@ -1407,7 +1411,7 @@ const emit = defineEmits<{ (event: 'navigate'): void }>()
           </span>
           <button v-if="frames.length" type="button" class="composer__tool" data-testid="clear" :disabled="streaming || decisionPending" @click="resetConversation('clear')">清空记录，保留上下文</button>
         </div>
-        <div v-show="contextOpen" :id="contextId" class="composer__context">
+        <div v-if="isDuty" v-show="contextOpen" :id="contextId" class="composer__context">
           <div class="composer__field">
             <label :for="`${fieldId}-reporter`">上报人</label>
             <a-input
@@ -1434,7 +1438,7 @@ const emit = defineEmits<{ (event: 'navigate'): void }>()
         <p v-if="sampleId" class="composer__hint" role="status" data-testid="sample-id-note">请先将示例编号 {{ sampleId }} 换成实际编号。</p>
         <div v-else-if="deniedExample" class="composer__suggestion" role="status" data-testid="seat-note">
           <span>{{ deniedExample.title }}{{ requirement(deniedExample) }}</span>
-          <button type="button" class="composer__tool" @click="showSeatSetup">{{ needsPersonalKey && operatorSeat ? '验证个人令牌' : '设置值班席位' }}</button>
+          <button v-if="!enforced" type="button" class="composer__tool" @click="showSeatSetup">{{ needsPersonalKey && operatorSeat ? '验证个人令牌' : '设置值班席位' }}</button>
         </div>
         <div ref="composerBox" class="composer__box">
           <a-textarea
@@ -1443,17 +1447,17 @@ const emit = defineEmits<{ (event: 'navigate'): void }>()
             :auto-size="{ minRows: compact ? 1 : 2, maxRows: compact ? 3 : 5 }"
             :maxlength="CHAT_LIMITS.message.max"
             aria-label="输入你的问题或指令"
-            :placeholder="hasConversation ? '继续提问或输入指令…' : '输入问题，例如最近有哪些预警？'"
+            :placeholder="hasConversation ? '继续提问或输入指令…' : project ? '查询波密最近的泥石流研究任务' : '输入问题，例如最近有哪些预警？'"
             data-testid="field-message"
             @focus="dockPane = null"
             @keydown="onMessageKeydown"
           />
           <div class="composer__meta">
             <div class="composer__tools" role="group" aria-label="消息工具">
-              <button type="button" class="composer__tool" :aria-expanded="contextOpen" :aria-controls="contextId" data-testid="toggle-context" title="设置区划和上报人" @click="contextOpen = !contextOpen; sessionOpen = false">
+              <button v-if="isDuty" type="button" class="composer__tool" :aria-expanded="contextOpen" :aria-controls="contextId" data-testid="toggle-context" title="设置区划和上报人" @click="contextOpen = !contextOpen; sessionOpen = false">
                 <SettingOutlined aria-hidden="true" /> <span>{{ regionCode.trim() ? '区划' : '区划与上报人' }}</span><span v-if="regionCode.trim()" class="composer__region">{{ regionCode.trim() }}</span>
               </button>
-              <button type="button" class="composer__tool" data-testid="open-report" @click="reportOpen = true">
+              <button v-if="isDuty" type="button" class="composer__tool" data-testid="open-report" @click="reportOpen = true">
                 <UploadOutlined aria-hidden="true" /> <span>人工上报</span>
               </button>
               <button v-if="hasConversation && capabilities?.actions.length" type="button" class="composer__tool" :aria-expanded="showShortcuts" :aria-controls="showShortcuts ? shortcutsId : undefined" data-testid="reopen-shortcuts" @click="toggleShortcuts">
@@ -1470,7 +1474,7 @@ const emit = defineEmits<{ (event: 'navigate'): void }>()
           </div>
         </div>
         <div class="composer__foot">
-          <button type="button" class="composer__tool composer__seat" data-testid="open-seat" :title="operatorSeat || '设置值班席位'" :aria-label="operatorSeat ? `席位 ${operatorSeat}` : '设置值班席位'" @click="showSeatSetup">
+          <button v-if="!enforced" type="button" class="composer__tool composer__seat" data-testid="open-seat" :title="operatorSeat || '设置值班席位'" :aria-label="operatorSeat ? `席位 ${operatorSeat}` : '设置值班席位'" @click="showSeatSetup">
             <UserOutlined aria-hidden="true" />
             <span v-if="operatorSeat">席位 {{ operatorSeat }}</span>
             <span v-else><span class="composer__seat-prefix">设置值班</span>席位</span>
@@ -1493,7 +1497,7 @@ const emit = defineEmits<{ (event: 'navigate'): void }>()
       </div>
       </div>
 
-      <div v-if="!compact" ref="sideColRef" class="side" data-testid="assistant-side" :style="{ '--pane-gap': PANE_GAP + 'px' }">
+      <div v-if="!compact && isDuty" ref="sideColRef" class="side" data-testid="assistant-side" :style="{ '--pane-gap': PANE_GAP + 'px' }">
         <template v-for="pane in PANES" :key="pane.kind">
           <section
             :id="paneId + '-' + pane.kind"
@@ -1641,6 +1645,11 @@ html[data-theme='dark'] .panel {
   grid-template-columns: minmax(0, 1fr) clamp(316px, 32%, 480px);
   grid-template-rows: minmax(0, 1fr);
   gap: var(--aeg-space-s4);
+}
+.panel--page.panel--research:not(.panel--compact) .desk {
+  grid-template-columns: minmax(0, 1fr);
+  width: min(100%, 1060px);
+  margin-inline: auto;
 }
 .panel--compact .desk {
   display: contents;

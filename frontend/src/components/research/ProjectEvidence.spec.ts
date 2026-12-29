@@ -1,0 +1,83 @@
+import { flushPromises, mount } from '@vue/test-utils'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { loginAccess, selectProject, startAccess } from '@/api/access'
+import * as runs from '@/api/hazardsRuns'
+import ReportDocument from './ReportDocument.vue'
+import RunEvidence from './RunEvidence.vue'
+
+const runId = 'run_1234567890abcdef'
+const profile = {
+  enforced: true, operator_id: 'tester', person_id: 'person-one', duty_role: null,
+  projects: [
+    {project_id: 'alpha', name: '甲', can_start: true, can_export: true, revision: '1'},
+    {project_id: 'beta', name: '乙', can_start: false, can_export: false, revision: '2'},
+  ],
+}
+const props = { runId, document: { schema: 'aegis.report_document.v1', sections: [{id:'export', title:'导出'}] } }
+let stop: () => void
+
+beforeEach(async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => ({ok:true,json:async () => profile})))
+  stop = startAccess()
+  await loginAccess('tester', 'test-credential')
+  selectProject('alpha')
+  await flushPromises()
+})
+
+afterEach(() => {
+  stop()
+  vi.restoreAllMocks()
+  vi.unstubAllGlobals()
+})
+
+describe('科研产物边界', () => {
+  it('无编号或授权不展示导出；以已登记的任务编号获取报告，切换时丢弃旧响应', async () => {
+    const download = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+    const raw = vi.spyOn(runs,'exportReportDocument')
+    let finish!: (file: Awaited<ReturnType<typeof runs.exportHazardRun>>) => void
+    const request = vi.spyOn(runs, 'exportHazardRun').mockReturnValue(new Promise(resolve => { finish = resolve }))
+    const wrapper = mount(ReportDocument, {props: {document: props.document}})
+    expect(wrapper.find('[data-testid="doc-export"]').exists()).toBe(false)
+    await wrapper.setProps({runId})
+    expect(wrapper.find('[data-testid="doc-print"]').exists()).toBe(false)
+    await wrapper.get('[data-testid="doc-export-html"]').trigger('click')
+    expect(request).toHaveBeenCalledWith(runId, 'html')
+    expect(raw).not.toHaveBeenCalled()
+    selectProject('beta')
+    finish({format:'html',filename:'report.html',content:'old-project'})
+    await flushPromises()
+    expect(wrapper.find('[data-testid="doc-export"]').exists()).toBe(false)
+    expect(download).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('仅展开时读取输入和产物，隐藏错配的来源，区分无证据与已核验', async () => {
+    const read = vi.spyOn(runs,'getRunEvidence')
+      .mockResolvedValueOnce({run_id:runId,status:'verified',inputs:[{
+        dataset_id:'bomi',version:'2026.12',batch_id:'batch-1',agent:'research_agent',file:'source.csv',
+        step:'analyze',sha256:'source-hash',artifact:'index.sqlite',artifact_sha256:'index-hash',
+        steps:[{name:'源数据统计',tool:'analyze'}],
+      }],outputs:[{agent:'data_agent',sha256:'output-hash'}]})
+      .mockResolvedValueOnce({run_id:runId,status:'verified',reason:'旧项目',inputs:[],outputs:[]})
+      .mockResolvedValueOnce({run_id:'run_new',status:'unavailable',reason:'旧记录',inputs:[],outputs:[]})
+    const wrapper = mount(RunEvidence,{props:{runId}})
+    expect(read).not.toHaveBeenCalled()
+    const detail = wrapper.get('[data-testid="run-evidence"]')
+    ;(detail.element as HTMLDetailsElement).open = true
+    await detail.trigger('toggle')
+    await flushPromises()
+    expect(read).toHaveBeenCalledWith(runId)
+    for (const text of ['已核验','2026.12','batch-1','analyze','source-hash','index-hash','output-hash']) {
+      expect(wrapper.text()).toContain(text)
+    }
+    await wrapper.setProps({runId:'run_new'})
+    await detail.trigger('toggle')
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('旧项目')
+    expect(wrapper.text()).not.toContain('source-hash')
+    await detail.trigger('toggle')
+    await flushPromises()
+    expect(wrapper.text()).toContain('无可核验记录')
+    wrapper.unmount()
+  })
+})

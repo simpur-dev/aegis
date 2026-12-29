@@ -7,6 +7,7 @@ import { describeValidationDetail } from '@/utils/validationDetail'
 import { installOperatorHeader, operatorHeaders, operatorSeat } from '@/api/operatorSeat'
 import { authRejected, installServiceToken, serviceToken, tokenHeaders } from '@/api/serviceToken'
 import { drainSseData, splitSseData } from '@/utils/sse'
+import { accessHeaders, account, accessRevision, enforced, project, rejectAccess } from './access'
 
 const http = axios.create({ baseURL: '/', timeout: 20_000 })
 // 先区分助手个人令牌与服务令牌。个人令牌失效时全站仍能正常访问。
@@ -26,11 +27,12 @@ const KEY_HEADER = 'X-Aegis-Operator-Key'
 let personalKey = ''
 let verification: AbortController | null = null
 let requests = new AbortController()
-const identity = shallowRef({ seat: operatorSeat.value, serviceRevision: 0, hasKey: false })
+const identity = shallowRef({ seat: account.value, serviceRevision: 0, hasKey: enforced.value && !!account.value })
 export const assistantIdentity = readonly(identity)
 export const assistantKeyPresent = computed(() => identity.value.hasKey)
 
 function personalHeaders(): Record<string, string> {
+  if (enforced.value) return accessHeaders(ASSISTANT_ENDPOINTS.capabilities)
   return personalKey ? { [KEY_HEADER]: personalKey } : {}
 }
 
@@ -41,9 +43,9 @@ function changeIdentity(key: string, serviceChanged = false): void {
   requests = new AbortController()
   personalKey = key
   identity.value = {
-    seat: operatorSeat.value,
+    seat: account.value,
     serviceRevision: identity.value.serviceRevision + Number(serviceChanged),
-    hasKey: key !== '',
+    hasKey: key !== '' || (enforced.value && !!account.value),
   }
 }
 
@@ -59,8 +61,10 @@ export function setAssistantKey(key: string): void {
 }
 
 watch([operatorSeat, serviceToken], ([, token], [, previous]) => {
+  if (enforced.value) return
   changeIdentity('', token !== previous)
 }, { flush: 'sync' })
+watch(accessRevision, () => changeIdentity('', true), { flush: 'sync' })
 
 /**
  * 对话/确认这两个请求体的字段在界面上的叫法，供 422 的字段名配中文。
@@ -221,7 +225,10 @@ export function capabilitiesShape(raw: unknown): CapabilitiesDto {
     llm_configured: record.llm_configured === true,
     strong_auth: record.strong_auth === true,
     key_verified: record.key_verified === true,
-    actions: actions.map((item) => actionSpec(item)),
+    actions: actions.map((item) => actionSpec(item)).filter(spec =>
+      !enforced.value || (project.value
+        ? spec.action === 'research.query' || spec.action === 'action.status' || (spec.action === 'research.start' && project.value.can_start)
+        : !spec.action.startsWith('research.'))),
     session_ttl_seconds: Number(record.session_ttl_seconds ?? 0),
     confirm_ttl_seconds: Number(record.confirm_ttl_seconds ?? 0),
     control_actions_persistent: record.control_actions_persistent === true,
@@ -729,7 +736,11 @@ export async function* streamChat(
       redirect: 'error',
     })
     stream.signal.throwIfAborted()
-    if (!response.ok) throw await toApiError(response, stream.signal)
+    if (!response.ok) {
+      const error = await toApiError(response, stream.signal)
+      rejectAccess(response.status, identitySignal)
+      throw error
+    }
     if (!response.body) throw new AssistantApiError(response.status, '响应没有可读流（浏览器未提供 response.body）')
 
     reader = response.body.getReader()
@@ -770,9 +781,17 @@ export async function* streamChat(
 // ---------- 客户端工厂（生产用默认实例，测试注入桩适配器） ----------
 
 export function createAssistantApiClient(instance: AxiosInstance) {
-  const request = <T>(config: AxiosRequestConfig) => dispatch<T>(instance, {
-    ...config, headers: personalHeaders(), signal: requests.signal,
-  })
+  const request = async <T>(config: AxiosRequestConfig) => {
+    const signal = requests.signal
+    try {
+      const result = await dispatch<T>(instance, { ...config, headers: personalHeaders(), signal })
+      signal.throwIfAborted()
+      return result
+    } catch (error) {
+      if (error instanceof AssistantApiError) rejectAccess(error.status, signal)
+      throw error
+    }
+  }
 
   return {
     /** 装配事实：LLM 是否配了、当前席位能执行哪些动作。页面据此显示"未配置/点不动"，而不是装可用。 */

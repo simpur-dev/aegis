@@ -7,6 +7,7 @@
  * 它开始执行；显示"等待执行"，是因为它还没被调度到。
  */
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import RunEvidence from './RunEvidence.vue'
 
 import {
   getHazardRun,
@@ -93,6 +94,7 @@ async function refreshOne(runId: string, request: number): Promise<void> {
   try {
     const status = await getHazardRun(runId)
     if (request !== generation) return
+    if (status.run_id !== runId) throw new Error('任务编号不匹配，已停止读取。')
     runs.value[runId] = status
     errors.value[runId] = ''
     if (!TERMINAL.has(status.status)) return
@@ -106,7 +108,11 @@ async function refreshOne(runId: string, request: number): Promise<void> {
     reported.add(runId)
     emit('finished', { runId, report })
   } catch (error) {
-    if (request === generation) errors.value[runId] = error instanceof Error ? error.message : String(error)
+    if (request !== generation) return
+    if ([401, 403, 404].includes((error as { status?: number })?.status || 0)) {
+      delete runs.value[runId]
+      errors.value[runId] = '任务不存在或不在当前可访问范围。'
+    } else errors.value[runId] = error instanceof Error ? error.message : String(error)
   }
 }
 
@@ -155,7 +161,7 @@ onBeforeUnmount(stopPolling)
         <strong v-if="runs[runId]?.region">{{ runs[runId]?.region }}</strong>
         <span v-if="runs[runId]?.origin === 'acceptance'" class="async-runs__hazard">验收归档 · 仅供研究</span>
         <span v-if="runs[runId]?.hazard_type" class="async-runs__hazard">{{ hazardName(runs[runId]?.hazard_type ?? '') }}</span>
-        <span class="async-runs__status" :data-status="runs[runId]?.status ?? 'pending'">
+        <span v-if="runs[runId]" class="async-runs__status" :data-status="runs[runId]?.status ?? 'pending'">
           {{ runs[runId]?.study_kind === 'live' && runs[runId]?.task_status === 'insufficient_data' ? '已跳过' : label(runs[runId]?.status ?? 'pending') }}
         </span>
       </header>
@@ -177,7 +183,8 @@ onBeforeUnmount(stopPolling)
           </tr>
         </tbody>
       </table>
-      <p v-else class="async-runs__hint">正在等待后端上报第一条进度事件…</p>
+      <p v-else-if="!errors[runId] && !TERMINAL.has(runs[runId]?.status ?? '')" class="async-runs__hint">正在等待后端上报第一条进度事件…</p>
+      <RunEvidence v-if="TERMINAL.has(runs[runId]?.status ?? '')" :run-id="runId" />
     </article>
   </section>
 </template>

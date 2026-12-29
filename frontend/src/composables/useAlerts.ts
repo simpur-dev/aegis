@@ -17,6 +17,7 @@ import { AlertApiError, alertApi, type AlertDto } from '@/api/alerts'
 import type { OverviewSource } from '@/api/overview'
 import { notificationApi, type NotificationDto } from '@/api/notifications'
 import { operatorSeat } from '@/api/operatorSeat'
+import { accessRevision } from '@/api/access'
 import type { StreamEvent } from '@/composables/useEventStream'
 
 const MAX_CARDS = 200
@@ -131,17 +132,20 @@ function mergeAlert(row: AlertDto, local?: AlertDto): AlertDto {
 }
 
 async function sync(): Promise<void> {
+  const scope = accessRevision.value
   if (syncing.value) { resync = true; return }
   syncing.value = true
   syncError.value = ''
   try {
     const beforeSync = new Map(cards.value.map((card) => [card.warning_id, card]))
     const body = await alertApi.list({ open_only: true, limit: MAX_CARDS })
+    if (scope !== accessRevision.value) return
     // Preserve pages the operator has already opened, never use the page length as a ledger total.
     const wanted = cards.value.filter(card => card.alert_id).length
     let after = body.next_after
     while (after && body.items.length < wanted) {
       const page = await alertApi.list({ open_only: true, limit: MAX_CARDS, after })
+      if (scope !== accessRevision.value) return
       body.items = body.items.concat(page.items)
       if (!page.items.length || page.next_after === after) { after = null; break }
       after = page.next_after
@@ -168,10 +172,12 @@ async function sync(): Promise<void> {
     cards.value = merged
     lastSyncAt.value = Date.now()
   } catch (error) {
-    syncError.value = error instanceof AlertApiError ? error.message : '告警对账失败'
+    if (scope === accessRevision.value) syncError.value = error instanceof AlertApiError ? error.message : '告警对账失败'
   } finally {
-    syncing.value = false
-    if (resync) { resync = false; scheduleSync() }
+    if (scope === accessRevision.value) {
+      syncing.value = false
+      if (resync) { resync = false; scheduleSync() }
+    }
   }
 }
 
@@ -180,6 +186,22 @@ const dismissing = new Set<number>()
 // Stream notifications can arrive just before commit. After a short grace
 // period the unread list is authoritative, including reads on other devices.
 const provisional = new Map<number, number>()
+watch(accessRevision, () => {
+  revision++
+  noticeRequest++
+  if (syncTimer !== undefined) window.clearTimeout(syncTimer)
+  syncTimer = undefined
+  cards.value = []
+  notices.value = []
+  remainder.value = { open: {}, urgent: {} }
+  cursor.value = null
+  lastSyncAt.value = 0
+  paging.value = syncing.value = resync = false
+  syncError.value = noticeError.value = ''
+  seen.clear()
+  provisional.clear()
+  dismissing.clear()
+}, { flush: 'sync' })
 async function syncNotices(): Promise<void> {
   const request = ++noticeRequest
   const seat = operatorSeat.value

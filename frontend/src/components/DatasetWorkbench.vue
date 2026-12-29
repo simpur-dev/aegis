@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { accessHeaders, enforced } from '@/api/access'
 import { Button as AButton } from 'ant-design-vue'
 import { vGlide } from '@/utils/tabGlide'
 import {
@@ -50,7 +51,7 @@ async function readAudit(traceId: string) {
   const timer = window.setTimeout(() => request.abort(), 15000)
   try {
     const response = await fetch('/api/v1/audit/chain/' + encodeURIComponent(traceId), {
-      headers: tokenHeaders(), signal: request.signal,
+      headers: { ...tokenHeaders(), ...accessHeaders('/api/v1/audit/chain/') }, signal: request.signal, redirect: 'error',
     })
     if (!response.ok) throw new Error()
     const body = await response.json()
@@ -421,7 +422,7 @@ async function submit(): Promise<void> {
   busy.value = true
   taskError.value = ''
   try {
-    const seat = seatEntry.value.trim()
+    const seat = enforced.value ? operatorSeat.value : seatEntry.value.trim()
     if (seat && seat !== operatorSeat.value) {
       const profile = await lookupOperatorSeat(seat)
       if (!profile.active || (profile.role !== 'lead' && profile.role !== 'admin')) {
@@ -856,9 +857,9 @@ onBeforeUnmount(() => {
                 <label>结束时间（北京时间） <input v-model="replay.to_at" type="datetime-local" required /></label>
               </div>
               <p v-if="operation === 'replay'">按时段内的峰值观测帧运行处置链。回放仅生成预览，预警不会发布。</p>
-              <label>值班席位 <input v-model="seatEntry" :required="!catalog.strong_auth" maxlength="32"
+              <label>值班席位 <input v-model="seatEntry" :readonly="enforced" :required="!catalog.strong_auth" maxlength="32"
                 :placeholder="catalog.strong_auth ? '可由个人令牌确认身份' : '输入值班长或管理员席位编号'" /></label>
-              <label v-if="catalog.strong_auth">个人令牌 <input v-model="operatorKey" type="password" autocomplete="off" required /></label>
+              <label v-if="catalog.strong_auth && !enforced">个人令牌 <input v-model="operatorKey" type="password" autocomplete="off" required /></label>
               <p v-if="taskError" class="notice danger" role="alert">{{ taskError }}</p>
               <div class="actions"><a-button type="primary" html-type="submit" :loading="busy"
                 :disabled="operation === 'clean' && cleanYears.length > 0 && !cleaning.years.length">提交任务</a-button>

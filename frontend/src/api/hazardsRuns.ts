@@ -12,6 +12,7 @@
 import axios, { AxiosError, type AxiosInstance, type AxiosRequestConfig } from 'axios'
 
 import { installServiceToken } from '@/api/serviceToken'
+import { researchRequest } from './access'
 
 const http: AxiosInstance = axios.create({ baseURL: '/', timeout: 60_000 })
 installServiceToken(http)
@@ -87,7 +88,7 @@ export class HazardRunApiError extends Error {
 
 async function request<T>(config: AxiosRequestConfig): Promise<T> {
   try {
-    const response = await http.request<T>(config)
+    const response = await researchRequest<T>(http, config)
     return response.data
   } catch (error) {
     if (error instanceof AxiosError) {
@@ -121,6 +122,29 @@ export function createHazardRun(body: CreateRunBody): Promise<HazardRunCreateRes
 
 export function getHazardRun(runId: string): Promise<HazardRunStatus> {
   return request<HazardRunStatus>({ url: `${HAZARD_RUNS_ENDPOINT}/${encodeURIComponent(runId)}`, method: 'GET' })
+}
+
+export type RunFormat = 'markdown' | 'html' | 'json'
+
+export function exportHazardRun(runId: string, format: RunFormat) {
+  return request<{ format: RunFormat; content: string | Record<string, unknown>; filename: string }>({
+    url: `${HAZARD_RUNS_ENDPOINT}/${encodeURIComponent(runId)}/export`, method: 'GET', params: { format },
+  })
+}
+
+export interface RunEvidence {
+  run_id: string
+  status: 'verified' | 'partial' | 'unavailable'
+  reason?: string
+  input_version?: string
+  inputs: Array<{
+    dataset_id: string; version: string; batch_id: string; file: string; page?: number; sha256: string
+    agent: string; step: string; artifact: string; artifact_sha256: string; steps: Array<{name: string; tool: string}>
+  }>
+  outputs: Array<{agent: string; sha256: string}>
+}
+export function getRunEvidence(runId: string) {
+  return request<RunEvidence>({ url: `${HAZARD_RUNS_ENDPOINT}/${encodeURIComponent(runId)}/evidence`, method: 'GET' })
 }
 
 export function listHazardRuns(limit = 20): Promise<{ runs: HazardRunSummary[] }> {

@@ -30,6 +30,9 @@ from typing import Any
 from aegis.agents.hazards.manager_agent.progress import register_progress_sink, unregister_progress_sink
 from aegis.domain.enums import Action, AgentType
 from aegis.domain.messages import new_trace_id
+from aegis.services.access import current_access
+from aegis.services.runs.evidence import build_receipt, input_version
+from aegis.services.runs.ownership import ProjectStudyError, project_study
 from aegis.services.runs.store import COMPLETED, FAILED, PARTIAL, RUNNING, RunFilters, RunStore
 
 log = logging.getLogger("aegis.services.runs")
@@ -73,6 +76,7 @@ def event_id_for(run_id: str) -> str:
 class _RunContext:
     run_id: str
     event_id: str
+    pinned_version: str = ""
     states: dict[str, dict] = field(default_factory=dict)
 
 
@@ -112,24 +116,33 @@ class RunService:
         return self._store
 
     # ------------------------------------------------------------------ 创建
-    async def create(self, request: dict) -> dict:
+    async def create(self, request: dict, *, approved_version: str = "") -> dict:
         """创建任务并立即在后台执行；返回任务记录（含 run_id）。"""
         if self._container is None:
             raise RuntimeError("任务服务尚未绑定平台容器")
-        run_id = None
         import uuid
 
+        access = current_access()
+        if access is not None:
+            request = {**request, "study_kind": project_study(request)}
+        pinned = await asyncio.to_thread(input_version)
+        if access is not None and not pinned:
+            raise ProjectStudyError("离线研究索引或原件未完成校验，无法启动项目研究。")
+        if approved_version and pinned != approved_version:
+            raise ProjectStudyError("离线研究资料版本已更改，请重新发起研究。")
+        if access is not None and not await access.valid():
+            raise PermissionError("当前项目权限已变化，请重新确认。")
         run_id = f"run_{uuid.uuid4().hex[:16]}"
         event_id = event_id_for(run_id)
         payload = {**request, "event_id": event_id}
         record = self._store.create(
-            request=payload,
+            request={**payload, "input_version": pinned},
             hazard_type=str(request.get("hazard_type") or ""),
             region=str(request.get("region") or ""),
             user_request=str(request.get("user_request") or ""),
             run_id=run_id,
         )
-        context = _RunContext(run_id=run_id, event_id=event_id)
+        context = _RunContext(run_id=run_id, event_id=event_id, pinned_version=pinned)
         self._contexts[run_id] = context
         self._tasks[run_id] = asyncio.create_task(self._execute(context, payload))
         return record
@@ -173,6 +186,13 @@ class RunService:
             timeout_ms = int(payload.get("timeout_ms") or 300_000)
             if self._container is None:
                 raise RuntimeError("研究服务尚未绑定平台容器")
+            # The job can have spent minutes waiting for a concurrency slot.
+            access = current_access()
+            if access is not None:
+                if not context.pinned_version or context.pinned_version != await asyncio.to_thread(input_version):
+                    raise ProjectStudyError("排队期间资料版本已更改，未执行研究。")
+                if not access.can_start or not await access.valid():
+                    raise PermissionError("排队期间项目权限已变化，未执行研究。")
             reply = await self._container.gateway.dispatch(
                 AgentType.PLAN,
                 Action.PLAN_HAZARD_WORKFLOW,
@@ -191,9 +211,11 @@ class RunService:
                 except Exception as exc:  # 后处理失败不影响任务结果
                     log.warning("[Runs] 结果后处理失败：%s", exc)
             task_status = str(result.get("task_status") or "")
+            receipt = await asyncio.to_thread(build_receipt, run_id, result, context.pinned_version)
             self._store.set_result(
                 run_id,
                 result,
+                receipt=receipt,
                 task_status=task_status,
                 human_review_required=bool(result.get("human_review_required")),
             )
@@ -260,8 +282,10 @@ class RunService:
             return None
         return {
             "run_id": record["run_id"],
+            "receipt_ref": f"/api/v1/hazards/runs/{run_id}/evidence",
             "origin": record.get("origin"),
             "study_kind": (record.get("request") or {}).get("study_kind"),
+            "input_version": (record.get("request") or {}).get("input_version"),
             "status": record["status"],
             "task_status": record["task_status"],
             "hazard_type": record["hazard_type"],

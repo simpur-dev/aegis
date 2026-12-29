@@ -81,11 +81,11 @@ def _looks_like_image(head: bytes) -> bool:
     return len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP"  # WEBP
 
 
-#: 进程内图片登记表（image_id → 元数据）。与审核存储同口径：换持久化后端不改契约。
-_image_store: dict[str, dict[str, Any]] = {}
+# Partition before lookup. None contains legacy demo images only.
+_image_store: dict[str | None, dict[str, dict[str, Any]]] = {}
 
 
-def save_image(*, filename: str, content_type: str, data: bytes, owner_event: str = "") -> dict:
+def save_image(*, filename: str, content_type: str, data: bytes, owner_event: str = "", project_id: str | None = None) -> dict:
     """保存一张图片。校验失败抛 ValueError（由 API 层转 4xx）。"""
     if len(data) == 0:
         raise ValueError("空文件")
@@ -115,24 +115,23 @@ def save_image(*, filename: str, content_type: str, data: bytes, owner_event: st
         # 图像识别结果：当前不具备能力，如实标注
         "vision_analysis": vision_capability(),
     }
-    _image_store[image_id] = meta
+    _image_store.setdefault(project_id, {})[image_id] = meta
     log.info("[UserImage] 已保存 %s（%d bytes, %s）", image_id, len(data), mime)
     return dict(meta)
 
 
-def get_image(image_id: str) -> dict | None:
-    item = _image_store.get(image_id)
-    return dict(item) if item is not None else None
+def get_image(image_id: str, *, project_id: str | None = None) -> dict | None:
+    item = _image_store.get(project_id, {}).get(image_id)
+    return dict(item) if item else None
 
 
-def list_images(image_ids: list[str] | None = None) -> list[dict]:
-    if image_ids is None:
-        return [dict(v) for v in _image_store.values()]
-    return [dict(_image_store[i]) for i in image_ids if i in _image_store]
+def list_images(image_ids: list[str] | None = None, *, project_id: str | None = None) -> list[dict]:
+    ids = list(_image_store.get(project_id, {})) if image_ids is None else image_ids
+    return [item for key in ids if (item := get_image(key, project_id=project_id)) is not None]
 
 
-def delete_image(image_id: str) -> bool:
-    meta = _image_store.pop(image_id, None)
+def delete_image(image_id: str, *, project_id: str | None = None) -> bool:
+    meta = _image_store.get(project_id, {}).pop(image_id, None)
     if meta is None:
         return False
     try:
@@ -144,6 +143,7 @@ def delete_image(image_id: str) -> bool:
 
 def build_image_evidence(image_ids: list[str]) -> dict:
     """闭环报告用的图片证据块：与监测数据/历史案例**分列**，明确标注辅助性质与识别能力。"""
+    # A NATS consumer has no HTTP identity. Project images never enter this path.
     items = list_images(image_ids)
     capability = vision_capability()
     return {

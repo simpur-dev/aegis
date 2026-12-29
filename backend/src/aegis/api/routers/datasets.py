@@ -15,6 +15,7 @@ from aegis.container import PlatformContainer
 from aegis.domain.operator import OperatorRole, role_at_least
 from aegis.integrations.dataset_catalog import Asset, CleanSelection, DatasetError, ToolRun
 from aegis.integrations.dataset_workbench import JobConflict, WorkbenchUnavailable
+from aegis.services.access import current_access
 from aegis.services.case_scene import VERSION_PATTERN, read_scene
 
 Container = Annotated[PlatformContainer, Depends(get_container)]
@@ -58,6 +59,9 @@ def _asset(ctn: PlatformContainer, dataset_id: str, *, protected: bool = False) 
     asset = ctn.datasets.assets.get(dataset_id)
     if asset is None:
         raise HTTPException(404, "未登记的数据集")
+    access = current_access()
+    if asset.research_only and access and not access.project_id:
+        raise HTTPException(403, "值班身份不能访问科研专用资料")
     if protected and asset.research_only and not ctn.datasets.research:
         raise HTTPException(403, "该数据仅开放给科研环境")
     return asset
@@ -85,18 +89,14 @@ def build_router() -> APIRouter:
     async def lineage(
         ctn: Container,
         trace_id: str | None = Query(None, pattern=r"^trc_[0-9a-f]{16}$"),
+        event_id: str | None = Query(None, pattern=r"^evt_[0-9a-f]{12}$"),
         warning_id: str | None = Query(None, pattern=r"^wrn_[0-9a-f]{20}$"),
         task_id: str | None = Query(None, pattern=r"^stu_[0-9a-f]{16}$"),
         limit: int = Query(20, ge=1, le=50),
     ):
-        if sum(bool(item) for item in (trace_id, warning_id, task_id)) != 1:
-            raise HTTPException(422, "请选择一个链路、预警或任务标识")
-        rows = await ctn.datasets.lineage(trace=trace_id, warning=warning_id, task=task_id, limit=limit)
-        return {
-            "items": [
-                {**row, "href": f"/data-processing?dataset={row['dataset_id']}&panel=storage&trace={row['trace_id']}"} for row in rows
-            ]
-        }
+        if sum(bool(item) for item in (trace_id, event_id, warning_id, task_id)) != 1:
+            raise HTTPException(422, "请选择一个链路、事件、预警或任务标识")
+        return await ctn.datasets.lineage_report(trace=trace_id, event=event_id, warning=warning_id, task=task_id, limit=limit)
 
     @router.get("/{dataset_id}")
     async def detail(

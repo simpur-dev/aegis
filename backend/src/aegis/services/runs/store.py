@@ -24,6 +24,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from aegis.services.runs import ownership
+
 #: 任务状态（对外词表）
 PENDING = "pending"
 RUNNING = "running"
@@ -111,10 +113,15 @@ class RunStore:
                     owner TEXT NOT NULL,
                     expires_at REAL NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS run_receipts (
+                    run_id TEXT PRIMARY KEY REFERENCES runs(run_id),
+                    receipt_json TEXT NOT NULL
+                );
                 CREATE INDEX IF NOT EXISTS idx_run_events_run ON run_events(run_id, id);
                 CREATE INDEX IF NOT EXISTS idx_runs_recent ON runs(created_at DESC, run_id DESC);
                 """
             )
+            ownership.install(self._conn)
             self._conn.commit()
 
     # ------------------------------------------------------------------ 写
@@ -130,7 +137,9 @@ class RunStore:
                 (run_id, PENDING, hazard_type, region, user_request, json.dumps(request, ensure_ascii=False), now, now),
             )
             self._conn.execute("INSERT INTO run_leases VALUES (?, ?, ?)", (run_id, self._owner, time.time() + 90))
-        return self.get(run_id) or {}
+            ownership.register(self._conn, run_id)
+            row = self._conn.execute("SELECT *, NULL AS origin FROM runs WHERE run_id=?", (run_id,)).fetchone()
+        return self._row(row)
 
     def heartbeat(self, run_id: str) -> bool:
         with self._lock, self._conn:
@@ -140,7 +149,7 @@ class RunStore:
             )
             return updated.rowcount == 1
 
-    def _update(self, run_id: str, **fields: Any) -> None:
+    def _update(self, run_id: str, *, receipt: dict | None = None, **fields: Any) -> None:
         if not fields:
             return
         fields["updated_at"] = _now()
@@ -150,6 +159,8 @@ class RunStore:
                 f"UPDATE runs SET {assignments} WHERE run_id=? AND EXISTS (SELECT 1 FROM run_leases WHERE run_id=runs.run_id AND owner=?)",
                 [*fields.values(), run_id, self._owner],
             )
+            if updated.rowcount and receipt is not None:
+                self._conn.execute("INSERT INTO run_receipts VALUES (?,?)", (run_id, json.dumps(receipt, ensure_ascii=False)))
             if updated.rowcount and fields.get("status") in _TERMINAL:
                 self._conn.execute("DELETE FROM run_leases WHERE run_id=?", (run_id,))
 
@@ -178,9 +189,12 @@ class RunStore:
             )
             self._conn.commit()
 
-    def set_result(self, run_id: str, payload: dict, *, task_status: str = "", human_review_required: bool = False) -> None:
+    def set_result(
+        self, run_id: str, payload: dict, *, task_status: str = "", human_review_required: bool = False, receipt: dict | None = None
+    ) -> None:
         self._update(
             run_id,
+            receipt=receipt,
             result_json=json.dumps(payload, ensure_ascii=False),
             task_status=task_status,
             human_review_required=1 if human_review_required else 0,
@@ -196,26 +210,41 @@ class RunStore:
             self._conn.commit()
 
     # ------------------------------------------------------------------ 读
-    def get(self, run_id: str) -> dict | None:
+    def evidence(self, run_id: str) -> dict | None:
+        from aegis.services.runs.evidence import unavailable
+
+        where, args = ownership.visibility("run")
         with self._lock:
             row = self._conn.execute(
-                "SELECT runs.*, origin FROM runs LEFT JOIN run_imports USING(run_id) WHERE run_id = ?", (run_id,)
+                f"SELECT status, receipt_json FROM runs LEFT JOIN run_receipts USING(run_id) WHERE run_id=? AND {where}",
+                (run_id, *args),
+            ).fetchone()
+        if row is None:
+            return None
+        if row["receipt_json"]:
+            return json.loads(row["receipt_json"])
+        pending = row["status"] in (PENDING, RUNNING)
+        return unavailable(run_id, "研究尚未结束，暂无输入回执。" if pending else "本次任务没有登记来源回执，不使用当前版本补推。")
+
+    def get(self, run_id: str) -> dict | None:
+        where, args = ownership.visibility("run")
+        with self._lock:
+            row = self._conn.execute(
+                f"SELECT runs.*, origin FROM runs LEFT JOIN run_imports USING(run_id) WHERE run_id=? AND {where}", (run_id, *args)
             ).fetchone()
         return self._row(row) if row else None
 
     def summaries(self, limit: int = 20, *, filters: RunFilters | None = None) -> builtins.list[dict]:
         f = filters or RunFilters()
-        conditions = []
-        args: list[str] = []
+        visibility, args = ownership.visibility("run")
+        conditions = [visibility]
         outcome = ""
         kind_sql = "CASE WHEN json_valid(request_json) THEN json_extract(request_json, '$.study_kind') END"
         if f.study_kind:
             conditions.append(f"{kind_sql} = ?")
             args.append(f.study_kind)
         if f.unscoped_only:
-            # No project membership context in the assistant yet. Never surface
-            # a project-bound request through the shared ledger, even by ID.
-            conditions.append("CASE WHEN json_valid(request_json) THEN json_extract(request_json, '$.project_id') IS NULL ELSE 0 END")
+            conditions.append("runs.run_id NOT IN (SELECT object_id FROM research_ownership)")
         if f.include_outcome:
             outcome = (
                 ", CASE WHEN status IN ('completed', 'partial') AND json_valid(result_json) "
@@ -239,6 +268,7 @@ class RunStore:
         with self._lock:
             rows = self._conn.execute(
                 "SELECT run_id, status, task_status, hazard_type, region, created_at, finished_at, human_review_required"
+                ", CASE WHEN json_valid(request_json) THEN json_extract(request_json, '$.input_version') END AS input_version"
                 f", origin, {kind_sql} AS study_kind{outcome} FROM runs LEFT JOIN run_imports USING(run_id){where}"
                 " ORDER BY created_at DESC, run_id DESC LIMIT ?",
                 (*args, int(limit)),
@@ -246,18 +276,21 @@ class RunStore:
         return [{**dict(row), "human_review_required": bool(row["human_review_required"])} for row in rows]
 
     def list(self, limit: int = 20) -> builtins.list[dict]:
+        where, args = ownership.visibility("run")
         with self._lock:
             rows = self._conn.execute(
-                "SELECT runs.*, origin FROM runs LEFT JOIN run_imports USING(run_id) ORDER BY created_at DESC, run_id DESC LIMIT ?",
-                (int(limit),),
+                "SELECT runs.*, origin FROM runs LEFT JOIN run_imports USING(run_id) "
+                f"WHERE {where} ORDER BY created_at DESC, run_id DESC LIMIT ?",
+                (*args, int(limit)),
             ).fetchall()
         return [self._row(row) for row in rows]
 
     def events(self, run_id: str, limit: int = 100) -> builtins.list[dict]:
+        where, args = ownership.visibility("run")
         with self._lock:
             rows = self._conn.execute(
-                "SELECT at, event_json FROM run_events WHERE run_id = ? ORDER BY id DESC LIMIT ?",
-                (run_id, int(limit)),
+                f"SELECT at,event_json FROM run_events JOIN runs USING(run_id) WHERE run_id=? AND {where} ORDER BY id DESC LIMIT ?",
+                (run_id, *args, int(limit)),
             ).fetchall()
         out = []
         for row in reversed(rows):

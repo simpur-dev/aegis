@@ -21,6 +21,7 @@ from typing import Any
 from pydantic import ValidationError
 
 from aegis.domain.messages import parse_iso, utc_now
+from aegis.services.access import current_access, scoped_key, visible_action
 from aegis.services.assistant.audit import AuditTrail
 from aegis.services.assistant.base import (
     Action,
@@ -80,6 +81,27 @@ class ExecutionOutcome:
 
 
 log = logging.getLogger("aegis.services.assistant.executor")
+
+
+async def _version() -> str:
+    from aegis.services.runs.evidence import input_version
+
+    version = await asyncio.to_thread(input_version)
+    if not version:
+        raise ActionError("E_ACTION_UNAVAILABLE", "尚无可核对的科研输入版本，请先核查资料回执。")
+    return version
+
+
+async def _bound_scope(preview: dict[str, Any], name: str) -> dict[str, Any]:
+    access = current_access()
+    if not access:
+        return preview
+    bound = {**preview, "access": access.binding()}
+    if name == "research.start":
+        bound["input_version"] = await _version()
+    if not await access.valid():
+        raise ActionError("E_ACTION_NOT_ALLOWED", "当前人员或项目权限已变更。")
+    return bound
 
 
 class Executor:
@@ -176,9 +198,9 @@ class Executor:
             space_id=ctx.space_id,
             utterance=ctx.utterance[:500],
             resolved_args=arguments,
-            impact_scope={},
+            impact_scope=await _bound_scope({}, action.spec.name),
             expires_in_seconds=3600,
-            idempotency_key=ctx.idempotency_key,
+            idempotency_key=scoped_key(ctx.idempotency_key),
             # intent 审计行与动作行同事务（对照 _gate 同构）：幂等重放时台账丢弃该行，
             # 不会出现"重放一遍多一行无配对 result 的 intent"破坏 §9 两行口径。
             audit=self._audit.intent(
@@ -224,7 +246,7 @@ class Executor:
         started = time.perf_counter()
         repo = self._require_repo()
         record = await repo.get_action(action_id)
-        if record is None:
+        if record is None or not visible_action(record):
             raise ActionError("E_ACTION_CONFLICT", "动作不存在或已被清理，本次确认没有生效")
         status = str(record.get("status") or "")
         if preconfirmed:
@@ -242,6 +264,12 @@ class Executor:
             targets = await action.resolve(params, ctx)
             self._enforce_targets(action, targets)
             self._check_preview_targets(record, targets)
+            access = current_access()
+            if access:
+                if not await access.valid():
+                    raise ActionError("E_ACTION_NOT_ALLOWED", "访问范围已变更，请重新核实授权。")
+                if access.project_id and record["impact_scope"].get("input_version") != await _version():
+                    raise ActionError("E_ACTION_CONFLICT", "研究输入已更改，请重新发起并核实提案。")
         except ActionError as exc:
             # 越权/参数/目标失败也要留痕：有台账时 intent 行已随提案落库，这里补一行 rejected 凑成对。
             await self._audit.write(
@@ -280,6 +308,9 @@ class Executor:
 
         async def _execute_and_finalize() -> ActionResult:
             try:
+                access = current_access()
+                if access and not await access.valid():
+                    raise ActionError("E_ACTION_NOT_ALLOWED", "访问权限已发生变化。")
                 result = await self._execute(action, targets, params, ctx)
             except ActionError as exc:
                 await repo.mark_action_failed(
@@ -341,9 +372,9 @@ class Executor:
             space_id=ctx.space_id,
             utterance=ctx.utterance,
             resolved_args=arguments,
-            impact_scope=preview.as_dict(),
+            impact_scope=await _bound_scope(preview.as_dict(), action.spec.name),
             expires_in_seconds=self._ttl,
-            idempotency_key=ctx.idempotency_key,
+            idempotency_key=scoped_key(ctx.idempotency_key),
             review_required=self._reviews.votes_required(action.spec),
             # intent 审计行与 proposed 落库同事务；幂等重放时台账会丢弃这一行（首次已记）
             audit=self._audit.intent(
@@ -379,11 +410,16 @@ class Executor:
 
     @staticmethod
     def _check_replay(record: dict[str, Any], action: Action, ctx: ActionContext, arguments: dict[str, Any]) -> None:
-        if ctx.operator is None or (record["operator_id"], record["action"], record.get("space_id"), record["resolved_args"]) != (
-            ctx.operator.operator_id,
-            action.spec.name,
-            ctx.space_id,
-            arguments,
+        if (
+            not visible_action(record)
+            or ctx.operator is None
+            or (record["operator_id"], record["action"], record.get("space_id"), record["resolved_args"])
+            != (
+                ctx.operator.operator_id,
+                action.spec.name,
+                ctx.space_id,
+                arguments,
+            )
         ):
             raise ActionError("E_ACTION_CONFLICT", "请求标识已用于另一项操作，请重新提交。")
 
@@ -416,6 +452,11 @@ class Executor:
     @staticmethod
     def _authorize(action: Action, ctx: ActionContext) -> None:
         spec = action.spec
+        access = current_access()
+        if access and (not access.allows(spec.name) or not ctx.operator or ctx.operator.operator_id != access.operator_id):
+            raise ActionError("E_ACTION_NOT_ALLOWED", "此操作不属于当前授权范围。请切换到获授权的值班或科研身份。")
+        if access and access.project_id and ctx.space_id:
+            raise ActionError("E_ACTION_NOT_ALLOWED", "科研提案不能绑定值班处置空间。")
         if spec.allows(ctx.operator.role if ctx.operator else None):
             return
         if ctx.operator is None:

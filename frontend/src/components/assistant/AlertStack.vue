@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { enforced } from '@/api/access'
 import { vGlide } from '@/utils/tabGlide'
 /**
  * AlertStack —— 助手面板顶部的「在案告警」区。
@@ -221,7 +222,7 @@ const drillsOnly = computed(() => source.value === 'drill' || (groups.value.leng
         @click="source = group.key">{{ group.label }} {{ group.count }}</button>
     </div>
 
-    <component :is="assistant ? 'details' : 'div'" class="seat-settings">
+    <component v-if="!enforced" :is="assistant ? 'details' : 'div'" class="seat-settings">
       <summary v-if="assistant" data-testid="seat-settings">
         {{ confirmedSeat ? '值班席位 · ' + confirmedSeat : '设置值班席位' }}
         <span>{{ seatError || keyError ? '请检查设置' : confirmedSeat ? '更换或退出' : '查询免填，处置前确认' }}</span>

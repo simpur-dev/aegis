@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ConfigProvider as AConfigProvider } from 'ant-design-vue'
-import { computed, onBeforeUnmount, onMounted, provide, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, provide, ref, watch } from 'vue'
 import { assistantDrawerKey, useAssistantContext } from '@/components/assistant/assistantContext'
 import { START_LOCATION, useRoute, useRouter } from 'vue-router'
 import type { ThemeConfig } from 'ant-design-vue/es/config-provider/context'
@@ -13,7 +13,10 @@ import ServiceTokenBar from '@/components/ServiceTokenBar.vue'
 import AssistantDock from '@/components/assistant/AssistantDock.vue'
 import { useAlerts } from '@/composables/useAlerts'
 import { useEventStream } from '@/composables/useEventStream'
-import { useHandlingSpace } from '@/composables/useHandlingSpace'
+import { clearHandlingSpace, useHandlingSpace } from '@/composables/useHandlingSpace'
+import AccessScope from '@/components/AccessScope.vue'
+import { accessRevision, account, canChat, checkingAccess, enforced, isDuty, project } from '@/api/access'
+import { researchEntryFrom } from '@/components/research/researchEntry'
 import { antdTheme } from '@/theme/antd'
 import { WORKSPACES, workspaceFor } from '@/router'
 import { useTheme } from '@/theme/useTheme'
@@ -23,6 +26,27 @@ import type AssistantView from '@/views/AssistantView.vue'
 
 const route = useRoute()
 const router = useRouter()
+const HazardResearch = defineAsyncComponent(() => import('@/components/research/HazardResearch.vue'))
+const projectResearch = computed(() => route.name === 'workflow' && !!project.value)
+const projectEntry = computed(() => researchEntryFrom(route.query))
+const clearingLinks = ref(false)
+const allowed = computed(() => {
+  if (!enforced.value) return true
+  if (route.name === 'assistant') return canChat.value
+  if (route.name === 'reviews' || (route.name === 'workflow' && route.query.mode === 'research')) return !!project.value
+  return projectResearch.value || isDuty.value
+})
+watch(accessRevision, () => clearHandlingSpace(), { flush: 'sync' })
+// 初次登录保留业务深链，由新身份在服务端核验；切换项目或退出时清除上一身份的对象引用。
+watch([project, account], async ([next, user], [previous, before]) => {
+  if (!enforced.value) return
+  if ((previous && previous.project_id !== next?.project_id) || (before && user !== before)) {
+    if (!Object.keys(route.query).length) return
+    clearingLinks.value = true
+    try { await router.replace({ query: {}, hash: route.hash }) }
+    finally { clearingLinks.value = false }
+  }
+})
 // 首次直达子页时，懒加载期间的 START_LOCATION 还没有工作区。只预览导航，不提前启动业务请求。
 const opening = computed(() => router.currentRoute.value === START_LOCATION)
 const navRoute = computed(() => opening.value ? router.resolve(router.options.history.location) : route)
@@ -62,13 +86,13 @@ const health = ref<{ status: string; version: string } | null>()
 const probing = computed(() => health.value === undefined)
 const { events, connected, stalled } = useEventStream()
 const summaryOnly = computed(() => route.name === 'dashboard' || route.name === 'atami-case')
-const alertDetailsActive = computed(() => assistantOpen.value || !!route.name && !summaryOnly.value)
-const handlingActive = computed(() => assistantOpen.value || route.name === 'assistant')
+const alertDetailsActive = computed(() => isDuty.value && (assistantOpen.value || !!route.name && !summaryOnly.value))
+const handlingActive = computed(() => isDuty.value && (assistantOpen.value || route.name === 'assistant'))
 // 顶栏和助手共用处置状态。总览由自己的摘要接口供数。
 const { attachStream, urgentCount, urgentDrillCount, refresh } = useAlerts()
 attachStream({ events, connected, active: alertDetailsActive })
 watch(alertDetailsActive, (active) => { if (active) refresh() }, { immediate: true })
-const showPendingAlertEntry = computed(() => !summaryOnly.value && urgentCount.value > 0)
+const showPendingAlertEntry = computed(() => isDuty.value && !summaryOnly.value && urgentCount.value > 0)
 const drillsOnly = computed(() => urgentDrillCount.value > 0 && urgentDrillCount.value === urgentCount.value)
 const urgentAlertSummary = computed(() =>
   `${urgentCount.value} 条红色或橙色告警待确认${urgentDrillCount.value ? `，其中演练 ${urgentDrillCount.value} 条` : ''}`,
@@ -215,12 +239,12 @@ const statusTitle = computed<string>(() =>
                   <span class="status-pill__text status-pill__text--full">{{ probing ? '后端连接中' : health ? '后端在线' : '后端不可达' }}</span>
                   <span class="status-pill__text status-pill__text--short" aria-hidden="true">{{ probing ? '连接中' : health ? '在线' : '离线' }}</span>
                 </span>
-                <span class="status-fact" data-testid="stream-badge">
+                <span v-if="isDuty" class="status-fact" data-testid="stream-badge">
                   <span class="status-dot" :class="probing ? '' : connected && health ? 'live' : 'bad'" aria-hidden="true"></span>
                   <span class="status-pill__text status-pill__text--full">{{ streamLabel }}</span>
                   <span class="status-pill__text status-pill__text--short" aria-hidden="true">{{ probing ? '流连接中' : !health ? '流中断' : connected ? '流已连接' : '流重连' }}</span>
                 </span>
-                <span class="status-fact status-fact--events" data-testid="events-badge" title="最近事件条数">
+                <span v-if="isDuty" class="status-fact status-fact--events" data-testid="events-badge" title="最近事件条数">
                   <span class="events-count">{{ events.length }}</span>
                   <span class="status-pill__text">事件</span>
                 </span>
@@ -274,6 +298,7 @@ const statusTitle = computed<string>(() =>
           </nav>
           <div v-else-if="navRoute.name !== 'map'" class="workspace-nav workspace-nav--spacer" aria-hidden="true"></div>
         </header>
+        <AccessScope v-if="enforced" />
 
         <main
           id="aegis-main"
@@ -286,7 +311,20 @@ const statusTitle = computed<string>(() =>
             <template v-if="openingFailed">页面加载失败，<a :href="navRoute.fullPath">重新加载</a></template>
             <template v-else>正在打开{{ navRoute.meta.title || workspace.label }}…</template>
           </p>
-          <RouterView v-else v-slot="{ Component }">
+          <p v-else-if="clearingLinks" class="route-opening" role="status">正在切换身份…</p>
+          <section v-else-if="!allowed" class="scope-note" role="status">
+            <template v-if="!checkingAccess">
+              <h2>{{ !account ? '请先登录' : !canChat ? '请选择研究项目' : isDuty ? '需要科研身份' : '需要值班身份' }}</h2>
+              <p v-if="!account">在上方填写个人编号与令牌，验证后显示可用的身份和项目。</p>
+              <p v-else-if="project">当前项目可使用 <RouterLink to="/workflow?mode=research">多智能体研究</RouterLink> 和 <RouterLink to="/assistant">智能助手</RouterLink>。</p>
+              <p v-else>在上方选择已获授权的研究项目。没有可选项目时，请联系项目管理员。</p>
+              <ServiceTokenBar v-if="immersive" />
+            </template>
+          </section>
+          <div v-else-if="projectResearch" :key="accessRevision" class="project-research">
+            <HazardResearch :entry="projectEntry" @entry-consumed="router.replace({ query: {mode: 'research'} })" />
+          </div>
+          <RouterView v-else :key="accessRevision" v-slot="{ Component }">
             <component :is="Component" v-if="route.name === 'assistant'" ref="assistantView" />
             <component :is="Component" v-else />
           </RouterView>
@@ -295,7 +333,7 @@ const statusTitle = computed<string>(() =>
             <summary>服务令牌设置 · {{ authRejected ? '验证失败' : serviceToken ? '已设置' : '未设置' }}</summary>
             <ServiceTokenBar />
           </details>
-          <ServiceTokenBar v-else-if="!opening && !immersive && route.name !== 'metrics' && route.name !== 'monitor'" />
+          <ServiceTokenBar v-else-if="!opening && !immersive && (authRejected || (route.name !== 'metrics' && route.name !== 'monitor'))" />
           <!-- 页脚跟着内容走，不钉在视口底：钉着的话每一页都永久吃掉一条，
                而编排页那种"占满一屏"的布局还要去猜它的高度 -->
           <footer v-if="!opening && !immersive" class="footer">
@@ -358,7 +396,8 @@ const statusTitle = computed<string>(() =>
       <!-- 全站悬浮的智能助手：所有页面都有（含沉浸式编排页），位置/开合自己持久化 -->
       <!-- 助手页本身就是全屏会话：再叠一份抽屉会出现两份共享同一会话的时间线 -->
       <AssistantDock
-        v-if="route.name && route.name !== 'assistant'"
+        v-if="canChat && route.name && route.name !== 'assistant'"
+        :key="accessRevision"
         ref="assistantDock"
         :immersive="immersive"
         :avoid-map-bar="route.name === 'map'"
@@ -371,6 +410,9 @@ const statusTitle = computed<string>(() =>
 </template>
 
 <style>
+.scope-note { margin: 6vh auto; padding: 24px; width: min(94%, 540px); }
+.scope-note a { color: var(--aeg-color-brand); text-decoration: underline; }
+.project-research { position: relative; height: 100%; }
 .app-shell {
   display: flex;
   /* 外壳定高：顶栏固定，正文区自己滚（侧栏已退役，不再有第二列） */

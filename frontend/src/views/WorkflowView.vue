@@ -22,6 +22,8 @@ import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 
 import { formatOperatingTime } from '@/utils/clock'
 import HazardResearch from '@/components/research/HazardResearch.vue'
+import { enforced } from '@/api/access'
+import { researchEntryFrom } from '@/components/research/researchEntry'
 import DefinitionInspector from '@/components/workflow/DefinitionInspector.vue'
 import NodeInspector from '@/components/workflow/NodeInspector.vue'
 import RuntimePanel from '@/components/workflow/RuntimePanel.vue'
@@ -65,19 +67,10 @@ const editorLink = computed(() => {
   const link = readWorkflowDeepLink(route.query)
   return !!(link.instance || link.workflow || link.lineage)
 })
-const researchMode = ref(!editorLink.value && (route.query.mode === 'research' || readResearchMode()))
+const researchMode = ref(!enforced.value && !editorLink.value && (route.query.mode === 'research' || readResearchMode()))
 const researchEntry = computed(() => {
   if (route.query.mode !== 'research' || editorLink.value) return {}
-  const { run, region_code, hazard, from } = route.query
-  if (typeof run === 'string' && /^run_[a-f0-9]{16}$/.test(run)) return { run }
-  if (typeof region_code === 'string' && /^[0-9]{6}$/.test(region_code)) {
-    return {
-      regionCode: region_code,
-      hazard: typeof hazard === 'string' ? hazard : '',
-      origin: from === 'drill' ? '演练' : '上报',
-    }
-  }
-  return {}
+  return researchEntryFrom(route.query)
 })
 watch([editorLink, () => route.query.mode], ([hasEditorLink, mode]) => {
   if (hasEditorLink) researchMode.value = false
@@ -101,6 +94,10 @@ function readResearchMode(): boolean {
 }
 
 async function setResearchMode(value: boolean): Promise<void> {
+  if (enforced.value && value) {
+    await router.push({ query: { mode: 'research' } })
+    return
+  }
   researchMode.value = value
   if (value && editorLink.value) {
     const query = { ...route.query, mode: 'research' } as typeof route.query

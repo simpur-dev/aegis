@@ -62,6 +62,13 @@ export function tokenHeaders(): Record<string, string> {
   return serviceToken.value === '' ? {} : { [TOKEN_HEADER]: serviceToken.value }
 }
 
+type AccessHook = {
+  bind: (path: string) => { headers: Record<string, string>; signal: AbortSignal } | undefined
+  reject: (status: number) => void
+}
+let scope: AccessHook | undefined
+export function registerAccess(hook?: AccessHook) { scope = hook }
+
 /**
  * 给一个 axios 实例装上凭据头与 401 记账。
  *
@@ -71,6 +78,17 @@ export function tokenHeaders(): Record<string, string> {
  */
 export function installServiceToken(instance: AxiosInstance): AxiosInstance {
   instance.interceptors.request.use((config) => {
+    // axios 可拼接 baseURL 和相对路径，按最终 URL 限制凭证的去向。
+    const url = new URL(instance.getUri(config), location.href)
+    if (url.origin !== location.origin || !['http:', 'https:'].includes(url.protocol)) {
+      for (const name of [TOKEN_HEADER, 'X-Aegis-Operator', 'X-Aegis-Operator-Key', 'X-Aegis-Project']) config.headers.delete(name)
+      return config
+    }
+    const bound = scope?.bind(url.pathname)
+    if (bound) {
+      config.headers.set(bound.headers)
+      config.signal = config.signal ? AbortSignal.any([config.signal as AbortSignal, bound.signal]) : bound.signal
+    }
     const token = serviceToken.value
     if (token !== '') config.headers.set(TOKEN_HEADER, token)
     return config
@@ -79,7 +97,10 @@ export function installServiceToken(instance: AxiosInstance): AxiosInstance {
     (response) => response,
     (error: unknown) => {
       const status = (error as { response?: { status?: number } })?.response?.status
-      if (status === 401) authRejected.value = true
+      const config = (error as { config?: { signal?: AbortSignal; headers?: Record<string,string> } })?.config
+      if (scope && status && config?.headers?.['X-Aegis-Operator-Key']) {
+        if (!config.signal?.aborted) scope.reject(status)
+      } else if (status === 401) authRejected.value = true
       return Promise.reject(error)
     },
   )

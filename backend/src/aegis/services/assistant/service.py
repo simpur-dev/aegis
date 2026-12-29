@@ -21,6 +21,7 @@ from aegis.config import Settings, get_settings
 from aegis.domain.enums import HAZARD_CN
 from aegis.domain.operator import Operator, OperatorRole, role_at_least
 from aegis.observability.tracer import Tracer
+from aegis.services.access import current_access, visible_action
 from aegis.services.assistant.audit import AuditTrail
 from aegis.services.assistant.base import Action, ActionContext, ActionError, ResolvedTargets
 from aegis.services.assistant.executor import Executor
@@ -211,6 +212,9 @@ class AssistantService:
 
     def capabilities(self, role: Any | None = None) -> dict[str, Any]:
         actions = self._registry.capabilities(role)
+        scope = current_access()
+        if scope:
+            actions = [row for row in actions if scope.allows(row["action"])]
         for row in actions:
             if self._registry.require(row["action"]).spec.writes:
                 row["needs_confirm"] = True
@@ -240,7 +244,8 @@ class AssistantService:
         started = time.perf_counter()
         body = str(text or "").strip()[:2_000]
         previous = self._sessions.get(session_id) if session_id else None
-        owner = (operator.operator_id if operator else None, identity_kind)
+        access = current_access()
+        owner = (operator.operator_id if operator else None, identity_kind + (":" + access.scope_id if access else ""))
         session = self._touch(session_id, owner)
         meta = AssistantEvent(
             "meta",
@@ -248,7 +253,7 @@ class AssistantService:
                 "session_id": session.session_id,
                 "llm_configured": self.llm_available,
                 "operator_id": None if operator is None else operator.operator_id,
-                "actions": list(self._registry.names),
+                "actions": [name for name in self._registry.names if not access or access.allows(name)],
                 "stream_version": 1,
                 "context_reset": session_id is not None and session is not previous,
             },
@@ -516,7 +521,7 @@ class AssistantService:
         if self._repo is None:
             return {"status": "rejected", "reason": "当前形态没有动作台账（control_actions），写动作不可用", "action_id": action_id}
         record = await self._repo.get_action(action_id)
-        if record is None:
+        if record is None or not visible_action(record):
             self._reject(None, action=action_id, reason="动作不存在或已过期")
             return {"status": "rejected", "reason": "动作不存在或已过期", "action_id": action_id}
         action = self._registry.get(str(record["action"]))
@@ -528,6 +533,7 @@ class AssistantService:
             operator=operator,
             space_id=record.get("space_id"),
             approved=True,
+            input_version=str((record.get("impact_scope") or {}).get("input_version") or ""),
         )
         # 二次认证先于记票：认证失败时不落票、不迁状态，否则同一个人再也点不动第二次。
         step_up = await self._step_up(action, operator, operator_key, record)
@@ -546,7 +552,14 @@ class AssistantService:
             status = await self._conflict_status(action_id) if exc.code in {"E_ACTION_CONFLICT", "E_ACTION_EXPIRED"} else "rejected"
             return {"status": status, "action_id": action_id, "action": action.spec.name, "reason": exc.message, "result": None}
         data = {} if outcome.result is None else dict(outcome.result.data)
-        return {"status": "executed", "action_id": action_id, "action": action.spec.name, "actor": actor, "result": data}
+        access = current_access()
+        return {
+            "status": "executed",
+            "action_id": action_id,
+            "action": action.spec.name,
+            "actor": access.operator_id if access else actor,
+            "result": data,
+        }
 
     async def _step_up(
         self,
@@ -714,7 +727,8 @@ class AssistantService:
     async def action_status(self, action_id: str) -> dict[str, Any] | None:
         if self._repo is None:
             return None
-        return await self._repo.get_action(action_id)
+        record = await self._repo.get_action(action_id)
+        return record if visible_action(record) else None
 
     async def maintenance(self) -> dict[str, int]:
         """周期收尾动作台账：`proposed` 过期置 `expired`，卡死的 `executing` 置 `failed`。
@@ -742,8 +756,11 @@ class AssistantService:
         if operator is None:
             raise ActionError("E_OPERATOR_REQUIRED", "撤销动作需要有效席位（X-Aegis-Operator）")
         record = await self._repo.get_action(action_id)
-        if record is None:
+        if record is None or not visible_action(record):
             raise ActionError("E_ACTION_NOT_FOUND", f"动作不存在：{action_id}")
+        access = current_access()
+        if access and (access.operator_id != operator.operator_id or not await access.valid()):
+            raise ActionError("E_ACTION_NOT_ALLOWED", "当前授权已变化，请重新核对身份。")
         action = self._registry.get(str(record["action"]))
         if action is None:
             raise ActionError("E_ACTION_NOT_FOUND", f"动作 {record['action']} 不在注册表内")
@@ -816,8 +833,11 @@ class AssistantService:
         if operator is None:
             raise ActionError("E_OPERATOR_REQUIRED", "取消提案需要有效席位")
         record = await self._repo.get_action(action_id)
-        if record is None:
+        if record is None or not visible_action(record):
             raise ActionError("E_ACTION_NOT_FOUND", "提案不存在")
+        access = current_access()
+        if access and (access.operator_id != operator.operator_id or not await access.valid()):
+            raise ActionError("E_ACTION_NOT_ALLOWED", "当前授权已变化，请重新核对身份。")
         if operator.operator_id != record["operator_id"] and not role_at_least(operator.role, OperatorRole.LEAD):
             raise ActionError("E_ACTION_NOT_ALLOWED", "取消其他席位的提案需要值班长权限")
         if record["status"] != "revoked":
@@ -828,7 +848,7 @@ class AssistantService:
                 role=operator.role.value,
                 action=record["action"],
                 space_id=record.get("space_id"),
-                resolved_args=record.get("resolved_args") or {},
+                resolved_args={**(record.get("resolved_args") or {}), **({"_access": access.binding()} if access else {})},
                 after={"cancelled": True, "was": "proposed"},
                 identity_kind=identity_kind,
             )
@@ -974,7 +994,7 @@ class AssistantService:
                     "session_id": session.session_id,
                 },
             )
-            review_note = "需两名不同席位复核。" if outcome.review_required >= 2 else ""
+            review_note = "需两名不同人员复核。" if outcome.review_required >= 2 else ""
             seconds = outcome.expires_in_seconds
             expires = f"{seconds // 60} 分钟" if seconds % 60 == 0 else f"{seconds} 秒"
             yield AssistantEvent(
@@ -1001,7 +1021,7 @@ class AssistantService:
         if not text:
             text = narrate_result(action_name, data)
         # 简短的数量、状态、无命中结论和预案原文直接返回，避免等模型再说一遍。
-        if action_name in {"warning.explain", "chain.explain"} and data.get("found") and "evidence" not in data:
+        if action_name in {"warning.explain", "chain.explain"} and data.get("found") and "evidence" not in data and "lineage" not in data:
             text = await self._polish(text, session)
         if action_name == "action.status" and "record" in frame_data:
             record = frame_data["record"]

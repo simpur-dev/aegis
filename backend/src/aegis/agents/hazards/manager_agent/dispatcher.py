@@ -236,6 +236,19 @@ def bus_request_for(agent_name: str, state: dict) -> tuple[str, Action, dict[str
     """闭环这一步该向总线发什么：能力、动作、请求载荷。"""
     if agent_name not in BUS_LEGS:
         raise KeyError(f"闭环没有这条腿的总线映射: {agent_name}")
+    kind = state.get("study_kind")
+    if kind in {"history", "terrain", "susceptibility", "reconstruction"}:
+        # An incomplete offline study must not fall back to real-time collection,
+        # LLM feedback, or shared feedback memory when an earlier stage fails.
+        if agent_name == AGENT_DATA:
+            if (state.get("research_intent") or {}).get("study_kind") != kind:
+                raise ValueError("缺少离线取数目标，停止执行。")
+        elif agent_name == AGENT_FEEDBACK:
+            study = _deliverable(state, "research_result").get("study") or {}
+            if study.get("kind") != kind or any(state.get(key) for key in ("risk_result", "warning_result", "simulation_result")):
+                raise ValueError("离线专题结果缺失或不一致，停止复核。")
+        else:
+            raise ValueError("离线研究不执行现场风险、预警和模拟任务。")
     capability, action = BUS_LEGS[agent_name]
     hazard_type = str(state.get("hazard_type") or "")
     task = _task_desc(state, _PURPOSES[agent_name])

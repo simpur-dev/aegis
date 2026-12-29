@@ -428,7 +428,9 @@ class IntentClassifier:
 
     @property
     def llm_available(self) -> bool:
-        return bool(self._llm is not None and getattr(self._llm, "available", False))
+        from aegis.services.access import current_access
+
+        return current_access() is None and bool(self._llm is not None and getattr(self._llm, "available", False))
 
     def classify(
         self,

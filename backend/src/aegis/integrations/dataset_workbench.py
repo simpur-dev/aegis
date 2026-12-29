@@ -30,9 +30,11 @@ from aegis.integrations.dataset_catalog import (
     run_tool,
     selected_originals,
 )
+from aegis.integrations.dataset_lineage import assemble, read_lineage
 from aegis.integrations.receipt_queue import ReceiptQueue
 from aegis.retrieval.docs import KnowledgeDoc
 from aegis.retrieval.port import IndexedRow, IndexFilter
+from aegis.services.access import current_access
 
 log = logging.getLogger(__name__)
 
@@ -143,7 +145,10 @@ class DatasetWorkbench:
                 unavailable = "PostgreSQL 暂不可读取，当前仅显示文件登记"
         model = self.embedder.model_id if self.embedder else None
         items = []
+        actor = current_access()
         for asset in self.assets.values():
+            if asset.research_only and actor and not actor.project_id:
+                continue
             stored = active.get(asset.id)
             index_reason = None
             if asset.kind in {"event", "knowledge"}:
@@ -825,24 +830,41 @@ class DatasetWorkbench:
             return []
         return [RoundDetail.model_validate(row["detail"]) for row in rows]
 
+    async def lineage_report(
+        self,
+        *,
+        trace: str | None = None,
+        event: str | None = None,
+        warning: str | None = None,
+        task: str | None = None,
+        limit: int = 20,
+    ) -> dict[str, Any]:
+        # The assistant can disambiguate a repeated execution with the exact trace/event pair.
+        if sum(bool(key) for key in (trace or event, warning, task)) != 1 or not 1 <= limit <= 50:
+            raise ValueError("请选择一个链路、事件、预警或任务标识，并限制在 1–50 条")
+        actor = current_access()
+        research = self.research and (actor is None or actor.project_id is not None)
+        allowed = [key for key, asset in self.assets.items() if research or not asset.research_only]
+        if not self.configured:
+            receipts = [row for row in reversed(self._memory_receipts) if row["dataset_id"] in allowed]
+            return assemble([], receipts, trace=trace, event=event, warning=warning, task=task, limit=limit)
+        if self.ready:
+            try:
+                async with self._store.acquire() as conn, conn.transaction(isolation="repeatable_read", readonly=True):
+                    return await read_lineage(
+                        conn, trace=trace, event=event, warning=warning, task=task, limit=limit, allowed=allowed, research=research
+                    )
+            except Exception:
+                log.warning("证据台账暂不可读", exc_info=True)
+        return {
+            "state": "unavailable",
+            "summary": "数据使用回执暂不可查，请稍后重试",
+            "items": [],
+            "links": [],
+            "batches": [],
+            "truncated": False,
+        }
+
     async def lineage(self, *, trace: str | None, warning: str | None, task: str | None, limit: int) -> list[dict[str, Any]]:
-        if not self.ready:
-            return [
-                row
-                for row in reversed(self._memory_receipts)
-                if (
-                    (trace and row["trace_id"] == trace)
-                    or (warning and row["evidence"].get("warning_id") == warning)
-                    or (task and task in row["evidence"].get("task_unit_ids", []))
-                )
-            ][:limit]
-        async with self._store.acquire() as conn:
-            rows = await conn.fetch(
-                """SELECT * FROM dataset_consumption WHERE trace_id=$1 OR evidence->>'warning_id'=$2
-                   OR (evidence->'task_unit_ids') ? $3 ORDER BY id DESC LIMIT $4""",
-                trace,
-                warning,
-                task,
-                limit,
-            )
-        return [dict(row) for row in rows]
+        report = await self.lineage_report(trace=trace, warning=warning, task=task, limit=limit)
+        return list(report["items"])
