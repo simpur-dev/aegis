@@ -12,7 +12,9 @@ backend/.venv/Scripts/python.exe -X utf8 data/intake/20261229/verify_import.py
 if ($LASTEXITCODE -ne 0) { throw '导入校验失败' }
 backend/.venv/Scripts/python.exe -X utf8 backend/scripts/build_research_index.py
 if ($LASTEXITCODE -ne 0) { throw '索引构建失败' }
-backend/.venv/Scripts/python.exe -X utf8 backend/scripts/verify_offline_research.py
+uv run --no-project backend/scripts/build_research_literature.py
+if ($LASTEXITCODE -ne 0) { throw '文献索引构建失败' }
+backend/.venv/Scripts/python.exe -X utf8 backend/scripts/verify_offline_research.py --require-citations
 ```
 
 索引写入 `backend/data/research_v1/index.sqlite`。临时数据库通过校验后整体替换。运行时只读打开，目录和地形原件按 SHA-256 核对。更新资料需重新登记、复核和建索引。索引及隔离回执仅留本地，受限资料遵循对应清单的科研许可。
@@ -24,7 +26,27 @@ $env:AEGIS_AGENT_RUNTIME = 'real'
 $env:AEGIS_HAZARD_DATA_SOURCE_MODE = 'real'
 ```
 
-模拟运行时不会将空交付标记为专题研究成功。离线专题采用本地确定性处理，不请求外部模型。报告中的文件名、哈希及统计可复核。PDF 与 DOC 仅作为延伸阅读登记，未把正文视作分析证据。
+模拟运行时不会将空交付标记为专题研究成功。离线专题采用本地确定性处理，不请求外部模型。报告中的文件名、哈希及统计可复核。
+
+## 文献检索与核对
+
+在研究请求中写下关注的因素。选择波密县和雪崩，输入「关注风运雪对雪层的影响」。运行后在「文献与方法依据」查看摘录、所在章节和刊页，展开「出版信息与原件校验」查看 DOI 和原件路径。选择冰湖溃决时可试「NDWI 与人工目视解译」，泥石流可试「对照 3.2 气象水文，核实降雨资料」。研究报告、Markdown 和 HTML 使用同一组编号。旧报告保留运行时的资料版本，重新运行才会生成新引文。
+
+- 数据智能体将已登记的文献和导入版本交给研究智能体。两篇论文分别用于雪崩、冰湖溃决，试行技术要求供五个灾种对照。依据研究目标、问题中的因素和条款号在核对过的段落中排序，每份选一段。没有指定因素时提供与研究目标对应的方法参考。
+- 反馈智能体从只读索引重新定位摘录，核对出处、页码、原文指纹和版本。未通过核验的摘录会隐藏。文献保持 `reference_only`，不增加本地样本量，不参与定级。试行文本不作现行规范认定。
+- 「查找原文页码」调用 `GET /api/v1/hazards/literature/pages?q=NDWI&version=<报告的导入清单 SHA-256>`。按字面查找 2–64 个字符，优先展示命中已核对摘录的页，其余按命中次数排列。查页涵盖正文、目录和参考文献。OCR 可能漏字，命中页需回原件确认。检索不改动报告，也不提供原件下载。
+
+### 本地构建条件
+
+文献构建器使用 Python 3.11 以上版本及脚本头部依赖。此批次的转换环境为 Windows、系统简体中文 OCR、Windows PowerShell 5.1 和 PATH 中的 LibreOffice（soffice）。只有建索引需要这些工具。服务端读取 `backend/data/research_v1/literature.sqlite`，无需启动 Office 或 OCR。没有索引时仍可生成区域统计和登记书目，运行普通验收时可省略 `--require-citations`。
+
+| 本地原件 | 处理路径 | 核对范围 |
+| --- | --- | --- |
+| 雪崩综述 | PDFium 按页提取文本层 | 16 页，7 段 |
+| 新藏公路冰湖研究 | PDF 字体编码异常，改用 PDFium 渲染和系统中文 OCR | 13 页，7 段 |
+| 西藏地质灾害评估技术要求 | LibreOffice 将 DOC 的临时副本转为 PDF 再按页提取 | 49 页，10 段。以章条为准，转换页码可能随排版变化 |
+
+建索引先核对导入清单与三份副本的 SHA-256。段落位置与合并空白后的指纹在 `literature_catalog.py` 登记。新增或修订摘录须对照原页，不能仅根据 OCR 结果更新指纹。构建失败保留上一版。临时页图与转换件随构建目录清理，原件、索引和隔离报告不提交。
 
 ## 入口与取数范围
 

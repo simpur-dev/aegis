@@ -99,6 +99,22 @@ def render_markdown(document: dict, *, review: dict | None = None) -> str:
                 lines.append(f"- 辅助清单（不计入事件数）　{item['title']} · {item['count']} 条 · {item['license']} · 最近记录 {ids}")
             for note in section.get("limitations") or []:
                 lines.append(f"- 研究限制　{note}")
+            if section.get("citation_note"):
+                lines.extend(["", "## 文献与方法依据", "", section["citation_note"], ""])
+            for cite in section.get("citations") or []:
+                doi = f" · DOI {cite['doi']}" if cite.get("doi") else ""
+                lines.extend(
+                    [
+                        f"[{cite['number']}] {cite['topic']}　{cite['application']}",
+                        "",
+                        f"> {cite['excerpt']}",
+                        "",
+                        f"- 《{cite['title']}》 · {cite['publication']}{doi}",
+                        f"- {cite['locator']} · {cite['section']} · {cite['extraction']}",
+                        f"- {cite['file']} · SHA-256 {cite['sha256']}",
+                        "",
+                    ]
+                )
             if section.get("version"):
                 lines.extend(["", "## 资料与复核", "", f"- 导入清单 SHA-256 {section['version']}"])
             for ref in section.get("bibliography", []):

@@ -13,6 +13,7 @@ BACKEND = ROOT / "backend"
 OUT = ROOT / "reports/research-offline-v1"
 OUTPUT = OUT / time.strftime("%Y%m%d-%H%M%S")
 HZ = ["debris_flow", "landslide", "rockfall", "avalanche", "lake_outburst"]
+REQUIRE_CITATIONS = "--require-citations" in sys.argv
 
 
 def verify_rain():
@@ -111,15 +112,35 @@ async def cases(client):
                 assert set(report["agent_status"]) == {"data_agent", "research_agent", "feedback_agent"}, report["agent_status"]
                 assert study["audit"] and all(c["passed"] for c in study["audit"]), study
                 assert study["sources"] and all(len(c["sha256"]) == 64 for c in study["sources"])
+                if REQUIRE_CITATIONS:
+                    assert study["citation_status"] == "ready", study.get("citation_note")
+                    assert len(study["citations"]) == (2 if row["hazard_type"] in {"avalanche", "lake_outburst"} else 1)
+                    assert all(c["scope"] == "reference_only" and c["page"] >= 1 for c in study["citations"])
+            else:
+                assert not study.get("citations")
             for fmt, ext in [("markdown", "md"), ("html", "html")]:
                 content = (await client.get(url + "/export", params={"format": fmt})).raise_for_status().json()["content"]
                 assert study["title"] in content and study["summary"] in content, content[:250]
+                for cite in study.get("citations", []):
+                    assert all(cite[k] in content for k in ("title", "excerpt", "section", "locator", "sha256")), key
                 (OUTPUT / (key + "." + ext)).write_text(content, encoding="utf8")
             for suffix, obj in [("status", status), ("report", report)]:
                 (OUTPUT / (row["run_id"] + "-" + suffix + ".json")).write_text(json.dumps(obj, ensure_ascii=False), encoding="utf8")
             results[key] = {"run_id": row["run_id"], "status": status["task_status"], "study": study}
 
     await check("history", "history", hazards=HZ)
+    if REQUIRE_CITATIONS:
+        version = results["history-avalanche"]["study"]["version"]
+        url = "/api/v1/hazards/literature/pages"
+        for term, title, page in [("风运雪", "雪崩形成", 5), ("NDWI", "新藏公路", 4), ("出山口中心", "西藏自治区", 25)]:
+            hits = (await client.get(url, params={"q": term, "version": version})).raise_for_status().json()["hits"]
+            assert any(hit["title"].startswith(title) and hit["page"] == page for hit in hits), hits
+            if term == "NDWI":
+                assert all(hit["title"].startswith(title) for hit in hits)
+                assert hits[0]["page"] == 4 and "冰湖边界" in hits[0]["topics"]
+        assert (await client.get(url, params={"q": "  ", "version": version})).status_code == 422
+        assert (await client.get(url, params={"q": "地质", "version": "0" * 64})).status_code == 503
+        print("Verified three local publications and rejected invalid versions.", flush=True)
     assert {e["event_id"] for e in results["history-debris_flow"]["study"]["timeline"]} == {"6119", "5039"}
     inventories = {item["group"]: item["count"] for item in results["history-debris_flow"]["study"]["inventory"]}
     assert inventories["nasa-glc"] == 2 and inventories["sciencedb-tibet-road-geohazard-2022"] == 52
@@ -140,6 +161,18 @@ async def cases(client):
     assert [s["total_mm"] for s in series] == [9.5, 8.0] and all(len(s["values"]) == 24 for s in series)
     await check("skip", "live")
     workflow = "/api/v1/hazards/workflow"
+    if REQUIRE_CITATIONS:
+        for hazard, question, topic in [
+            ("avalanche", "风运雪对雪层的影响", "风运雪"),
+            ("lake_outburst", "NDWI 与人工目视解译的结合", "冰湖边界"),
+            ("debris_flow", "对照 3.2 气象水文，核实降雨资料", "降雨资料"),
+        ]:
+            response = await client.post(
+                workflow, json={"region": "波密县", "hazard_type": hazard, "study_kind": "history", "user_request": question}
+            )
+            study = response.raise_for_status().json()["final_report"]["study"]
+            assert study["citations"][0]["topic"] == topic, study.get("citations")
+        print("Verified request-specific passage ranking.", flush=True)
     single = await client.post(workflow, json={"region": "波密县", "hazard_type": "debris_flow", "study_kind": "history"})
     assert single.raise_for_status().json()["final_report"]["study"] == results["history-debris_flow"]["study"]
     multi = await client.post(

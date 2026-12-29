@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import Counter
 
 from aegis.agents.hazards.hazard_registry import HAZARD_CN_NAME
+from aegis.agents.hazards.literature import retrieve
 from aegis.agents.hazards.study_kind import STUDIES
 
 LABELS = {
@@ -49,8 +50,7 @@ def _terrain(study: dict, data: dict, evidence: dict) -> bool:
     if boxes:
         study["sources"].extend(evidence["vectors"])
         study["findings"].append(
-            f"研究中心周围 10 km 的外接矩形命中 {boxes['hydrorivers']} 个河段、"
-            f"{boxes['rgi']} 个冰川要素的包围盒。此项只核对空间覆盖。"
+            f"研究中心周围 10 km 的外接矩形命中 {boxes['hydrorivers']} 个河段、{boxes['rgi']} 个冰川要素的包围盒。此项只核对空间覆盖。"
         )
     if not terrain.get("available") or terrain.get("is_mock") or not evidence.get("dem"):
         study["limitations"].append(terrain.get("reason") or "无可核验的地形数据。")
@@ -158,7 +158,7 @@ def analyze(kind: str, hazard: str, region: str, data: dict) -> dict:
         return study
     study["radius_km"] = area.get("radius_km")
     study["inventory"] = evidence.get("inventory", [])
-    study["bibliography"] = evidence.get("bibliography", [])
+    study.update(retrieve(evidence, hazard, kind))
     for entry in study["inventory"]:
         study["sources"].append({"file": entry["file"], "sha256": entry["sha256"]})
     events = list(proc.get("events") or [])

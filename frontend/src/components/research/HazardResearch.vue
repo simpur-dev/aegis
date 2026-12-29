@@ -1152,7 +1152,7 @@ const rawReportText = computed<string>(() => {
           </label>
           <label class="research__field research__field--wide">
             <span class="research__label">研究请求</span>
-            <a-textarea v-model:value="draft.user_request" :disabled="running" :maxlength="HAZARD_LIMITS.user_request.max" :rows="2" placeholder="自由描述本次研究要回答的问题" aria-label="研究请求" />
+            <a-textarea v-model:value="draft.user_request" :disabled="running" :maxlength="HAZARD_LIMITS.user_request.max" :rows="2" :placeholder="offline ? '可填关注的因素或条款，例如风运雪、冰湖边界或第 3.2 节。报告会列出对应的文献依据。' : '自由描述本次研究要回答的问题'" aria-label="研究请求" />
           </label>
 
           <!-- 可选：图片上传。不上传不影响纯文本分析。 -->

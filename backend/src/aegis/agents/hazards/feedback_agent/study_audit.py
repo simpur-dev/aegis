@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from aegis.agents.hazards.literature import CITATION_CHECK, retrieve
+
 
 def audit_study(data: dict, study: dict, hazard: str, event_id: str) -> dict:
     proc = data.get("processed_data") or {}
@@ -55,6 +57,11 @@ def audit_study(data: dict, study: dict, hazard: str, event_id: str) -> dict:
             and not data.get("quantitative_ready"),
         ),
     ]
+    if env.get("bibliography") or study.get("citations") or study.get("citation_status"):
+        verified = retrieve(env, hazard, study["kind"])
+        matches = bool(verified) and all(study.get(k) == v for k, v in verified.items())
+        if not matches or verified.get("citation_status") != "unavailable":
+            checks.append((CITATION_CHECK, matches and verified.get("citation_status") == "ready"))
     if env.get("inventory") or study.get("inventory"):
         checks.append(("辅助清单与主目录分列", study.get("inventory") == env.get("inventory") and study.get("event_count") == len(events)))
     if env.get("samples"):

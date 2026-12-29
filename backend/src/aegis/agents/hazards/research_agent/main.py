@@ -299,7 +299,7 @@ def run_research_agent(
         from aegis.agents.hazards.research_agent.studies import analyze
 
         study = analyze(intent["study_kind"], key, region, data_result)
-        literature = {"enabled": False, "available": False, "records": [], "notes": ["本次仅使用本地研究资料。"]}
+        literature = {"enabled": False, "available": False, "records": [], "notes": ["离线专题未调用外部文献服务。"]}
     else:
         literature = _search_literature(task, key, region, intent, str((intent or {}).get("user_request") or ""))
     if not study and literature.get("enabled") is False:
@@ -321,6 +321,18 @@ def run_research_agent(
             "unverified": {"entries": unverified, "count": len(unverified)},
             # 外部文献（OpenAlex 主检索 + Crossref 按 DOI 校验）；scope=reference_only
             "literature": literature,
+            **(
+                {
+                    "local_literature": {
+                        "scope": "reference_only",
+                        "status": study.get("citation_status", "unavailable"),
+                        "records": study.get("citations", []),
+                        "note": study.get("citation_note", ""),
+                    }
+                }
+                if study
+                else {}
+            ),
         },
         "criteria": criteria,
         "mechanisms": _mechanisms(key),

@@ -756,6 +756,7 @@ def finalize_node(state: ManagerState) -> dict:
     kind = state.get("study_kind", "")
     study = None
     if kind in STUDIES:
+        from aegis.agents.hazards.literature import CITATION_CHECK
         from aegis.agents.hazards.research_agent.studies import LABELS, empty_study
 
         raw = (state.get("research_result") or {}).get("study")
@@ -764,6 +765,8 @@ def finalize_node(state: ManagerState) -> dict:
         )
         audit = state.get("feedback_result") or {}
         study["audit"] = audit.get("checks", [])
+        if study.get("citations") and not any(c.get("label") == CITATION_CHECK and c.get("passed") for c in study["audit"]):
+            study.update(citations=[], citation_status="invalid", citation_note="引用未通过独立复核，已隐藏摘录。")
         if raw and study["status"] != "unavailable" and (audit.get("status") != "no_issues" or not study["audit"]):
             study.update(status="review", label=LABELS["review"], summary="证据复核尚未通过，以下为待核查的研究输出。")
         if task_status in (TASK_COMPLETED, TASK_NEEDS_HUMAN_REVIEW) and study["status"] not in ("ready", "empty"):

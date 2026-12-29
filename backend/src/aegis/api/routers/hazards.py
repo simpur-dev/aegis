@@ -97,6 +97,18 @@ def build_router() -> APIRouter:
         region = resolve_duty_region(ctn.settings, region_code)
         return {"region_code": region_code, "region": region, "source": "stations.csv"}
 
+    @router.get("/api/v1/hazards/literature/pages", tags=["hazards"])
+    def literature_pages(q: str = Query(min_length=2, max_length=64), version: str = Query(pattern=r"^[0-9a-f]{64}$")) -> dict[str, Any]:
+        """按报告的导入版本查找原文页码。命中页只用于核查，不构成报告引用。"""
+        from aegis.agents.hazards.literature import search_pages
+
+        try:
+            return search_pages(q, version)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except LookupError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
     @router.post("/api/v1/hazards/workflow", tags=["hazards"])
     async def hazards_workflow(payload: HazardWorkflowRequest, ctn: PlatformContainer = Depends(get_container)) -> dict[str, Any]:
         """运行一次灾种闭环，返回闭环报告（五腿交付物 + 任务状态 + 错误历史）。

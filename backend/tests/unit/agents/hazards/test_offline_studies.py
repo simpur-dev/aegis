@@ -1,5 +1,6 @@
 """Offline studies must preserve scope, source identity, dates, zeros and missing values."""
 
+import hashlib
 import json
 import sqlite3
 from contextlib import closing
@@ -7,8 +8,10 @@ from copy import deepcopy
 
 import pytest
 
+from aegis.agents.hazards import literature
 from aegis.agents.hazards import offline_assets as assets
 from aegis.agents.hazards.feedback_agent.study_audit import audit_study
+from aegis.agents.hazards.literature_catalog import Document, Passage
 from aegis.agents.hazards.manager_agent.nodes.task_analyze_node import task_analyze_node
 from aegis.agents.hazards.research_agent.studies import analyze
 from aegis.agents.hazards.study_kind import classify_study
@@ -114,6 +117,69 @@ def test_audit_detects_changed_source_or_timestamp():
         wrong = deepcopy(study)
         wrong[name][0][field] = value
         assert audit_study(data, wrong, "debris_flow", "event")["status"] == "needs_review"
+
+
+@pytest.fixture
+def literature_data(tmp_path, monkeypatch):
+    text = "索引测试样本，包含研究范围。"
+    sha = hashlib.sha256(text.encode()).hexdigest()
+    path = "data/intake/20261229/originals/test.doc"
+    source = tmp_path / path
+    source.parent.mkdir(parents=True)
+    source.write_bytes(text.encode())
+    index = tmp_path / "test.sqlite"
+    with closing(sqlite3.connect(index)) as db, db:
+        db.execute("CREATE TABLE documents(id,version,file,sha256)")
+        db.execute("INSERT INTO documents VALUES ('general','v1',?,?)", (path, sha))
+        db.execute("CREATE TABLE pages(document,page,content)")
+        db.execute("INSERT INTO pages VALUES ('general',1,?)", (text,))
+    monkeypatch.setattr(literature, "ROOT", tmp_path)
+    monkeypatch.setattr(literature, "INDEX", index)
+    monkeypatch.setattr(literature, "DOCUMENTS", {"general": Document("test.doc", sha, "测试文档", "测试", "", 0, "转换")})
+    monkeypatch.setattr(
+        literature, "PASSAGES", [Passage("general", 1, "第一章", "范围", "核对范围。", "history", "范围", text[:4], len(text), sha)]
+    )
+    data = evidence()
+    data["environment"]["offline"]["bibliography"] = [{"file": path, "sha256": sha}]
+    return data
+
+
+@pytest.mark.parametrize("field", ["excerpt", "page", "title", "doi", "section", "sha256", "application", "scope"])
+def test_audit_rejects_changed_citation(literature_data, field):
+    study = analyze("history", "debris_flow", "波密县", literature_data)
+    assert study["citation_status"] == "ready"
+    assert audit_study(literature_data, study, "debris_flow", "event")["status"] == "no_issues"
+    study["citations"][0][field] = "incorrect"
+    assert audit_study(literature_data, study, "debris_flow", "event")["status"] == "needs_review"
+
+
+@pytest.mark.parametrize("fault", ["missing", "wrong_version", "tampered", "changed_file"])
+def test_unverified_text_never_quoted(literature_data, monkeypatch, fault):
+    env = literature_data["environment"]["offline"]
+    if fault == "missing":
+        monkeypatch.setattr(literature, "INDEX", literature.INDEX.with_name("absent.sqlite"))
+    elif fault == "wrong_version":
+        env["version"] = "v2"
+    elif fault == "tampered":
+        with closing(sqlite3.connect(literature.INDEX)) as db, db:
+            db.execute("UPDATE pages SET content='changed'")
+    else:
+        (literature.ROOT / env["bibliography"][0]["file"]).write_bytes(b"changed")
+    study = analyze("history", "debris_flow", "波密县", literature_data)
+    assert not study["citations"] and study["bibliography"] and study["timeline"]
+    assert study["citation_status"] == ("unavailable" if fault == "missing" else "invalid")
+    if fault != "missing":
+        assert audit_study(literature_data, study, "debris_flow", "event")["status"] == "needs_review"
+    assert literature.retrieve(env, "debris_flow", "live") == {}
+
+
+def test_page_lookup_is_literal_and_bound_to_report(literature_data):
+    pattern = literature._literal_pattern("ndwi")
+    assert pattern.findall("andwiesinger（ndwi）与ndwi水体指数") == ["ndwi", "ndwi"]
+    assert literature.search_pages("研究范围", "v1")["hits"][0]["page"] == 1
+    assert not literature.search_pages("%%", "v1")["hits"]
+    with pytest.raises(LookupError):
+        literature.search_pages("研究范围", "v2")
 
 
 def test_missing_index_and_unlocated_or_mock_do_not_pass(tmp_path, monkeypatch):

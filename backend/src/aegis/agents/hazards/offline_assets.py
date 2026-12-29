@@ -157,8 +157,10 @@ def local_environment(processed: dict, intent: dict, hazard: str, region: str) -
             evidence["version"] = _summary(db, "meta")["manifest_sha256"]
             if scoped and kind in ("history", "susceptibility"):
                 evidence["inventory"] = _inventory(db, area, hazard)
+            if scoped and kind in ("history", "terrain", "susceptibility", "reconstruction"):
                 refs = _summary(db, "references")
                 evidence["bibliography"] = [refs[k] for k in (hazard, "general") if k in refs]
+                evidence["literature_query"] = intent.get("user_request") or ""
             for row in processed.get("catalog_files") or []:
                 name = "data/zip_extract/5类高原典型山地灾害/" + row["file"]
                 if row.get("sha256") and row["sha256"] == _hash(db, name):

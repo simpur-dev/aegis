@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import type { StudySummary } from '@/api/hazards'
+import StudyLiterature from './StudyLiterature.vue'
 
 const props = defineProps<{ study: StudySummary }>()
 const hour = ref(0)
@@ -74,9 +75,10 @@ function rainText(value: number | null | undefined) {
         <code v-for="point in item.nearest" :key="point.id">{{ point.id }} · 距中心 {{ point.km }} km</code>
       </div>
     </details>
+    <StudyLiterature v-if="study.citation_note || study.citations?.length" :study="study" />
     <details v-if="study.bibliography?.length">
       <summary>延伸阅读 · {{ study.bibliography.length }} 份</summary>
-      <p>已核对导入文件，本报告未引用文档正文。</p>
+      <p>以下为导入清单登记的文件，本报告未引用其正文。</p>
       <p v-for="ref in study.bibliography" :key="ref.file">{{ ref.file.split('/').pop() }}<code>SHA-256 {{ ref.sha256 }}</code></p>
     </details>
     <details v-if="study.sources.length || study.audit.length">

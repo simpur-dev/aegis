@@ -684,6 +684,38 @@ export interface AssessmentOutcomeDto {
   has_level: boolean
 }
 
+export interface StudyCitation {
+  number: number
+  topic: string
+  application: string
+  excerpt: string
+  excerpt_sha256: string
+  title: string
+  publication: string
+  section: string
+  page: number
+  locator: string
+  extraction: string
+  doi: string
+  file: string
+  sha256: string
+  scope: 'reference_only'
+}
+
+export interface LiteraturePage {
+  title: string
+  page: number
+  locator: string
+  matches: number
+  topics: string[]
+}
+
+export function findLiteraturePages(q: string, version: string, signal: AbortSignal) {
+  return dispatch<{ hits: LiteraturePage[]; version: string }>(http, {
+    url: '/api/v1/hazards/literature/pages', method: 'GET', params: { q, version }, signal, timeout: 8000,
+  })
+}
+
 export interface StudySummary {
   kind: StudyKind
   title: string
@@ -702,6 +734,9 @@ export interface StudySummary {
   zones?: { area_id: string; area_label: string; historical_event_ids?: string[] }[]
   inventory?: { file: string; title: string; count: number; license: string; nearest: { id: string; km: number }[] }[]
   bibliography?: { file: string; sha256: string }[]
+  citations?: StudyCitation[]
+  citation_note?: string
+  citation_status?: 'ready' | 'unavailable' | 'invalid'
   rain?: { source: string; note: string; series?: { name: string; lat: number; lon: number; values: (number | null)[] }[] }
   audit: { label: string; passed: boolean }[]
   sources: { file: string; sha256: string }[]
