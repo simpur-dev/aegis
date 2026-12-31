@@ -15,7 +15,7 @@ from typing import Any
 from aegis.integrations.dataset_catalog import DatasetError, Step, _checked_bytes, receipt
 from aegis.integrations.evidence import _worst_level
 from aegis.knowledge.cases import HazardCase
-from aegis.services.interpret.semantic_parser import LEG_RETRIEVAL, DisasterTextParser, EvidenceNote
+from aegis.services.interpret.semantic_parser import LEG_RETRIEVAL, DisasterTextParser, EvidenceNote, ParsedDisaster
 
 Row = dict[str, Any]
 REGION = "540000"  # Only the province is verified. Never infer a county from a nearby gauge.
@@ -118,10 +118,11 @@ class ArchiveCases:
         return notes[:limit]
 
 
-async def replay_event(store: Any, root: Path, job: Row, emit: Callable[[Step], None], process: Callable[..., Awaitable[Row]]) -> Row:
+async def prepare_event(
+    store: Any, root: Path, version: str, record_id: str, emit: Callable[[Step], None], *, replay_id: str | None = None
+) -> tuple[ParsedDisaster, list[Row], Row]:
+    """Pin the original event, active import and matching cases before opening a workflow."""
     start = perf_counter()
-    version = job["input_version"]
-    record_id = job["input"]["options"]["record_id"]
     async with store.acquire() as conn:
         source = await conn.fetchrow(
             """SELECT r.record, j.input->'files' AS files, v.created_by::text AS batch_id,
@@ -181,7 +182,7 @@ async def replay_event(store: Any, root: Path, job: Row, emit: Callable[[Step], 
         {
             "dataset_id": "nasa-glc",
             "version": version,
-            "batch_id": str(job["id"]),
+            "batch_id": replay_id or source["batch_id"],
             "record_ids": [record_id],
             "import_batch_id": source["import_batch_id"],
         },
@@ -214,6 +215,12 @@ async def replay_event(store: Any, root: Path, job: Row, emit: Callable[[Step], 
             kept=len(matched),
         )
     )
+    return parsed, refs, archive
+
+
+async def replay_event(store: Any, root: Path, job: Row, emit: Callable[[Step], None], process: Callable[..., Awaitable[Row]]) -> Row:
+    version, record_id = job["input_version"], job["input"]["options"]["record_id"]
+    parsed, refs, archive = await prepare_event(store, root, version, record_id, emit, replay_id=str(job["id"]))
     start = perf_counter()
     trace = await process(parsed, refs, archive)
     emit(

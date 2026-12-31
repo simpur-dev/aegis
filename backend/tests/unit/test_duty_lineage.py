@@ -6,7 +6,7 @@ from uuid import uuid4
 import pytest
 
 from aegis.domain.chain import STAGE_ORDER
-from aegis.integrations.dataset_lineage import _batches, assemble
+from aegis.integrations.dataset_lineage import _batches, _drill_source, assemble
 from aegis.integrations.dataset_workbench import DatasetWorkbench
 from aegis.services.assistant.actions.query import ChainExplain, ChainExplainParams
 from aegis.services.assistant.base import ActionContext, ResolvedTargets
@@ -48,6 +48,37 @@ def receipt(status="answered", stage="perceive", agent="real", **evidence):
 
 def report(links, rows, **kwargs):
     return assemble(links, rows, **{"trace": None, "event": None, "warning": None, "task": None, "limit": 20, **kwargs})
+
+
+def test_drill_requires_every_stage_and_the_matching_original():
+    ref = {
+        "record_id": "nasa-glc:1",
+        "event_date": "2010-05-04",
+        "hazard_type": "landslide",
+        "csv_record": 1,
+        "file": "source.csv",
+        "sha256": "a" * 64,
+        "quality": "ok",
+        "suggested_level": 2,
+        "case_ids": ["case-a"],
+    }
+    chain = link(ok=True, acted=True, stages=[{"name": s, "ok": True, "recorded": True} for s in STAGE_ORDER])
+    batches = [{"dataset_id": "nasa-glc", "version": "v", "batch_id": k, "operation": k} for k in ("clean", "import")]
+    rows = []
+    for stage in STAGE_ORDER:
+        meta = {"event_id": EVENT, "import_batch_id": "import", "drill_source": ref.copy()}
+        base = {"stage": stage, "trace_id": TRACE, "version": "v", "batch_refs": ["clean", "import"], "batch_status": "verified"}
+        rows.append(dict(**base, dataset_id="nasa-glc", batch_id="clean", record_ids=["nasa-glc:1"], evidence=meta, usage="platform"))
+        rows.append(dict(**base, dataset_id="knowledge-cases", record_ids=["case-a"], evidence={"event_id": EVENT}, usage="linked"))
+    assert _drill_source(chain, rows, batches)["record_id"] == "nasa-glc:1"
+    assert _drill_source(dict(chain, source_scope="unverified"), rows, batches) is None
+    assert _drill_source(dict(chain, source_scope="field"), rows, batches) is None
+    assert _drill_source(chain, rows[:-1], batches) is None
+    assert _drill_source(chain, rows, batches[:1]) is None
+    for change in ({"version": "other"}, {"record_ids": ["nasa-glc:2"]}, {"usage": "unverified"}, {"batch_status": "missing"}):
+        assert _drill_source(chain, [dict(rows[0], **change), *rows[1:]], batches) is None
+    rows[2]["evidence"]["event_id"] = OTHER
+    assert _drill_source(chain, rows, batches) is None
 
 
 def test_legacy_rule_hits_and_execution_are_not_dataset_receipts():

@@ -28,7 +28,8 @@ OUTCOMES = {
 _CHAINS = """
 WITH matched AS (
     SELECT c.trace_id,c.event_id,c.warning_id,c.task_unit_ids,c.stages,c.ok,c.acted,
-           c.source_scope,a.drill,c.finished_at,NULL::jsonb AS archive,c.hits AS recorded_hits
+           c.source_scope,a.drill,c.finished_at,NULL::jsonb AS archive,c.hits AS recorded_hits,
+           c.risk#>>'{data_provenance,method_version}'='archive_drill.v1' AS archive_drill
     FROM chain_runs c LEFT JOIN assistant_alerts a USING(warning_id)
     WHERE c.trace_id=$1 OR c.event_id=$2 OR c.warning_id=$3 OR $4=ANY(c.task_unit_ids)
     UNION ALL
@@ -39,7 +40,7 @@ WITH matched AS (
                 AND j.result#>>'{archive,record_id}'=j.input#>>'{options,record_id}'
                 AND t#>'{stage_notes,data.replay}'='true'::jsonb
                 AND t#>>'{stage_notes,data.preview,warning_id}'=t->>'warning_id'
-             THEN j.result->'archive' END,NULL::jsonb
+             THEN j.result->'archive' END,NULL::jsonb,false
     FROM dataset_jobs j
     JOIN dataset_versions v ON v.dataset_id=j.dataset_id AND v.version=j.input_version
     CROSS JOIN LATERAL (SELECT j.result->'trace' AS t) replay
@@ -264,6 +265,18 @@ async def _batches(conn: Any, items: list[Row]) -> list[Row]:
                         continue
                 elif key != item.get("source_batch_id") and not (key == imported and job["operation"] == "import"):
                     continue
+                source = item["evidence"].get("drill_source")
+                if (
+                    source
+                    and key == item["batch_id"]
+                    and not any(
+                        original.get("path") == source.get("file") and original.get("sha256") == source.get("sha256")
+                        for step in job["steps"]
+                        if step.get("id") == "source"
+                        for original in step.get("output") or []
+                    )
+                ):
+                    continue
                 batches[key] = {
                     "dataset_id": dataset,
                     "version": version,
@@ -296,6 +309,50 @@ async def _batches(conn: Any, items: list[Row]) -> list[Row]:
     return list(batches.values())
 
 
+def _drill_source(link: Row, items: list[Row], batches: list[Row]) -> Row | None:
+    """Only reconstruct a historical drill from the receipts of this exact event."""
+    if link.get("source_scope") != "drill" or not link.get("warning_id") or not link.get("event_id"):
+        return None
+    rows = [row for row in items if _belongs(row, link)]
+    events = [row for row in rows if row["dataset_id"] == "nasa-glc"]
+    if not events:
+        return None
+    first = events[0]
+    source = first["evidence"].get("drill_source")
+    if not isinstance(source, dict) or not source.get("record_id") or source.get("quality") != "ok":
+        return None
+    if not link.get("ok") or not link.get("acted") or not all(stage.get("recorded") and stage.get("ok") for stage in link["stages"]):
+        return None
+    if len(events) != len(STAGE_ORDER) or {row["stage"] for row in events} != set(STAGE_ORDER):
+        return None
+    imported = first["evidence"].get("import_batch_id")
+    jobs = {b["batch_id"]: b for b in batches if b["dataset_id"] == "nasa-glc" and b["version"] == first["version"]}
+    if jobs.get(first["batch_id"], {}).get("operation") != "clean" or jobs.get(imported, {}).get("operation") != "import":
+        return None
+    for row in events:
+        if (
+            row["evidence"].get("drill_source") != source
+            or row["record_ids"] != [source["record_id"]]
+            or row["evidence"].get("event_id") != link["event_id"]
+            or row["version"] != first["version"]
+            or row["batch_id"] != first["batch_id"]
+            or row["evidence"].get("import_batch_id") != imported
+            or imported not in row["batch_refs"]
+        ):
+            return None
+    cases = [row for row in rows if row["dataset_id"] == "knowledge-cases"]
+    expected = set(source.get("case_ids") or [])
+    if not expected or any(row["batch_status"] != "verified" or row["usage"] in {"failed", "unverified"} for row in rows):
+        return None
+    for stage in STAGE_ORDER:
+        if {key for row in cases if row["stage"] == stage for key in row["record_ids"]} != expected:
+            return None
+    fields = ("record_id", "event_date", "hazard_type", "csv_record", "sha256", "file", "quality", "suggested_level", "case_ids")
+    if not all(source.get(k) for k in fields):
+        return None
+    return {**{k: source[k] for k in fields}, "version": first["version"], "batch_id": first["batch_id"]}
+
+
 async def read_lineage(
     conn: Any,
     *,
@@ -324,4 +381,12 @@ async def read_lineage(
     report["batches"] = await _batches(conn, report["items"])
     for row in report["items"]:
         row["batch_status"] = "verified" if row.get("batch_id") in row.get("batch_refs", []) else "missing"
+    for link, stored in zip(report["links"], links, strict=True):
+        if not stored.get("archive_drill") and not any(r["evidence"].get("drill_source") and _belongs(r, link) for r in report["items"]):
+            continue
+        source = _drill_source(link, report["items"], report["batches"]) if stored.get("archive_drill") else None
+        if source and not report["truncated"]:
+            link["drill_source"] = source
+        else:
+            report.update(state="partial", summary="历史演练的原件、案例或阶段回执不完整，请核对原批次。")
     return report

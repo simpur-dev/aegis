@@ -93,6 +93,16 @@ export interface LineageReport {
     source_scope: string
     task_unit_ids: string[]
     archive?: ArchiveReceipt
+    drill_source?: ArchiveEvent & {
+      csv_record: number
+      quality: string
+      file: string
+      sha256: string
+      batch_id: string
+      version: string
+      suggested_level: number
+      case_ids: string[]
+    }
     recorded_triggers?: {rule_id: string; observed_at: string}[]
     workflow_receipt?: {instance_id: string; status: string; version: number}
   }[]

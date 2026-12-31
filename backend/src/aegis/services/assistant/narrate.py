@@ -89,7 +89,13 @@ def evidence_brief(scope: str, chain: dict[str, Any] | None, warning: dict[str, 
     regions = source.get("region_codes") or [risk.get("region_code")]
     title.extend(str(region) for region in regions if region)
     if warning:
-        title.append("已撤销" if warning.get("revoked_at") else "已发布" if warning.get("released_at") else "未发布")
+        title.append(
+            "已撤销"
+            if warning.get("revoked_at")
+            else ("已登记" if scope == "演练记录" else "已发布")
+            if warning.get("released_at")
+            else "未发布"
+        )
     elif chain.get("ok") is False:
         title.append("处置链运行失败")
     lines = [" · ".join(title)]
@@ -133,7 +139,7 @@ def evidence_brief(scope: str, chain: dict[str, Any] | None, warning: dict[str, 
     }
 
 
-def narrate_warning(record: dict[str, Any], chain: dict[str, Any] | None = None) -> str:
+def narrate_warning(record: dict[str, Any], chain: dict[str, Any] | None = None, *, drill: bool = False) -> str:
     code = str(record.get("hazard_type") or "unknown")
     hazard = HAZARD_CN.get(code, code)
     level = record.get("risk_level")
@@ -142,7 +148,7 @@ def narrate_warning(record: dict[str, Any], chain: dict[str, Any] | None = None)
         f"{hazard} · {grade} · 区划 {'、'.join(record.get('region_codes') or []) or '未提供'}",
         f"预警 {record.get('warning_id', '')}",
     ]
-    for key, label in (("generated_at", "生成"), ("released_at", "发布"), ("revoked_at", "已撤销")):
+    for key, label in (("generated_at", "生成"), ("released_at", "演练登记" if drill else "发布"), ("revoked_at", "已撤销")):
         if value := record.get(key):
             lines.append(f"{label} · {_time_label(str(value))}")
     if not record.get("released_at") and not record.get("revoked_at"):

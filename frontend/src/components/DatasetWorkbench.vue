@@ -105,6 +105,9 @@ const canRunTool = computed(() => tools.value.length > 0 && previewFiles.value.l
 const cleanYears = computed(() => current.value?.kind === 'grid' || current.value?.kind === 'daily'
   ? (current.value.raw_paths ?? []).flatMap((path) => path.match(/_(\d{4})\.nc$/)?.[1] ?? []).map(Number) : [])
 const jobId = computed(() => typeof route.query.run === 'string' ? route.query.run : '')
+type DrillSource = NonNullable<LineageReport['links']>[number]['drill_source']
+const pinnedSource = ref<DrillSource>()
+const drillOrigin = computed(() => route.query.origin_warning)
 const linkedVersion = computed(() => route.query.batch_version)
 const requestedStep = computed(() => typeof route.query.step === 'string' ? route.query.step : '')
 const lineageQuery = computed(() => {
@@ -205,7 +208,8 @@ let timer: ReturnType<typeof setInterval>
 let polling = false
 
 function target(dataset: string, panel?: string, run?: string, focus?: string, traceId?: string) {
-  return { query: { dataset, panel, run, step: focus, trace: traceId } }
+  const pinned = run && run === jobId.value && dataset === activeId.value ? linkedVersion.value : undefined
+  return { query: { dataset, panel, run, step: focus, trace: traceId, batch_version: pinned, origin_warning: pinned ? drillOrigin.value : undefined } }
 }
 
 function select(asset: Asset): void {
@@ -331,9 +335,31 @@ async function refreshJob(): Promise<void> {
       error.value = '原批次编号或版本与处理回执不一致，请返回来源核对。'
       return
     }
+    if (drillOrigin.value !== undefined) {
+      const warning = drillOrigin.value
+      const linked = typeof warning === 'string' && warning && activeId.value === 'nasa-glc'
+        ? await datasetApi.lineage({ warning_id: warning }, request.signal) : undefined
+      if (request.signal.aborted) return
+      const event = linked?.links?.length === 1 ? linked.links[0] : undefined
+      const source = event?.drill_source
+      if (linked?.state !== 'ready' || !source || event?.warning_id !== warning ||
+        source.batch_id !== result.id || source.version !== linkedVersion.value || result.operation !== 'clean') {
+        pinnedSource.value = undefined
+        batch.value = undefined
+        error.value = '演练预警与原批次不匹配，请返回来源核对。'
+        return
+      }
+      pinnedSource.value = source
+    }
     batch.value = result
   } catch (cause) {
-    if (!request.signal.aborted) error.value = datasetError(cause, '暂时无法读取步骤回执。')
+    if (!request.signal.aborted) {
+      if (drillOrigin.value !== undefined) {
+        batch.value = undefined
+        pinnedSource.value = undefined
+      }
+      error.value = datasetError(cause, '暂时无法读取步骤回执。')
+    }
   }
 }
 
@@ -526,7 +552,8 @@ watch([activeId, () => current.value?.version], () => {
   toolError.value = ''
   toolForm.value = { tool: tools.value[0], source: '', dateFrom: '', dateTo: '', region: '', missing: 'keep', deduplicate: true }
 }, { immediate: true })
-watch([activeId, jobId, linkedVersion], () => {
+watch([activeId, jobId, linkedVersion, drillOrigin], () => {
+  pinnedSource.value = undefined
   batch.value = undefined
   void refreshJob()
 })
@@ -934,7 +961,7 @@ onBeforeUnmount(() => {
               </div>
               <div class="subpanel run-inspector">
                 <template v-if="batch">
-                  <div class="inspector-head"><h3>{{ operations[batch.operation] }}</h3><span class="pill" :class="batch.status">{{ stateNames[batch.status] }}</span></div>
+                  <div class="inspector-head"><h3>{{ batch.operation === 'clean' ? '清洗回执' : operations[batch.operation] }}</h3><span class="pill" :class="batch.status">{{ stateNames[batch.status] }}</span></div>
                   <p class="meta">提交席位 {{ batch.requested_by }} · {{ batch.id.slice(0, 8) }}</p>
                   <p v-if="batch.error" class="notice danger">{{ batch.error }}</p>
                   <div v-if="batch.result?.archive" class="archive-summary">
@@ -977,6 +1004,14 @@ onBeforeUnmount(() => {
                         <code>{{ match.grid_point.join(', ') }}</code>
                       </div>
                     </div>
+                    <section v-if="pinnedSource" class="archive-summary event-sample" aria-label="所选演练原件">
+                      <strong>{{ pinnedSource.record_id }} · {{ pinnedSource.event_date }} · {{ pinnedSource.hazard_type === 'landslide' ? '滑坡' : '泥石流' }}</strong>
+                      <p>原始 CSV 第 {{ pinnedSource.csv_record }} 条 · 质检通过</p>
+                      <p>{{ pinnedSource.file }}</p>
+                      <p>SHA-256 · {{ pinnedSource.sha256 }}</p>
+                      <RouterLink :to="{ query: { warning: drillOrigin } }">返回演练证据 <ArrowRightOutlined /></RouterLink>
+                    </section>
+                    <p v-if="pinnedSource" class="meta">以下为整批处理的输入与结果样本，可能包含其他事件。</p>
                     <div class="payloads">
                       <div><h4>输入</h4><pre v-if="step.input != null">{{ json(step.input) }}</pre><p v-else>无输入样本</p></div>
                       <div><h4>结果</h4><pre v-if="step.output != null">{{ json(step.output) }}</pre><p v-else>无输出样本</p></div>
@@ -993,14 +1028,32 @@ onBeforeUnmount(() => {
           </template>
           <template v-else>
             <div v-if="lineageQuery" class="archive-summary">
-              <strong v-if="linkedEvent?.archive">历史推演 · 未发布 · {{ linkedEvent.archive.record_id }} · {{ linkedEvent.archive.event_date }}</strong>
+              <section v-if="linkedEvent?.drill_source" class="drill-origin" aria-label="历史演练来源">
+                <strong>历史资料演练 · 仅在演练库登记</strong>
+                <p>{{ linkedEvent.drill_source.event_date }} · {{ linkedEvent.drill_source.record_id }} ·
+                  {{ linkedEvent.drill_source.hazard_type === 'landslide' ? '滑坡' : '泥石流' }}</p>
+                <p>案例建议 {{ linkedEvent.drill_source.suggested_level }} 级 · 未对外投递</p>
+                <p>原始 CSV 第 {{ linkedEvent.drill_source.csv_record }} 条 ·
+                  {{ linkedEvent.drill_source.quality === 'ok' ? '质检通过' : '待核实' }}</p>
+                <details>
+                  <summary>原件与处置编号</summary>
+                  <p>{{ linkedEvent.drill_source.file }}</p>
+                  <p>SHA-256 · {{ linkedEvent.drill_source.sha256 }}</p>
+                  <p>演练预警 · {{ linkedEvent.warning_id }}</p>
+                  <p>参考案例 · {{ linkedEvent.drill_source.case_ids.join('、') }}</p>
+                  <p v-if="linkedEvent.workflow_receipt">工作流 · {{ linkedEvent.workflow_receipt.instance_id }}</p>
+                </details>
+              </section>
+              <strong v-else-if="linkedEvent?.archive">历史推演 · 未发布 · {{ linkedEvent.archive.record_id }} · {{ linkedEvent.archive.event_date }}</strong>
               <strong v-else>原链路处理批次</strong>
               <p v-if="linkedEvent?.archive">案例建议 {{ linkedEvent.archive.suggested_level }} 级 · {{ linkedEvent.archive.notice }}</p>
               <p>{{ trace }} · {{ linkedEvent?.event_id }}</p>
               <template v-for="job in ledger?.batches" :key="job.batch_id">
                 <RouterLink v-if="job.dataset_id === current.id && job.operation !== 'ingest'"
-                  :to="{ query: { dataset: job.dataset_id, panel: 'runs', run: job.batch_id, batch_version: job.version } }">
-                  {{ operations[job.operation] }} · {{ job.version }} · {{ job.batch_id }} <ArrowRightOutlined />
+                  :to="{ query: { dataset: job.dataset_id, panel: 'runs', run: job.batch_id, batch_version: job.version,
+                    origin_warning: linkedEvent?.drill_source?.batch_id === job.batch_id ? linkedEvent.warning_id : undefined,
+                    step: linkedEvent?.drill_source?.batch_id === job.batch_id ? 'transform' : undefined } }">
+                  {{ job.operation === 'clean' ? '查看清洗回执' : job.operation === 'import' ? '查看入库回执' : operations[job.operation] }} · {{ job.version }} · {{ job.batch_id }} <ArrowRightOutlined />
                 </RouterLink>
               </template>
             </div>
@@ -1168,6 +1221,12 @@ small, .asset-arrow, .meta, .empty { color: var(--aeg-color-text-secondary); }
 .summary-table caption { text-align: left; caption-side: top; color: var(--aeg-color-text-secondary); padding: 5px 0; }
 .summary-table :is(th, td) { border-bottom: 1px solid var(--inner-edge); padding: 7px; text-align: left; }
 .replay-fields { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.drill-origin { display: grid; gap: 6px; min-width: 0; }
+.drill-origin p, .event-sample p { margin: 0; }
+.event-sample { font-size: 13px; line-height: 1.55; }
+.event-sample a { color: var(--aeg-color-overview-accent); }
+.drill-origin summary { cursor: pointer; padding-block: 6px; }
+.drill-origin details p { margin-top: 4px; font-size: 0.88em; }
 .archive-summary { display: grid; gap: 8px; padding: 14px; border-radius: 14px; background: var(--data-inset); overflow-wrap: anywhere; }
 .archive-summary p { margin: 0; color: var(--aeg-color-text-secondary); }
 .archive-summary a { display: block; padding: 6px 0; }

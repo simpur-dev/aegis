@@ -111,7 +111,9 @@ async def verify_papers(client: httpx.AsyncClient, out: Path) -> None:
     (out / "terrain-runs.json").write_text(json.dumps(terrain, ensure_ascii=False, indent=2), encoding="utf8")
 
 
-async def browser(ctn, client, out, *, sourcepath, db, dist, benchmark, scenarios, access_only, holdout, profile_reads=False):
+async def browser(
+    ctn, client, out, *, sourcepath, db, dist, benchmark, scenarios, access_only, holdout, profile_reads=False, drills_only=False
+):
     import uvicorn
 
     from scripts import assistant_s2_duty as check
@@ -140,6 +142,15 @@ async def browser(ctn, client, out, *, sourcepath, db, dist, benchmark, scenario
     from scripts.assistant_s3_cases import freeze
 
     freeze(out, holdout)
+    if drills_only:
+        from scripts.assistant_s3_drills import exercise
+
+        try:
+            await exercise(ctn, client, out, db)
+        finally:
+            service.reset_run_service()
+            memory.close()
+        return
     if profile_reads or scenarios or access_only or holdout:
         try:
             if profile_reads:
@@ -173,6 +184,9 @@ async def browser(ctn, client, out, *, sourcepath, db, dist, benchmark, scenario
                 break
             await asyncio.sleep(0.1)
         assert server.started
+        from scripts.assistant_s3_drills import exercise
+
+        exercises = await exercise(ctn, client, out, db)
         await verify_papers(client, out)
         env = {k: v for k, v in os.environ.items() if k not in ("POSTGRES_PASSWORD", "S2_DUTY_DSN")}
         env.update(AEGIS_API_TARGET="http://127.0.0.1:57127")
@@ -186,6 +200,15 @@ async def browser(ctn, client, out, *, sourcepath, db, dist, benchmark, scenario
             "out": str(out),
             "singles": SINGLES,
             "warning": sample["warning_id"],
+            "exercises": [
+                {
+                    "question": row["question"],
+                    "source": row["lineage"]["links"][0]["drill_source"],
+                    "warning": row["trace"]["warning_id"],
+                    "tasks": row["trace"]["task_units"],
+                }
+                for row in exercises
+            ],
             "clean": next(row["batch_id"] for row in sample["batches"] if row["operation"] == "clean"),
             "dist": str(dist) if dist else None,
             "benchmark": benchmark,
@@ -197,7 +220,7 @@ async def browser(ctn, client, out, *, sourcepath, db, dist, benchmark, scenario
                 proc.kill()
                 await proc.wait()
         assert proc.returncode == 0
-        await revocation(ctn, client, out, memory, db, sample["warning_id"])
+        await revocation(ctn, client, out, memory, db, exercises[0]["trace"]["warning_id"])
     finally:
         server.should_exit = True
         await task
@@ -376,6 +399,14 @@ if __name__ == "__main__":
         const="additional",
         help="Use the July 2022 cohort and distinct terrain subjects",
     )
+    parser.add_argument(
+        "--independent",
+        dest="holdout",
+        action="store_const",
+        const="independent",
+        help="Independent May 2022 and terrain subjects for the historical drill gate",
+    )
+    parser.add_argument("--drills-only", action="store_true")
     parser.add_argument("--access-only", action="store_true")
     parser.add_argument(
         "--fresh",
@@ -404,6 +435,7 @@ if __name__ == "__main__":
         benchmark=args.benchmark,
         scenarios=args.scenarios,
         access_only=args.access_only,
+        drills_only=args.drills_only,
         profile_reads=args.profile_reads,
         holdout=args.holdout,
     )

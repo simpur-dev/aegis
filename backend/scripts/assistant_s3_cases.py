@@ -74,9 +74,12 @@ ROOT = Path(__file__).resolve().parents[2]
 # its runs nor its dates. Four counties recur with a different research hazard.
 ADDITIONAL = (*REGIONS[5:], "波密县", "八宿县", "朗县", "萨迦县", "边坝县")
 FRESH = TERRAIN[1:] + TERRAIN[:1]
+INDEPENDENT = TERRAIN[2:12] + TERRAIN[13:17] + TERRAIN[12:13] + TERRAIN[17:] + TERRAIN[:2]
 
 
 def subjects(holdout):
+    if holdout == "independent":
+        return INDEPENDENT
     if holdout == "fresh":
         return FRESH
     if holdout == "additional":
@@ -90,6 +93,13 @@ def freeze(out: Path, holdout):
         ROOT / "backend/src/aegis/api/assistant_api.py",
         ROOT / "backend/src/aegis/api/access.py",
         ROOT / "backend/src/aegis/container.py",
+        ROOT / "backend/src/aegis/pipeline/workflow_chain.py",
+        ROOT / "backend/src/aegis/pipeline/stages.py",
+        ROOT / "backend/src/aegis/integrations/archive_replay.py",
+        ROOT / "backend/src/aegis/integrations/dataset_lineage.py",
+        ROOT / "backend/scripts/assistant_s3_drills.py",
+        ROOT / "frontend/src/components/DatasetWorkbench.vue",
+        ROOT / "frontend/src/api/datasets.ts",
         ROOT / "backend/src/aegis/integrations/dataset_workbench.py",
         ROOT / "backend/src/aegis/persistence/alerts.py",
         ROOT / "backend/src/aegis/persistence/geo.py",
@@ -122,7 +132,9 @@ def freeze(out: Path, holdout):
         "cases_per_kind": 5,
         "categories": KINDS,
         "duty": (
-            "one row per UTC day starting December 2022"
+            "one row per UTC day starting May 2022"
+            if holdout == "independent"
+            else "one row per UTC day starting December 2022"
             if holdout == "fresh"
             else "one row per UTC day starting July 2022"
             if holdout == "additional"
@@ -156,7 +168,9 @@ async def rain_cases(ctn, client, holdout):
             dataset,
             version,
             "day" if holdout else "month",
-            datetime(2022, {"fresh": 12, "additional": 7}.get(holdout, 3), 1, tzinfo=UTC) if holdout else datetime(2019, 1, 1, tzinfo=UTC),
+            datetime(2022, {"fresh": 12, "additional": 7, "independent": 5}.get(holdout, 3), 1, tzinfo=UTC)
+            if holdout
+            else datetime(2019, 1, 1, tzinfo=UTC),
         )
     assert len(records) == 20
     cases = []
@@ -350,6 +364,10 @@ async def check_one(ctn, client, route, spec):
 
 
 async def evaluate(ctn, client, out, ledger, holdout=False):
+    if holdout == "independent":
+        assert len(set(INDEPENDENT)) == 20
+        for group in (REGIONS, TERRAIN, ADDITIONAL, FRESH):
+            assert all(region != old or i % 5 != j % 5 for i, region in enumerate(INDEPENDENT) for j, old in enumerate(group))
     if holdout == "fresh":
         assert len(set(FRESH)) == 20
         for group in (ADDITIONAL, TERRAIN):

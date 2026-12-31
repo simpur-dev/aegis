@@ -907,7 +907,8 @@ class HazardStages:
     async def _plan(self, verdict: RiskVerdict, result: ChainResult, trace: str) -> list[StandardizedTaskUnit]:
         # 召回放在取本地剧本之前：无论最终由智能体还是本地剧本产出任务单元，
         # "参考过哪些历史案例"都是这条链路的证据，不该只在智能体在线时才存在。
-        archive_refs = result.stage_notes.get("data.inputs", []) if result.stage_notes.get("data.replay") else []
+        historical = result.stage_notes.get("data.replay") or result.stage_notes.get("data.archive_drill")
+        archive_refs = result.stage_notes.get("data.inputs", []) if historical else []
         pinned = [ref["archive_case"] for ref in archive_refs if "archive_case" in ref]
         if pinned:
             references = pinned
@@ -930,7 +931,7 @@ class HazardStages:
                     "constraints": {"sla_warning_gen_seconds": self._settings.sla_warning_gen_seconds},
                     "reference_cases": references,
                     "retrieved_context": context,
-                    "historical_replay": bool(result.stage_notes.get("data.replay")),
+                    "historical_replay": bool(result.stage_notes.get("data.replay") or result.stage_notes.get("data.archive_drill")),
                 },
                 trace_id=trace,
                 capability="task_decompose",
@@ -1136,7 +1137,7 @@ class HazardStages:
                     "audiences": record.audiences,
                     "content": {"zh": record.body_zh, "bo": record.body_bo},
                     "channels": [] if replay or drill else record.channels,
-                    "historical_replay": replay,
+                    "historical_replay": replay or bool(result.stage_notes.get("data.archive_drill")),
                     # 文案里的数字必须有出处可查：把预警事实的引用交给智能体，
                     # 回收时再拿同一批事实做防幻觉闸（§3.4 护栏）。
                     "content_refs": content_refs,
@@ -1343,6 +1344,8 @@ class HazardStages:
             # 归因结论要点进台账：`chain_runs.stages` 是事后唯一还能查到的地方
             "历史推演已结束，未投递，无实际触达回执"
             if result.stage_notes.get("data.replay")
+            else "历史资料独立演练，仅在演练库登记，无对外触达"
+            if result.stage_notes.get("data.archive_drill")
             else self._feedback_note(attribution, suggestion_ledger),
             model_info=result.stage_models.get("feedback"),
         )
@@ -1387,7 +1390,7 @@ class HazardStages:
                         "region_code": record.region_codes[0] if record.region_codes else "",
                         "reach_stats": reach_stats,
                         "response_state": response_state,
-                        "historical_replay": bool(result.stage_notes.get("data.replay")),
+                        "historical_replay": bool(result.stage_notes.get("data.replay") or result.stage_notes.get("data.archive_drill")),
                     },
                     trace_id=trace,
                     capability="reach_track",
@@ -1417,7 +1420,7 @@ class HazardStages:
         }
         if attribution is not None:
             payload.update(attribution)
-        if result.stage_notes.get("data.replay"):
+        if result.stage_notes.get("data.replay") or result.stage_notes.get("data.archive_drill"):
             return attribution, "none"
         event = make_event(
             source="platform.feedback",

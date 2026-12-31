@@ -126,6 +126,19 @@ class WorkflowChain:
         `preset_hits`/`preset_verdict` 与固定顺序版同义（人工上报腿的入口）。它们经盘面传给各段，
         不进实例 payload：payload 是要落库的，而 `TriggerHit`/`RiskVerdict` 是运行时对象。
         """
+        # A verified historical drill uses replay-only inputs, but owns a new
+        # drill ledger. It must never fall through to telemetry or delivery.
+        archive_drill = intake == "archive_drill"
+        if archive_drill and (
+            readings
+            or not preset_hits
+            or not preset_verdict
+            or not preset_verdict.data_provenance.is_mock
+            or not data_inputs
+            or not data_inputs[0].get("drill_source")
+            or not any(item.get("archive_case") for item in data_inputs)
+        ):
+            raise ValueError("历史演练缺少已核验的演练输入")
         trace = trace_id or new_trace_id()
         region = region_code or (readings[0].region_code if readings else "UNKNOWN")
         board = self._stations.open(
@@ -134,7 +147,7 @@ class WorkflowChain:
                 trace=trace,
                 region=region,
                 readings=readings,
-                intake=intake,
+                intake="replay" if archive_drill else intake,
                 preset_hits=preset_hits,
                 preset_verdict=preset_verdict,
             )
@@ -150,8 +163,10 @@ class WorkflowChain:
             board.result.stage_notes["data.inputs"] = [{"dataset_id": kind, "version": "runtime"}]
         if intake == "replay":
             board.result.stage_notes["data.replay"] = True
-        elif intake == "drill":
+        elif intake == "drill" or archive_drill:
             board.result.stage_notes["data.drill"] = True
+            if archive_drill:
+                board.result.stage_notes["data.archive_drill"] = True
 
         async def body() -> ChainResult:
             detail: dict[str, Any] = {}

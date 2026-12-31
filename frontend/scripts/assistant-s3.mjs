@@ -83,6 +83,74 @@ try {
         assert.equal(events.at(-1).type, 'done')
         return events
       }
+      const drillChecks = []
+      for (const { question, source, warning, tasks } of params.exercises) {
+        const name = 'drill-' + source.record_id.split(':')[1]
+        const results = stream(await send(question)).filter(f => f.type === 'result')
+        assert.equal(results.length, 1)
+        const [answer] = results
+        assert.equal(answer.warning_id, warning)
+        assert.equal(answer.scope, 'drill')
+        assert.equal(answer.duty_check.state, 'ready')
+        assert.deepEqual(answer.duty_check.tasks.map(t => t.task_unit_id), tasks)
+        const link = page.locator('a[href*="data-processing?warning=' + warning + '"]:visible').last()
+        const turn = page.locator('[data-action="warning.explain"]').filter({ has: link }).last()
+        await link.waitFor()
+        await turn.locator('.duty-status summary').click()
+        for (const id of tasks) assert.ok((await turn.innerText()).includes(id))
+        await turn.locator('.duty-status button').last().scrollIntoViewIfNeeded()
+        await shot(name)
+        await link.click()
+        const origin = page.locator('.drill-origin:visible')
+        await origin.waitFor()
+        await origin.locator('summary').click()
+        const detail = await origin.innerText()
+        for (const value of [source.record_id, source.event_date, source.sha256, warning, '质检通过']) assert.ok(detail.includes(value))
+        const clean = page.locator('.archive-summary a[href*="' + source.batch_id + '"]').first()
+        const to = new URL(await clean.evaluate(a => a.href))
+        assert.equal(to.searchParams.get('batch_version'), source.version)
+        assert.equal(to.searchParams.get('step'), 'transform')
+        await origin.evaluate(el => el.scrollIntoView({ block: 'center' }))
+        await shot(name + '-source')
+        await clean.click()
+        const steps = page.locator('.run-inspector:visible')
+        await steps.locator('.step-body .tool').waitFor()
+        assert.ok((await steps.innerText()).includes(source.batch_id.slice(0,8)))
+        assert.ok((await steps.locator('.step-body .tool').innerText()).includes('_normalize_rows'))
+        assert.ok((await steps.locator('.step-body .metrics').innerText()).includes('拒收'))
+        const selectedEvent = steps.locator('.event-sample')
+        await selectedEvent.waitFor()
+        for (const value of [source.record_id, source.event_date, source.sha256]) assert.ok((await selectedEvent.innerText()).includes(value))
+        assert.equal(to.searchParams.get('origin_warning'), warning)
+        await selectedEvent.evaluate(el => el.scrollIntoView({ block: 'center' }))
+        await shot(name + '-clean')
+        await page.goBack()
+        await origin.waitFor()
+        await page.goBack()
+        await link.waitFor()
+        assert.ok((await turn.innerText()).includes(tasks[0]) || (await turn.innerText()).includes('未结'))
+        drillChecks.push({width, warning, source, tasks, batch:to.pathname + to.search, returned:true})
+        if (drillChecks.length === 1) {
+          // Preserve the real object; only the browser copy has a mismatched version.
+          await link.click()
+          await clean.waitFor()
+          await page.route('**/api/v1/datasets/nasa-glc/jobs/' + source.batch_id, async route => {
+            const response = await route.fetch()
+            const job = await response.json()
+            job.result.version += '-wrong'
+            await route.fulfill({response, json:job})
+          }, {times:1})
+          await clean.click()
+          await page.getByText('原批次编号或版本与处理回执不一致，请返回来源核对。').first().waitFor()
+          assert.equal(await selectedEvent.count(), 0)
+          await page.goBack()
+          await origin.waitFor()
+          await page.goBack()
+          await link.waitFor()
+          drillChecks[0].wrongVersionBlocked = true
+        }
+      }
+      writeFileSync(join(params.out, 'drill-return-' + width + '.json'), JSON.stringify(drillChecks))
       await send('预警 ' + params.warning + ' 为什么触发，还有哪些任务未完成？用的是哪批数据？')
       await page.locator('.duty-status:visible').last().waitFor()
       await page.locator('.duty-status:visible').last().scrollIntoViewIfNeeded()
@@ -277,6 +345,38 @@ try {
       assert.match(await changes.innerText(), /引用段落不同/)
       assert.match(await changes.innerText(), /14/)
       assert.match(await changes.innerText(), /25/)
+      const papers = JSON.parse(readFileSync(join(params.out, 'paper-comparisons.json'), 'utf8'))
+      const researchChecks = []
+      for (const [kind, hazard] of [['debris_flow', '泥石流'], ['avalanche', '雪崩'], ['lake_outburst', '冰湖溃决']]) {
+        const question = '查询波密县历史' + hazard + '研究任务，选择最近两次已完成的同类研究，比较使用的数据集和文献，解释结果差异，再打开存在差异的数据处理记录。'
+        if (kind !== 'debris_flow') {
+          const events = stream(await send(question))
+          const compared = events.find(f => f.type === 'result' && f.comparison)
+          assert.equal(compared?.comparison.state, 'verified')
+        }
+        const proof = papers[kind]
+        const links = page.locator('[data-action="evidence.inspect"]').last().locator('a[href*="research_input"]')
+        const opened = []
+        for (const i of [1, 0]) {
+          const a = links.nth(1-i)
+          const query = new URL(await a.evaluate(el => el.href)).searchParams
+          const id = proof.runs[i].run_id
+          const number = proof.changes[0].citations[i][0].page
+          assert.equal(query.get('research_run'), id)
+          assert.ok(query.get('research_batch') && query.get('research_input'))
+          await a.click()
+          const sample = page.locator('.evidence__selected[open]')
+          await sample.waitFor()
+          assert.ok((await sample.innerText()).includes('第 ' + number + ' 页'))
+          if (i === 1) await shot('paper-' + kind)
+          await page.goBack()
+          await a.waitFor()
+          assert.equal(new URL(await a.evaluate(el => el.href)).searchParams.get('research_run'), id)
+          opened.push({id, page:number, batch:query.get('research_batch'), input:query.get('research_input')})
+        }
+        researchChecks.push({question, kind, opened})
+      }
+      writeFileSync(join(params.out, 'study-return-' + width + '.json'), JSON.stringify(researchChecks))
       await send('对比八宿县最近两次已完成的崩塌危岩地形研究任务')
       const terrainLink = page.locator('.run:visible').filter({ hasText: '八宿县' }).locator('a[href*="research_batch"]').first()
       await terrainLink.waitFor()

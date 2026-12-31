@@ -390,6 +390,13 @@ async def _lineage(datasets: _DutyEvidence | None, **key: str | None) -> dict[st
     return {"lineage": {**report, "items": items}}
 
 
+def _drill_label(source: dict[str, Any]) -> str:
+    return (
+        f"历史资料演练 · {source['event_date']} · {source['record_id']}\n"
+        f"依据同灾种案例建议 {source['suggested_level']} 级，需人工复核。仅在演练库登记，未对外投递。"
+    )
+
+
 def _receipt_text(data: dict[str, Any]) -> str:
     if not (report := data.get("lineage")):
         return ""
@@ -467,6 +474,8 @@ def _duty_brief(scope: str, chain: dict[str, Any] | None, data: dict[str, Any], 
         (row for row in report["links"] if row["trace_id"] == chain.get("trace_id") and row["event_id"] == chain.get("event_id")), None
     )
     if link:
+        if scope == "演练记录" and (source := link.get("drill_source")):
+            result["brief"] = _drill_label(source) + "\n" + result["brief"]
         receipts = {step["name"]: step for step in link["stages"]}
         stages = [s for s in chain.get("stages") or [] if s.get("name")]
         for source, display in zip(stages, result["evidence"]["stages"], strict=True):
@@ -622,7 +631,9 @@ class WarningExplain(Action):
         scope = chain_source(chain)
         if hasattr(self._store, "warning_sources"):
             scope = (await self._store.warning_sources([record])).get(params.warning_id, "unverified")
-        facts = f"{_SCOPE_LABEL[scope]} · {narrate_warning(dumped, chain)}" + _receipt_text(evidence)
+        facts = f"{_SCOPE_LABEL[scope]} · {narrate_warning(dumped, chain, drill=scope == 'drill')}" + _receipt_text(evidence)
+        if scope == "drill" and len(links) == 1 and evidence.get("lineage", {}).get("links") and links[0].get("drill_source"):
+            facts = _drill_label(links[0]["drill_source"]) + "\n" + facts
         if check:
             verification = await _check_tasks(self._store, params.warning_id, chain, evidence, scope)
             evidence["duty_check"] = verification
