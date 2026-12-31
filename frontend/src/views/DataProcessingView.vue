@@ -38,11 +38,15 @@ const sourceLabels: Record<string, string> = {
 const route = useRoute()
 const research = computed(() => {
   const { research_run: run, research_version: version, research_batch: batch } = route.query
-  if (run === undefined && version === undefined && batch === undefined) return null
+  const { research_input: input, research_fingerprint: fingerprint } = route.query
+  if (run === undefined && version === undefined && batch === undefined && input === undefined && fingerprint === undefined) return null
   if (typeof run !== 'string' || !/^run_[a-f0-9]{16}$/.test(run) ||
     typeof version !== 'string' || !/^[0-9a-f]{64}$/.test(version) ||
     typeof batch !== 'string' || !/^register_[0-9a-f]{32}$/.test(batch)) return false
-  return { run, version, batch }
+  if (input === undefined && fingerprint === undefined) return { run, version, batch }
+  if (typeof input !== 'string' || !/^\d{1,6}$/.test(input) ||
+      typeof fingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(fingerprint)) return false
+  return { run, version, batch, input: Number(input), fingerprint }
 })
 const liveView = computed(() => research.value === null && isLiveProcessingView(route.query))
 const history = ref<ProcessingList | null>(null)
@@ -167,7 +171,8 @@ onBeforeUnmount(() => {
       <h2>研究数据处理回执</h2>
       <template v-if="research">
         <p>登记批次 · {{ research.batch }}</p>
-        <RunEvidence :run-id="research.run" :version="research.version" :batch="research.batch" />
+        <RunEvidence :run-id="research.run" :version="research.version" :batch="research.batch"
+          :input-index="research.input" :fingerprint="research.fingerprint" />
         <RouterLink :to="{ name: 'workflow', query: { mode: 'research', run: research.run } }">回到研究任务 {{ research.run }} ↗</RouterLink>
       </template>
       <p v-else role="alert">研究链接缺少有效的任务编号、版本或批次。</p>

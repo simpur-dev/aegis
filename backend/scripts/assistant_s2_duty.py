@@ -89,7 +89,7 @@ async def inspect_chain(client: httpx.AsyncClient, key: str, value: str) -> dict
     return dict(report)
 
 
-async def replay(client: httpx.AsyncClient, row: dict[str, Any]) -> dict[str, Any]:
+async def replay(client: httpx.AsyncClient, row: dict[str, Any], *, ask_assistant: bool = True) -> dict[str, Any]:
     dataset, version, record = row["dataset_id"], row["version"], row["record"]
     basename = {
         "precip-daily": "backend/data/precip/station_daily.csv",
@@ -143,10 +143,11 @@ async def replay(client: httpx.AsyncClient, row: dict[str, Any]) -> dict[str, An
         stored = (await client.get(b["href"])).raise_for_status().json()
         assert b["version"] == stored["result"]["version"] and b["dataset_id"] == stored["dataset_id"]
         assert [s["id"] for s in b["steps"]] == [s["id"] for s in stored["steps"]]
-    frame = await ask(client, "链路追踪 " + trace["trace_id"], "chain.explain")
-    assert frame["scope"] == "replay" and frame["lineage"]["batches"] == report["batches"]
-    event_frame = await ask(client, "链路追踪 " + trace["event_id"], "chain.explain")
-    assert event_frame["trace_id"] == trace["trace_id"] and event_frame["lineage"]["items"] == frame["lineage"]["items"]
+    if ask_assistant:
+        frame = await ask(client, "链路追踪 " + trace["trace_id"], "chain.explain")
+        assert frame["scope"] == "replay" and frame["lineage"]["batches"] == report["batches"]
+        event_frame = await ask(client, "链路追踪 " + trace["event_id"], "chain.explain")
+        assert event_frame["trace_id"] == trace["trace_id"] and event_frame["lineage"]["items"] == frame["lineage"]["items"]
     return {
         "dataset_id": dataset,
         "version": version,
@@ -380,25 +381,25 @@ async def check(ctn: Any, client: httpx.AsyncClient, out: Path) -> None:
     print(json.dumps(summary), flush=True)
 
 
+async def process_asset(client: httpx.AsyncClient, dataset: str, operation: str, version: str) -> str:
+    path = f"{PREFIX}/{dataset}/jobs"
+    spec = {"operation": operation, "version": version, "request_key": str(uuid5(NAMESPACE_URL, f"s3:{dataset}/{operation}/{version}"))}
+    job = (await client.post(path, json=spec)).raise_for_status().json()
+    for _ in range(400):
+        job = (await client.get(path + "/" + job["id"])).raise_for_status().json()
+        if job["status"] == "succeeded":
+            return str(job["result"]["version"])
+        if job["status"] == "failed":
+            raise RuntimeError(job["error"])
+        await asyncio.sleep(0.15)
+    raise TimeoutError(f"{dataset} {operation}")
+
+
 async def verify_s3_archives(ctn: Any, client: httpx.AsyncClient, out: Path) -> None:
     """Bootstrap only public offline cases in a new, empty test DB. No production clone required."""
-
-    async def process(dataset: str, operation: str, version: str) -> str:
-        path = f"{PREFIX}/{dataset}/jobs"
-        spec = {"operation": operation, "version": version, "request_key": str(uuid5(NAMESPACE_URL, f"s3:{dataset}/{operation}/{version}"))}
-        job = (await client.post(path, json=spec)).raise_for_status().json()
-        for _ in range(400):
-            job = (await client.get(path + "/" + job["id"])).raise_for_status().json()
-            if job["status"] == "succeeded":
-                return str(job["result"]["version"])
-            if job["status"] == "failed":
-                raise RuntimeError(job["error"])
-            await asyncio.sleep(0.15)
-        raise TimeoutError(f"{dataset} {operation}")
-
-    await process("knowledge-cases", "import", ctn.datasets.asset("knowledge-cases").version)
-    cleaned = await process("nasa-glc", "clean", ctn.datasets.asset("nasa-glc").version)
-    await process("nasa-glc", "import", cleaned)
+    await process_asset(client, "knowledge-cases", "import", ctn.datasets.asset("knowledge-cases").version)
+    cleaned = await process_asset(client, "nasa-glc", "clean", ctn.datasets.asset("nasa-glc").version)
+    await process_asset(client, "nasa-glc", "import", cleaned)
     verified = await replay_archives(client, out, check_s3=True)
     print(f"S3 archive drafts {len(verified)}, tasks {sum(len(r['tasks']) for r in verified)}, no dispatch")
 

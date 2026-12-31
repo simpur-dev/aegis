@@ -57,7 +57,7 @@ STUDY_WORDS = re.compile("|".join(sorted((term for terms in STUDY_TERMS.values()
 
 def normalize_study_scope(text: str) -> str:
     """Expand the study name before stripping 研究任务, without changing the submitted question."""
-    return re.sub(r"历史\s*(?=(?:科研|研究))", "历史灾害分析", text)
+    return re.sub(rf"历史\s*(?=(?:{_HAZARD.pattern})?\s*(?:科研|研究))", "历史灾害分析", text)
 
 
 class ResearchQueryParams(BaseModel):

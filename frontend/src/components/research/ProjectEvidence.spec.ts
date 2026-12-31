@@ -31,6 +31,32 @@ afterEach(() => {
 })
 
 describe('科研产物边界', () => {
+  it('差异输入置顶并核对摘录指纹，错页或记录错位不展示', async () => {
+    const version = 'a'.repeat(64)
+    const batch = 'register_' + '9'.repeat(32)
+    const fingerprint = '4'.repeat(64)
+    const input = {
+      batch_id: batch, version: 'manifest', dataset_id: 'paper', file: 'study.pdf', sha256: 'f'.repeat(64),
+      agent: 'research_agent', step: 'literature.retrieve', artifact:'literature.sqlite', artifact_sha256: 'b'.repeat(64), steps: [],
+    }
+    vi.spyOn(runs,'getRunEvidence').mockResolvedValue({
+      run_id: runId, input_version: version, status:'verified', outputs:[], inputs:[
+        {...input, page:4, excerpt_sha256:'1'.repeat(64)}, {...input, page:10, excerpt_sha256:fingerprint},
+      ],
+    })
+    const wrapper = mount(RunEvidence, {props:{runId,version,batch,fingerprint,inputIndex:1}})
+    await flushPromises()
+    expect(wrapper.get('details details').text()).toContain('第 10 页')
+    expect(wrapper.findAll('.evidence__selected[open]')).toHaveLength(1)
+    for(const inputIndex of [0,4]) {
+      await wrapper.setProps({inputIndex})
+      await flushPromises()
+      expect(wrapper.get('[role="alert"]').text()).toContain('差异输入')
+      expect(wrapper.text()).not.toContain('study.pdf')
+    }
+    wrapper.unmount()
+  })
+
   it('处理深链必须与任务冻结的版本及批次一致，切换后清除旧结果', async () => {
     const version = 'a'.repeat(64)
     const batch = 'register_' + '2'.repeat(32)

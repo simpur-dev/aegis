@@ -25,6 +25,7 @@ from aegis.services.access import current_access, visible_action
 from aegis.services.assistant.actions.research_filters import project_query_draft
 from aegis.services.assistant.audit import AuditTrail
 from aegis.services.assistant.base import Action, ActionContext, ActionError, ResolvedTargets
+from aegis.services.assistant.dependencies import inspect_receipts, linked, resolve
 from aegis.services.assistant.executor import Executor
 from aegis.services.assistant.guard import WriteRateLimiter
 from aegis.services.assistant.intent import (
@@ -471,10 +472,43 @@ class AssistantService:
         completed = 0
 
         async def read(index: int, clause: str, intent: Intent) -> tuple[int, list[AssistantEvent], str, bool]:
+            def blocked(reason: str) -> tuple[int, list[AssistantEvent], str, bool]:
+                stopped = Intent(action=None, note=reason)
+                return index, [AssistantEvent("intent", {**stopped.as_dict(), "requires_confirmation": False})], reason, False
+
+            dependency = intent.dependency
             position = intent.warning_position
-            if position is not None:
+            parent: dict = {}
+            if position is not None or dependency:
                 _, previous, _, ok = await tasks[index - 2]
                 parent = next((e.data for e in previous if e.type == "result"), {}) if ok else {}
+                if not parent:
+                    return blocked("上一步未完成，已停止本项，未改查其他记录。")
+                access = current_access()
+                if access and (not access.allows(parent["action"]) or not await access.valid()):
+                    return blocked("访问资格已变化，请重新选择身份。")
+            if dependency:
+                try:
+                    if dependency.kind == "receipts":
+                        receipts, note = inspect_receipts(parent, dependency.operation)
+                        # A local projection, not another tool invocation or external request.
+                        projected = Intent(action="evidence.inspect", decided_by="rule", note="核对上一步的原始处理回执。")
+                        return (
+                            index,
+                            [
+                                AssistantEvent("intent", {**projected.as_dict(), "requires_confirmation": False}),
+                                AssistantEvent("result", {"action": projected.action, "receipts": receipts, "summary": note}),
+                            ],
+                            note,
+                            True,
+                        )
+                    name, args = resolve(dependency, parent)
+                    intent = Intent(action=name, args=args)
+                except ValueError as exc:
+                    return blocked(str(exc))
+                except (KeyError, IndexError, TypeError, AttributeError):
+                    return blocked("上一步的回执结构不完整，无法继续关联。")
+            if position is not None:
                 items = parent.get("items") or []
                 if (
                     parent.get("action") in ("warning.list", "warning.pending")
@@ -492,7 +526,7 @@ class AssistantService:
             start = AssistantEvent("intent", {**intent.as_dict(), "requires_confirmation": False})
             for attempt in range(2):
                 access = current_access()
-                if (attempt or position is not None) and access and not await access.valid():
+                if attempt and access and not await access.valid():
                     return index, [], "访问资格已变化，请重新选择身份。", False
                 scope = AssistantSession(session.session_id, session.trace_id, session.updated_at, session.owner)
                 frames = [start]
@@ -536,10 +570,14 @@ class AssistantService:
                                     if intent.evidence_requested:
                                         event = AssistantEvent("result", {**data, "evidence_requested": True})
                                     success = (
-                                        (position is None or data.get("found") is not False)
+                                        (intent.action not in {"warning.explain", "chain.explain"} or data.get("found") is not False)
+                                        and (data.get("lineage") or {}).get("state") != "unavailable"
+                                        and (intent.action != "task.get" or bool(data.get("task")))
                                         and (data.get("comparison") or {}).get("state") != "incomplete"
                                         and (data.get("duty_check") or {}).get("state") not in ("partial", "unavailable")
                                     )
+                                    if success and dependency and not linked(dependency, parent, data):
+                                        return blocked("读取结果与上一步的标识不一致，已停止关联。")
                                 frames.append(event)
                     if intent.evidence_requested and success and any(f.type == "result" and f.data.get("items") for f in frames):
                         summary += " 每条记录可点「数据溯源」核对依据。"
@@ -560,7 +598,7 @@ class AssistantService:
             for future in asyncio.as_completed(tasks) if progressive else tasks:
                 index, frames, summary, success = await future
                 marker = {"step_index": index, "step_count": total, "step_status": "completed" if success else "incomplete"}
-                if steps[index - 1][1].warning_position is not None:
+                if steps[index - 1][1].warning_position is not None or steps[index - 1][1].dependency:
                     marker["depends_on"] = index - 1
                 for frame in frames:
                     yield AssistantEvent(frame.type, {**frame.data, **marker})

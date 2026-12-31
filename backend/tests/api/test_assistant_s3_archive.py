@@ -85,6 +85,20 @@ async def test_archived_research_pairs(container, monkeypatch):
                         assert item["steps"] and item["batch_id"]
                 print(hazard, comparison["summary"])
             assert len(set(ids)) == 6
+            # A real project, with the exact two parents pinned before the comparison.
+            path = (
+                "查询波密县历史泥石流研究任务，选择最近两次已完成的同类研究，"
+                "比较使用的数据集和文献，解释结果差异，再打开存在差异的数据处理记录。"
+            )
+            response = await client.post(
+                "/api/v1/assistant/chat", json={"message": path, "progressive": True}, headers={"X-Aegis-Operator": actor.operator_id}
+            )
+            frames = [json.loads(s[5:]) for s in response.text.splitlines() if s.startswith("data:")]
+            assert frames[-2].get("completed_steps") == 3, frames[-2]
+            results = {f["step_index"]: f for f in frames if f["type"] == "result"}
+            assert [row["run_id"] for row in results[2]["comparison"]["runs"]] == ids[:2]
+            assert results[2]["depends_on"] == 1 and results[3]["depends_on"] == 2
+            assert results[3]["action"] == "evidence.inspect" and results[3]["receipts"] == []
             # Never update the copied ledger. Corrupt just one returned Python
             # object to test the stop conditions against actual S2 snapshots.
             pair = ids[:2]

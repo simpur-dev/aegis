@@ -479,6 +479,9 @@ class Executor:
     @staticmethod
     def _breaker_key(action: Action, ctx: ActionContext) -> str:
         """熔断按操作者隔离：同一动作，不同操作者各有独立熔断桶，互不误伤。"""
+        access = current_access()
+        if access:
+            return f"scope:{access.scope_id}:{action.spec.name}"
         actor = "anonymous" if ctx.operator is None else ctx.operator.operator_id
         return f"{actor}:{action.spec.name}"
 
@@ -487,7 +490,7 @@ class Executor:
         if remaining > 0:
             raise ActionError(
                 "E_ACTION_RATE_LIMITED",
-                f"「{action.spec.title}」连续失败后已熔断，约 {remaining:.0f} 秒后恢复；读动作不受影响",
+                f"「{action.spec.title}」连续失败，已暂停该操作。约 {max(1, round(remaining))} 秒后可重试，其他操作仍可用。",
             )
 
     async def _shielded(self, coro) -> Any:

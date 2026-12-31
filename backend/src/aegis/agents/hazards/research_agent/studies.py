@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from collections import Counter
+from math import ceil, floor
 
+from aegis.agents.hazards.data_agent.tools.terrain_dem import tile_name
 from aegis.agents.hazards.hazard_registry import HAZARD_CN_NAME
 from aegis.agents.hazards.literature import retrieve
 from aegis.agents.hazards.study_kind import STUDIES
@@ -72,8 +74,22 @@ def _terrain(study: dict, data: dict, evidence: dict) -> bool:
     study["findings"].append(f"{window}，海拔 {elev['min']} 至 {elev['max']} m。SRTM 栅格统计不能外推到整个行政区。")
     if channel.get("gradient", {}).get("m_per_km") is not None:
         study["findings"].append(f"采用填洼和 D8 汇流算法提取局部沟道，平均比降 {channel['gradient']['m_per_km']} m/km。")
-    if terrain.get("coverage", {}).get("clipped"):
-        study["limitations"].append("当前瓦片仅覆盖部分请求范围。")
+    coverage = terrain.get("coverage") or {}
+    if coverage.get("clipped"):
+        note = "当前瓦片仅覆盖部分请求范围。"
+        ratio = coverage.get("coverage_ratio")
+        if isinstance(ratio, (int, float)) and 0 <= ratio <= 1:
+            note = f"当前瓦片覆盖请求窗口的 {ratio:.2%}，仅统计覆盖区域。"
+        box = coverage.get("requested_bbox") or {}
+        if all(k in box for k in ("lat_min", "lat_max", "lon_min", "lon_max")):
+            other = {
+                tile_name(lat, lon)
+                for lat in range(floor(box["lat_min"]), ceil(box["lat_max"]))
+                for lon in range(floor(box["lon_min"]), ceil(box["lon_max"]))
+            } - {dem["tile"]}
+            if other:
+                note += "未纳入计算的相邻瓦片为 " + "、".join(name + ".hgt.gz" for name in sorted(other)) + "。"
+        study["limitations"].append(note)
     return True
 
 
@@ -196,10 +212,16 @@ def analyze(kind: str, hazard: str, region: str, data: dict) -> dict:
             study["findings"].append("目录触发因素 · " + "、".join(f"{k} {n} 条" for k, n in triggers.most_common(5)))
         status = "empty" if not events else "ready" if len(dates) == len(events) else "partial"
         study["summary"] = f"研究区内检索到 {len(events)} 条历史事件。" if events else "事件主目录未命中同类记录，不能据此判定没有风险。"
+        if status == "partial":
+            study["summary"] += f"其中 {len(events) - len(dates)} 条缺少日期，不参与年度分布统计。"
     elif kind in ("terrain", "susceptibility"):
         terrain_ok = _terrain(study, data, evidence)
         status = "ready" if terrain_ok and not study["limitations"] else "partial" if events or evidence.get("boxes") else "unavailable"
         study["summary"] = "已计算研究区地形指标。" if terrain_ok else "缺少对应的有效地形，已保留可用的区域资料。"
+        if terrain_ok and (data["terrain"].get("coverage") or {}).get("clipped"):
+            study["summary"] = study["limitations"][-1]
+        elif not evidence.get("dem") and evidence.get("required_dem"):
+            study["summary"] = f"研究中心缺少已核验高程瓦片 {evidence['required_dem']}，已保留可用的区域资料。"
         if kind == "susceptibility":
             _susceptibility(study, data, evidence)
             status = "partial" if terrain_ok or events or evidence.get("samples") else "unavailable"

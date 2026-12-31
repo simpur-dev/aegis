@@ -83,7 +83,9 @@ const displayTurns = computed(() => turns.value.map(turn => {
 function resultCaption(result: ResultFrame, index: number): string {
   const action = capabilities.value?.actions.find(spec => spec.action === result.action)
   const dependency = result.depends_on ? ` · 来自第 ${result.depends_on} 项` : ''
-  return `第 ${result.step_index ?? index + 1} 项 · ${action?.title || result.action}${dependency}`
+  const title = result.action === 'evidence.inspect' ? '核对处理回执'
+    : result.action === 'research.query' && result.comparison ? '对比研究输入与结果' : action?.title || result.action
+  return `第 ${result.step_index ?? index + 1} 项 · ${title}${dependency}`
 }
 
 function conciseAnswer(result: ResultFrame | undefined, fallback: string): string {

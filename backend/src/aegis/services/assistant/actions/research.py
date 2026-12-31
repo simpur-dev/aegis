@@ -133,6 +133,8 @@ def _summary(record: dict) -> dict:
         row["origin"] = record["origin"]
     if record.get("outcome"):
         row["outcome"] = record["outcome"]
+    if record.get("status") == "partial" and isinstance(record.get("partial_summary"), str):
+        row["partial_summary"] = record["partial_summary"]
     return row
 
 

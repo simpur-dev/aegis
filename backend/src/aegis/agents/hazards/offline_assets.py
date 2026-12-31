@@ -174,6 +174,8 @@ def local_environment(processed: dict, intent: dict, hazard: str, region: str) -
             if scoped and kind in ("terrain", "susceptibility"):
                 lat, lon = area["center_latitude"], area["center_longitude"]
                 tile = dem.tile_name(lat, lon)
+                # A missing tile is a requirement, never a recorded input.
+                evidence["required_dem"] = tile + ".hgt.gz"
                 path = dem.cache_dir() / (tile + ".hgt.gz")
                 if path.is_file():
                     with path.open("rb") as f:

@@ -22,6 +22,7 @@ from pydantic import BaseModel, Field
 
 from aegis.config import Settings
 from aegis.services.assistant.actions.research import match_research, research_args
+from aegis.services.assistant.dependencies import Dependency, continuation, split_continuations
 from aegis.services.assistant.query_scope import ledger_region, query_window
 from aegis.services.assistant.registry import ActionRegistry
 from aegis.services.interpret.semantic_parser import detect_hazard, extract_region
@@ -234,6 +235,7 @@ class Intent:
     guidance: str = ""
     # Only a reference to the immediately preceding warning list in this turn.
     warning_position: int | None = None
+    dependency: Dependency | None = None
     evidence_requested: bool = False
 
     def as_dict(self) -> dict[str, Any]:
@@ -498,12 +500,13 @@ class IntentClassifier:
             "",
             text,
         )
-        parts = [s.strip() for s in _CLAUSE.split(without_links) if s.strip()]
+        parts = [s.strip() for group in split_continuations(without_links) for s in _CLAUSE.split(group) if s.strip()]
         if len(parts) < 2:
             return []
         guarded = bool(re.fullmatch(r"(?:请|帮我)?(?:只读|仅查询|只看|只查询|只查|不执行)", parts[0]))
         if guarded:
             parts.pop(0)
+        parts[0] = re.sub(r"^(?:请)?先(?=查|看|列出|解释|对比)", "", parts[0])
         # A comma can separate a qualifier or report body from its subject.
         # Only split when the first clause already expresses a complete topic.
         if not guarded and not self._match(parts[0]) and not _READ_ONLY.search(parts[0]):
@@ -518,6 +521,8 @@ class IntentClassifier:
                 or re.search(r"^(?:先)?(?:别|勿|不)(?:查|看|显示|列出)", clause)
             ):
                 intent = Intent(action=None, note="已跳过这项操作。")
+            elif steps and (reference := continuation(clause)):
+                intent = Intent(action=None, dependency=reference, note="从上一步核对关联记录。")
             elif (
                 steps
                 and steps[-1][1].action in ("warning.list", "warning.pending")

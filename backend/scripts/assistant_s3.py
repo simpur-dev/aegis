@@ -80,7 +80,7 @@ async def verify_papers(client: httpx.AsyncClient, out: Path) -> None:
     (out / "paper-comparisons.json").write_text(json.dumps(changes, ensure_ascii=False, indent=2), encoding="utf8")
 
 
-async def browser(ctn, client, out, *, sourcepath, db):
+async def browser(ctn, client, out, *, sourcepath, db, dist, benchmark, scenarios, access_only, holdout):
     import uvicorn
 
     from scripts import assistant_s2_duty as check
@@ -106,6 +106,23 @@ async def browser(ctn, client, out, *, sourcepath, db):
     store = service.RunService(memory)
     store._next_reap = float("inf")
     service.reset_run_service(store)
+    if scenarios or access_only or holdout:
+        try:
+            if access_only:
+                warning = json.loads((out / "archive-drafts.json").read_text(encoding="utf8"))[0]["warning_id"]
+                await revocation(ctn, client, out, memory, db, warning)
+            else:
+                from scripts.assistant_s3_cases import evaluate
+
+                # The offline study guard requires a locally pinned tile before
+                # build_terrain. Keep the process-wide external network ban.
+                if holdout:
+                    os.environ["AEGIS_TERRAIN_ENABLED"] = "1"
+                await evaluate(ctn, client, out, memory, holdout)
+        finally:
+            service.reset_run_service()
+            memory.close()
+        return
     server = uvicorn.Server(
         uvicorn.Config(
             create_app(ctn.settings, container=ctn), host="127.0.0.1", port=57127, lifespan="off", access_log=False, log_level="error"
@@ -124,78 +141,158 @@ async def browser(ctn, client, out, *, sourcepath, db):
         proc = await asyncio.create_subprocess_exec(
             "node", "scripts/assistant-s3.mjs", cwd=ROOT / "frontend", env=env, stdin=asyncio.subprocess.PIPE
         )
+        sample = json.loads((out / "archive-drafts.json").read_text(encoding="utf8"))[0]
         payload = {
             "operator": check.ACTOR,
             "key": client.headers["X-Aegis-Operator-Key"],
             "out": str(out),
             "singles": SINGLES,
-            "warning": json.loads((out / "archive-drafts.json").read_text(encoding="utf8"))[0]["warning_id"],
+            "warning": sample["warning_id"],
+            "clean": next(row["batch_id"] for row in sample["batches"] if row["operation"] == "clean"),
+            "dist": str(dist) if dist else None,
+            "benchmark": benchmark,
         }
-        await proc.communicate(json.dumps(payload).encode())
-        assert proc.returncode == 0
-        # Use only newly issued temporary principals and the disposable duty_<tag> DB.
-        import threading
-
-        from aegis.services.assistant.actions import research
-
-        alpha = {"X-Aegis-Project": "alpha"}
-        beta = {"X-Aegis-Project": "beta"}
-
-        def rid(project):
-            return memory._conn.execute(
-                "SELECT run_id FROM runs JOIN research_ownership ON object_id=run_id "
-                "WHERE project_id=? AND status='completed' ORDER BY created_at DESC LIMIT 1",
-                (project,),
-            ).fetchone()[0]
-
-        pre = "/api/v1/hazards/runs/"
-        a, b = rid("alpha"), rid("beta")
-        assert (await client.get(pre + a + "/evidence", headers=alpha)).status_code == 200
-        assert (await client.get(pre + a + "/evidence", headers=beta)).status_code == 404
-        assert (await client.get(pre + b + "/report", headers=beta)).status_code == 200
-        async with ctn.bundle.durability.acquire() as conn:
-            assert (await conn.fetchval("SELECT current_database()")) == db
-            await conn.execute("UPDATE research_memberships SET can_export=true WHERE project_id='alpha' AND person_id=$1", check.ACTOR)
-        assert (await client.get(pre + a + "/export", headers=alpha)).status_code == 200
-        fn = research.compare_runs
-        started, release = threading.Event(), threading.Event()
-
-        def delayed(*args):
-            result = fn(*args)
-            started.set()
-            if not release.wait(6):
-                raise TimeoutError
-            return result
-
-        research.compare_runs = delayed
         try:
-            chat = asyncio.create_task(
-                client.post(
-                    "/api/v1/assistant/chat",
-                    headers=alpha,
-                    json={"message": "对比波密最近两次已完成的泥石流历史灾害分析研究任务", "progressive": True},
-                )
-            )
-            assert await asyncio.to_thread(started.wait, 6)
-            async with ctn.bundle.durability.acquire() as conn:
-                assert (await conn.fetchval("SELECT current_database()")) == db
-                await conn.execute("UPDATE research_memberships SET active=false WHERE project_id='alpha' AND person_id=$1", check.ACTOR)
-            release.set()
-            response = await chat
-            assert '"comparison"' not in response.text and '"research_runs"' not in response.text
+            await asyncio.wait_for(proc.communicate(json.dumps(payload).encode()), timeout=420 if benchmark else 180)
         finally:
-            research.compare_runs = fn
-            release.set()
-        for suffix in ("", "/report", "/evidence", "/export"):
-            assert (await client.get(pre + a + suffix, headers=alpha)).status_code == 403
-        assert (await client.get(pre + b + "/report", headers=beta)).status_code == 200
-        assert (await client.get("/api/v1/datasets/lineage", params={"warning_id": payload["warning"]})).status_code == 200
-        print("revocation during alpha read: blocked current result + status, evidence, export and report; beta and duty available")
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+        assert proc.returncode == 0
+        await revocation(ctn, client, out, memory, db, sample["warning_id"])
     finally:
         server.should_exit = True
         await task
         service.reset_run_service()
         memory.close()
+
+
+async def revocation(ctn, client, out, memory, db, warning):
+    # Use only newly issued temporary principals and the disposable duty_<tag> DB.
+    import threading
+
+    from aegis.services.assistant.actions import research
+    from scripts import assistant_s2_duty as check
+
+    alpha = {"X-Aegis-Project": "alpha"}
+    beta = {"X-Aegis-Project": "beta"}
+
+    def rid(project):
+        return memory._conn.execute(
+            "SELECT run_id FROM runs JOIN research_ownership ON object_id=run_id "
+            "WHERE project_id=? AND status='completed' ORDER BY created_at DESC LIMIT 1",
+            (project,),
+        ).fetchone()[0]
+
+    pre = "/api/v1/hazards/runs/"
+    a, b = rid("alpha"), rid("beta")
+    assert (await client.get(pre + a + "/evidence", headers=alpha)).status_code == 200
+    assert (await client.get(pre + a + "/evidence", headers=beta)).status_code == 404
+    assert (await client.get(pre + a + "/evidence")).status_code == 403
+    assert (await client.get("/api/v1/datasets/lineage", params={"warning_id": warning}, headers=alpha)).status_code == 403
+    assert (await client.get(pre + b + "/export", headers=beta)).status_code == 403
+    assert (await client.get(pre + b + "/report", headers=beta)).status_code == 200
+    async with ctn.bundle.durability.acquire() as conn:
+        assert (await conn.fetchval("SELECT current_database()")) == db
+        await conn.execute(
+            "UPDATE research_memberships SET can_start=true, can_export=true WHERE project_id IN ('alpha','beta') AND person_id=$1",
+            check.ACTOR,
+        )
+    assert (await client.get(pre + a + "/export", headers=alpha)).status_code == 200
+
+    async def pending(headers, question):
+        response = await client.post("/api/v1/assistant/chat", headers=headers, json={"message": question})
+        frames = [json.loads(s[5:]) for s in response.raise_for_status().text.splitlines() if s.startswith("data:")]
+        proposals = [f for f in frames if f["type"] == "proposal"]
+        assert len(proposals) == 1, [(f["type"], f.get("text")) for f in frames]
+        return "/api/v1/assistant/actions/" + proposals[0]["action_id"], frames[0]["session_id"]
+
+    old, session = await pending(alpha, "发起波密县泥石流历史研究")
+    other, _ = await pending(beta, "发起波密县雪崩历史研究")
+    drill = (
+        (await client.post("/api/v1/assistant/actions", json={"action": "drill.start", "params": {"scenario": "surge", "ticks": 1}}))
+        .raise_for_status()
+        .json()
+    )
+    duty = "/api/v1/assistant/actions/" + drill["action_id"]
+    for path, headers in [(old, alpha), (other, beta), (duty, {})]:
+        assert (await client.get(path, headers=headers)).raise_for_status().json()["status"] == "proposed"
+    assert (await client.get(old, headers=beta)).status_code in (403, 404)
+    count = memory._conn.execute("SELECT count(*) FROM runs").fetchone()[0]
+    fn = research.compare_runs
+    started, release = threading.Event(), threading.Event()
+
+    def delayed(*args):
+        result = fn(*args)
+        started.set()
+        if not release.wait(6):
+            raise TimeoutError
+        return result
+
+    research.compare_runs = delayed
+    try:
+        chat = asyncio.create_task(
+            client.post(
+                "/api/v1/assistant/chat",
+                headers=alpha,
+                json={"message": "对比波密最近两次已完成的泥石流历史灾害分析研究任务", "progressive": True},
+            )
+        )
+        assert await asyncio.to_thread(started.wait, 6)
+        async with ctn.bundle.durability.acquire() as conn:
+            assert (await conn.fetchval("SELECT current_database()")) == db
+            await conn.execute("UPDATE research_memberships SET active=false WHERE project_id='alpha' AND person_id=$1", check.ACTOR)
+        release.set()
+        response = await chat
+        assert '"comparison"' not in response.text and '"research_runs"' not in response.text
+    finally:
+        research.compare_runs = fn
+        release.set()
+    for suffix in ("", "/report", "/evidence", "/export"):
+        assert (await client.get(pre + a + suffix, headers=alpha)).status_code == 403
+    revoked = await client.post("/api/v1/assistant/chat", headers=alpha, json={"message": "继续", "session_id": session})
+    assert revoked.status_code == 403
+    assert (await client.post(old + "/confirm", headers=alpha, json={})).status_code == 403
+    for headers in (beta, {}):
+        attempt = await client.post(old + "/confirm", headers=headers, json={})
+        assert attempt.status_code in (403, 404) or attempt.json().get("status") == "rejected"
+        switched = await client.post(
+            "/api/v1/assistant/chat",
+            headers=headers,
+            json={"message": "查询最近的研究任务", "session_id": session, "progressive": True},
+        )
+        frames = [json.loads(s[5:]) for s in switched.raise_for_status().text.splitlines() if s.startswith("data:")]
+        assert frames[0]["session_id"] != session and frames[0]["context_reset"] and a not in switched.text
+    for path, headers in [(other, beta), (duty, {})]:
+        assert (await client.get(path, headers=headers)).raise_for_status().json()["status"] == "proposed"
+    assert memory._conn.execute("SELECT count(*) FROM runs").fetchone()[0] == count
+    assert (await client.get(pre + b + "/report", headers=beta)).status_code == 200
+    assert (await client.get("/api/v1/datasets/lineage", params={"warning_id": warning})).status_code == 200
+    print("revocation during alpha read: blocked current result + status, evidence, export and report; beta and duty available")
+    (out / "revocation.json").write_text(
+        json.dumps(
+            {
+                "blocked": [
+                    "project_to_duty_lineage",
+                    "duty_to_project_receipt",
+                    "cross_project_receipt",
+                    "read_only_export",
+                    "inflight",
+                    "session",
+                    "status",
+                    "evidence",
+                    "report",
+                    "export",
+                    "stale_confirm",
+                    "other_project_confirm",
+                    "duty_confirm",
+                ],
+                "available": ["beta_proposal", "duty_proposal", "beta_report", "duty_lineage"],
+                "new_runs_after_revoke": 0,
+            }
+        ),
+        encoding="utf8",
+    )
 
 
 if __name__ == "__main__":
@@ -205,9 +302,28 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--archive", type=Path, required=True)
+    parser.add_argument("--scenarios", action="store_true", help="Run the two isolated 20-case suites separately from the browser suite")
+    parser.add_argument("--holdout", action="store_true", help="Run the separate terrain and 2022 precipitation cohort")
+    parser.add_argument("--access-only", action="store_true")
+    parser.add_argument("--dist", type=Path, help="Local production build to preview")
+    parser.add_argument("--benchmark", action="store_true", help="Include S0-style timing in a production preview")
     args = parser.parse_args()
     if not __debug__ or args.out.exists():
         parser.error("Assertions must be enabled. Use a fresh output folder.")
     db = os.environ.get("S2_DUTY_DSN", "").rsplit("/", 1)[-1]
-    verify = partial(browser, sourcepath=args.archive.resolve(strict=True), db=db)
+    if args.benchmark and not args.dist:
+        parser.error("The timing comparison requires a production build")
+    dist = args.dist.resolve(strict=True) if args.dist else None
+    if dist and not (dist / "index.html").is_file():
+        parser.error("Invalid frontend build")
+    verify = partial(
+        browser,
+        sourcepath=args.archive.resolve(strict=True),
+        db=db,
+        dist=dist,
+        benchmark=args.benchmark,
+        scenarios=args.scenarios,
+        access_only=args.access_only,
+        holdout=args.holdout,
+    )
     asyncio.run(check.main(args.out.resolve(), s3=True, after_archives=verify))

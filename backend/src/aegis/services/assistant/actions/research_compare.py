@@ -80,7 +80,7 @@ def _snapshot(store: RunStore, run_id: str) -> dict:
     refs = recorded_sources(report)
     if not manifest or len(refs) != len(receipt["inputs"]):
         return _gap("原报告缺少可逐项核对的输入清单。")
-    for item, (agent, tool, source) in zip(receipt["inputs"], refs, strict=True):
+    for index, (item, (agent, tool, source)) in enumerate(zip(receipt["inputs"], refs, strict=True)):
         if (
             item.get("version") != manifest
             or not all(item.get(k) for k in ("dataset_id", "file", "batch_id", "agent", "step"))
@@ -111,6 +111,7 @@ def _snapshot(store: RunStore, run_id: str) -> dict:
                 "artifact_sha256": item["artifact_sha256"],
                 "steps": digest(item["steps"]),
                 "citation": citation,
+                "index": index,
             }
         )
     if len(batches) != 1:
@@ -140,7 +141,7 @@ def _snapshot(store: RunStore, run_id: str) -> dict:
         "quality": {key: cleaning.get(key) for key in ("total_input", "total_output", "duplicates_removed")},
         "version": version,
         "batches": sorted(batches),
-        "inputs": {k: sorted(v, key=digest) for k, v in inputs.items()},
+        "inputs": inputs,
         "outputs": outputs,
         "fields": fields,
         "statuses": report.get("agent_status") or {},
@@ -150,9 +151,17 @@ def _snapshot(store: RunStore, run_id: str) -> dict:
 
 
 def _input_diff(key: tuple, first: list, second: list) -> dict | None:
-    if first == second:
+    # Keep positions for navigation. Order alone is not a scientific difference.
+    def signatures(rows: list) -> list:
+        return sorted(digest({k: v for k, v in row.items() if k != "index"}) for row in rows)
+
+    if signatures(first) == signatures(second):
         return None
     row: dict = {"dataset_id": key[0], "file": PurePosixPath(key[1]).name, "agent": key[2], "step": key[3]}
+    row["positions"] = [
+        [{"index": item["index"], "fingerprint": (item["citation"] or {}).get("excerpt_sha256") or item["sha256"]} for item in group]
+        for group in (first, second)
+    ]
     if not first or not second:
         row.update(change="仅第一项" if first else "仅第二项", fields=["presence"])
         return row

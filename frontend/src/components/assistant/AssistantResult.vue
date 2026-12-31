@@ -171,9 +171,43 @@ function resultLine(action: string, row: Item): Line | undefined {
   return undefined
 }
 
+function receiptLine(row: Item): Line[] {
+  const batch = text(row.batch_id)
+  const version = text(row.version)
+  if (row.run_id) {
+    const run = text(row.run_id)
+    const fingerprint = text(row.fingerprint)
+    const input = text(row.input_index)
+    if (!/^run_[a-f0-9]{16}$/.test(run) || !/^register_[a-f0-9]{32}$/.test(batch) ||
+        !/^[a-f0-9]{64}$/.test(version) || !/^[a-f0-9]{64}$/.test(fingerprint) || !/^\d{1,6}$/.test(input)) return []
+    return [{
+      name: text(row.file), category: '第 ' + text(row.side) + ' 项',
+      detail: join(row.change, row.step, run),
+      link: { label: row.step === 'literature.retrieve' ? '定位引用' : '核对输入', path: '/data-processing', query: {
+        research_run: run, research_batch: batch, research_version: version,
+        research_input: input, research_fingerprint: fingerprint,
+      } },
+    }]
+  }
+  const steps = Array.isArray(row.steps) ? row.steps.filter(isItem) : []
+  const dataset = text(row.dataset_id)
+  if (row.operation === 'ingest' && version === 'runtime' && batch && ['drills', 'telemetry'].includes(dataset)) {
+    return [{ name: dataset === 'drills' ? '演练批次' : '遥测批次', detail: batch,
+      link: {label: '核对采集', path:'/data-processing', query: {view: 'live', batch}} }]
+  }
+  if (!steps.length || !/^[a-z0-9][a-z0-9_-]*$/i.test(dataset) || !/^[a-f0-9-]{36}$/.test(batch) || !version) return []
+  const operations: Record<string, string> = { clean: '清洗', import: '导入', replay: '回放', index: '索引' }
+  return [{
+    name: dataset + ' · ' + (operations[text(row.operation)] || '处理'),
+    category: steps.length + ' 步', detail: join(steps[0]?.tool, '批次 ' + batch.slice(0, 8)),
+    link: { label: '查看批次', path: '/data-processing', query: { dataset, panel: 'runs', run: batch, batch_version: version } },
+  }]
+}
+
 const lines = computed<Line[]>(() => {
   const f = frame.value
   if (!f) return []
+  if (f.action === 'evidence.inspect' && Array.isArray(f.receipts)) return f.receipts.filter(isItem).flatMap(receiptLine)
   if (f.action === 'station.list' && Array.isArray(f.references) && Array.isArray(f.items) && !f.items.length) {
     return f.references.filter(isItem).map(row => ({
       name: text(row.name_zh) || text(row.record_id), detail: join('历史代理点', row.region_code, row.record_id),

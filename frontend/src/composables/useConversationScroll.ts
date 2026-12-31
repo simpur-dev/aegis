@@ -21,13 +21,21 @@ export function useConversationScroll(state: ConversationScrollState) {
     const rows = el.querySelectorAll<HTMLElement>('.dialogue > .turn')
     return rows[rows.length - 1]
   }
+  function readingAnchor(turn: HTMLElement, host: HTMLElement) {
+    // A long question can consume an entire mobile viewport. Keep room for the
+    // first actual reply, even while later results are still streaming in.
+    const answer = turn.querySelector<HTMLElement>('.turn__assistant')
+    if (!answer || !compact.value || !answer.querySelector('.frame, .result, .proposal')) return turn
+    const questionHeight = answer.getBoundingClientRect().top - turn.getBoundingClientRect().top
+    return questionHeight + 140 > host.clientHeight ? answer : turn
+  }
   function updateScrollPosition(): void {
     const el = scrollHost.value
     if (!el || showShortcuts.value || dockPane.value || !frames.value.length) return
     savedScroll = el.scrollTop
     followsLatest.value = el.scrollHeight - el.scrollTop - el.clientHeight < 56
     const last = lastTurn(el)
-    anchoredAtStart = !!last && Math.abs(last.getBoundingClientRect().top - el.getBoundingClientRect().top - 12) < 8
+    anchoredAtStart = !!last && Math.abs(readingAnchor(last, el).getBoundingClientRect().top - el.getBoundingClientRect().top - 12) < 8
   }
   function revealRows(event: Event): void {
     const turn = (event.currentTarget as HTMLElement).closest('.turn')
@@ -71,7 +79,7 @@ export function useConversationScroll(state: ConversationScrollState) {
     if (!el || showShortcuts.value || dockPane.value) return
     const latest = lastTurn(el)
     if (!latest) return
-    const top = el.scrollTop + latest.getBoundingClientRect().top - el.getBoundingClientRect().top - 12
+    const top = el.scrollTop + readingAnchor(latest, el).getBoundingClientRect().top - el.getBoundingClientRect().top - 12
     el.scrollTop = Math.min(el.scrollHeight - el.clientHeight, Math.max(0, top))
     anchoredAtStart = true
   }

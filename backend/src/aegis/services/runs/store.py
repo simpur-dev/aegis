@@ -249,6 +249,8 @@ class RunStore:
             outcome = (
                 ", CASE WHEN status IN ('completed', 'partial') AND json_valid(result_json) "
                 "THEN json_extract(result_json, '$.final_report.assessment_outcome.label') END AS outcome"
+                ", CASE WHEN status='partial' AND json_valid(result_json) "
+                "THEN substr(json_extract(result_json, '$.final_report.study.summary'),1,140) END AS partial_summary"
             )
         if f.regions is not None:
             if not f.regions:

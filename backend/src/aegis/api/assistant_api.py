@@ -203,7 +203,7 @@ def build_router() -> APIRouter:
                 await stream.aclose()
 
         return StreamingResponse(
-            _keepalive(_gen(), stopping=lambda: ctn.stopping, request=request),
+            _keepalive(_ready_frames(_gen()), stopping=lambda: ctn.stopping, request=request),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"},
         )
@@ -310,6 +310,47 @@ def _http_error(exc: ActionError) -> HTTPException:
         status_code=ERROR_STATUS.get(exc.code, 400),
         detail={"code": exc.code, "message": exc.message, **exc.detail},
     )
+
+
+async def _ready_frames(source: AsyncIterator[str]) -> AsyncIterator[str]:
+    """Send adjacent SSE frames together, without waiting for a slower step.
+
+    Backpressure is bounded. The access middleware still validates every body
+    immediately before sending it, including results produced after revocation.
+    """
+    queue: asyncio.Queue[str | None] = asyncio.Queue(maxsize=8)
+
+    async def produce() -> None:
+        try:
+            async for frame in source:
+                await queue.put(frame)
+        except Exception:
+            await queue.put(None)
+            raise
+        else:
+            await queue.put(None)
+
+    task = asyncio.create_task(produce())
+    try:
+        while True:
+            frame = await queue.get()
+            if frame is None:
+                break
+            chunk = [frame]
+            while not queue.empty():
+                frame = queue.get_nowait()
+                if frame is None:
+                    break
+                chunk.append(frame)
+            yield "".join(chunk)
+            if frame is None:
+                break
+        await task
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        if close := getattr(source, "aclose", None):
+            await close()
 
 
 async def _keepalive(

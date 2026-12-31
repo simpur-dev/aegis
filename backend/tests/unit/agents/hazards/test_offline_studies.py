@@ -109,6 +109,35 @@ def evidence():
     }
 
 
+def test_missing_tile_named_but_never_counted_as_input():
+    data = evidence()
+    data["environment"]["offline"]["required_dem"] = "N29E098.hgt.gz"
+    result = analyze("terrain", "debris_flow", "芒康县", data)
+    assert result["status"] == "partial" and "N29E098.hgt.gz" in result["summary"]
+    assert all("N29E098" not in item["file"] for item in result["sources"])
+
+
+def test_partial_window_explains_its_true_extent():
+    data = evidence()
+    data["environment"]["offline"]["dem"] = {"tile": "N30E094", "sha256": "b" * 64}
+    data["terrain"] = {
+        "available": True,
+        "is_mock": False,
+        "elevation_statistics": {"elevation_m": {"min": 3000, "max": 3200, "relief_m": 200}},
+        "terrain_features": {},
+        "data_quality": {"valid_cells": 13},
+        "coverage": {
+            "clipped": True,
+            "coverage_ratio": 0.9589,
+            "requested_bbox": {"lat_min": 30.8, "lat_max": 31.01, "lon_min": 94.5, "lon_max": 94.8},
+        },
+    }
+    study = analyze("terrain", "landslide", "边坝县", data)
+    assert study["status"] == "partial" and "95.89%" in study["summary"] and "N31E094.hgt.gz" in study["summary"]
+    assert "N30E094.hgt.gz" in {s["file"] for s in study["sources"]}
+    assert "N31E094.hgt.gz" not in {s["file"] for s in study["sources"]}
+
+
 def test_audit_detects_changed_source_or_timestamp():
     data = evidence()
     study = analyze("history", "debris_flow", "波密县", data)

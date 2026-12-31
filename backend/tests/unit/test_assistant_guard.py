@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict
 
 from aegis.api.assistant_api import _keepalive
 from aegis.domain.operator import Operator, OperatorRole
+from aegis.services.access import Access, request_access
 from aegis.services.assistant.base import (
     Action,
     ActionContext,
@@ -147,12 +148,35 @@ async def test_连续失败三次后熔断期内不再尝试执行() -> None:
     with pytest.raises(ActionError) as caught:
         await executor.run(action, {}, ctx)
     assert caught.value.code == "E_ACTION_RATE_LIMITED"
+    assert "读动作不受影响" not in caught.value.message
+    assert "暂停该操作" in caught.value.message
     assert action.calls == 3, "熔断期内不能真的再去打那条坏腿"
     clock.advance(61)
     with pytest.raises(ActionError) as caught:
         await executor.run(action, {}, ctx)
     assert caught.value.code == "E_ACTION_EXECUTION_FAILED"
     assert action.calls == 4
+
+
+def test_circuit_is_bound_to_the_current_project_and_membership_revision():
+    action = _BulkRead()
+    actor = Operator(operator_id="op-a", display_name="甲", role=OperatorRole.DUTY)
+    ctx = ActionContext(session_id="a", operator=actor)
+    breaker = FailureBreaker(clock=FakeClock())
+
+    def scoped(project, revision="one"):
+        token = request_access.set(Access("op-a", "one-person", project, revision))
+        try:
+            return Executor._breaker_key(action, ctx)
+        finally:
+            request_access.reset(token)
+
+    for _ in range(3):
+        breaker.record_failure(scoped("alpha"))
+    assert breaker.remaining(scoped("alpha")) > 0
+    assert breaker.remaining(scoped("beta")) == 0
+    assert breaker.remaining(scoped("alpha", "two")) == 0
+    assert breaker.remaining(scoped(None)) == 0
 
 
 @pytest.mark.asyncio

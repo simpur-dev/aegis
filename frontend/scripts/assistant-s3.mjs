@@ -1,15 +1,31 @@
-import { createServer } from 'vite'
+import { createServer, preview } from 'vite'
 import { chromium } from '@playwright/test'
 import assert from 'node:assert/strict'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 const params = JSON.parse(readFileSync(0, 'utf8'))
 const api = 'http://127.0.0.1:57128'
-const vite = await createServer({
-  server: { host: '127.0.0.1', port: 57128, strictPort: true, open: false },
-  logLevel: 'error',
-})
-await vite.listen()
+const server = { host: '127.0.0.1', port: 57128, strictPort: true, open: false }
+// A closed Chromium page must also close Vite's upstream SSE connection.
+// Otherwise the verifier keeps the local API and temporary database alive.
+assert.equal(process.env.AEGIS_API_TARGET, 'http://127.0.0.1:57127')
+const proxy = {
+  '/api': {
+    target: process.env.AEGIS_API_TARGET,
+    changeOrigin: true,
+    configure(upstream) {
+      upstream.on('proxyRes', (stream, _request, response) => {
+        if (stream.complete) return
+        if (response.destroyed) stream.destroy()
+        else response.once('close', () => stream.destroy())
+      })
+    },
+  },
+}
+const vite = params.dist
+  ? await preview({ build: { outDir: params.dist }, preview: { ...server, proxy }, logLevel: 'error' })
+  : await createServer({ server, logLevel: 'error' })
+if (!params.dist) await vite.listen()
 let browser
 try {
   browser = await chromium.launch({ headless: true })
@@ -66,6 +82,18 @@ try {
       await page.locator('.archive-summary:visible').first().waitFor()
       await page.goBack()
       await page.locator('.duty-status:visible').last().waitFor()
+      await send('解释预警 ' + params.warning + '，查询对应处置链路，再查看第2个推演任务，打开清洗批次')
+      const batchLink = page.locator('[data-action="evidence.inspect"] a[href*="batch_version"]').last()
+      await batchLink.waitFor()
+      const originalBatch = new URL(await batchLink.evaluate((a) => a.href)).searchParams
+      assert.equal(originalBatch.get('run'), params.clean)
+      await batchLink.scrollIntoViewIfNeeded()
+      await shot('linked-duty')
+      await batchLink.click()
+      await page.locator('.run-inspector .step-rail:visible').waitFor()
+      assert.ok((await page.locator('.run-inspector').innerText()).includes(params.clean.slice(0, 8)))
+      await page.goBack()
+      await batchLink.waitFor()
       async function followResearch(turn, first) {
         const handoff = turn.getByTestId('project-read')
         await handoff.locator('summary').click()
@@ -153,12 +181,34 @@ try {
       }
       await vis('access-project').selectOption('paper')
       await page.waitForTimeout(300)
-      await send('对比波密最近两次泥石流历史研究')
+      await send(
+        '查询波密县历史泥石流研究任务，选择最近两次已完成的同类研究，比较使用的数据集和文献，解释结果差异，再打开存在差异的数据处理记录。',
+      )
       await vis('run-comparison').waitFor()
       const changes = vis('run-comparison').locator('details').filter({ hasText: '输入差异' })
       if (!(await changes.evaluate((node) => node.open))) await changes.locator('summary').click()
       await changes.scrollIntoViewIfNeeded()
       await shot('citations')
+      const direct = page.locator('[data-action="evidence.inspect"] a[href*="research_input"]')
+      assert.equal(await direct.count(), 2)
+      await direct.first().scrollIntoViewIfNeeded()
+      await shot('linked-study')
+      for (const [i, num] of [25, 14].entries()) {
+        await direct.nth(i).click()
+        const selected = page.locator('.evidence__selected[open]')
+        await selected.waitFor()
+        assert.match(await selected.innerText(), new RegExp('第 ' + num + ' 页'))
+        assert.ok(
+          await selected.locator('p strong').evaluate((el) => {
+            const box = el.getBoundingClientRect()
+            return el.contains(document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2))
+          }),
+          'selected citation hidden',
+        )
+        if (i === 0) await shot('selected-input')
+        await page.goBack()
+        await direct.first().waitFor()
+      }
       assert.match(await changes.innerText(), /引用段落不同/)
       assert.match(await changes.innerText(), /14/)
       assert.match(await changes.innerText(), /25/)
@@ -207,7 +257,15 @@ try {
       await page.close()
     }
   }
+  if (params.benchmark) {
+    const { benchmark } = await import('./assistant-s3-timing.mjs')
+    await benchmark(browser, api, params)
+  }
 } finally {
   await browser?.close()
+  if (params.dist) vite.httpServer.closeAllConnections()
   await vite.close()
 }
+// This process only owns a local preview. All evidence is written synchronously.
+// Do not keep the parent waiting for unrelated open proxy keep-alives.
+if (params.dist) process.exit(process.exitCode ?? 0)
