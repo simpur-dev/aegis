@@ -20,8 +20,10 @@ from typing import Any
 from aegis.config import Settings, get_settings
 from aegis.domain.enums import HAZARD_CN
 from aegis.domain.operator import Operator, OperatorRole, role_at_least
+from aegis.integrations.rain_evidence import RainWindow
 from aegis.observability.tracer import Tracer
 from aegis.services.access import current_access, visible_action
+from aegis.services.assistant import operational_verification as operational
 from aegis.services.assistant import verification
 from aegis.services.assistant.audit import AuditTrail
 from aegis.services.assistant.base import Action, ActionContext, ActionError, ResolvedTargets
@@ -273,9 +275,15 @@ class AssistantService:
         try:
             yield meta
             goal = None
+            operation = None
             if progressive and getattr(self._settings, "assistant_research_verification_enabled", False):
                 goal = verification.parse_goal(body, region_code)
-            if goal and (not handoff or (access and access.project_id and goal.handoff() == body)):
+            if progressive and not handoff and getattr(self._settings, "assistant_duty_verification_enabled", False):
+                operation = operational.parse_request(body, region_code, self._settings)
+            if operation:
+                session.clear_subject()
+                response = self._verify_operation(session, operation, operator=operator, identity_kind=identity_kind)
+            elif goal and (not handoff or (access and access.project_id and goal.handoff() == body)):
                 session.clear_subject()
                 response = self._verify_research(session, goal, operator=operator, identity_kind=identity_kind)
             elif handoff:
@@ -472,6 +480,129 @@ class AssistantService:
             )
         )
 
+    async def _verify_operation(
+        self, session: AssistantSession, request: operational.Request, *, operator: Operator | None, identity_kind: str
+    ) -> AsyncGenerator[AssistantEvent, None]:
+        """Read only server-bound candidates. Intermediate results stay private until revalidated."""
+        access = current_access()
+        plan = operational.OperationalPlan(request, access.scope_id if access else "")
+        turn = secrets.token_hex(8)
+        denied = verification.stop("denied", "请先切换到有权限的值班身份，再重新查证。", "denied")
+
+        def audit(choice: verification.Decision) -> None:
+            verification.record(choice, mode="duty", turn=turn, step=plan.step, attempts=plan.attempts, started=plan.started)
+
+        def finish(choice: verification.Decision) -> AssistantEvent:
+            audit(choice)
+            return AssistantEvent(
+                "answer",
+                {
+                    "text": choice.text,
+                    "verification": choice.public(),
+                    "requested_steps": 1,
+                    "completed_steps": int(choice.state == "verified"),
+                },
+            )
+
+        async def allowed() -> bool:
+            return bool(
+                access and not access.project_id and access is current_access() and access.allows(request.action) and await access.valid()
+            )
+
+        if request.clarify:
+            yield finish(verification.stop("scope", request.clarify, "clarify"))
+            return
+        if not await allowed():
+            yield finish(denied)
+            return
+        assert access
+        while True:
+            step = plan.take(access.scope_id)
+            intent = Intent(action=step.action, args=step.args)
+            clause = "核查未结任务" if step.action == "warning.explain" and plan.step > 1 else "只读查证来源"
+            remaining = 28 - (time.monotonic() - plan.started)
+            try:
+                async with (
+                    asyncio.timeout(remaining),
+                    contextlib.aclosing(
+                        self._read_steps(
+                            session,
+                            [(clause, intent)],
+                            operator=operator,
+                            identity_kind=identity_kind,
+                            region_code=None,
+                            progressive=False,
+                            verification_plan=plan,
+                        )
+                    ) as stream,
+                ):
+                    frames = [f async for f in stream]
+            except TimeoutError:
+                yield finish(verification.stop("timeout", "本轮查证已超时，未核实的项目保持未知。"))
+                return
+            if not await allowed():
+                yield finish(denied)
+                return
+            result = next((f.data for f in frames if f.type == "result"), None)
+            if result is None:
+                if any(f.data.get("read_error") == "timeout" for f in frames):
+                    yield finish(verification.stop("timeout", "读取超时或连接异常，已重试一次，结果未知。"))
+                elif any(f.data.get("code") == "E_RAIN_MISMATCH" for f in frames):
+                    yield finish(verification.stop("mismatch", "降水记录、格点或处理版本未通过核验。"))
+                else:
+                    yield finish(verification.stop("unavailable", "台账读取失败，暂时无法给出查证结论。"))
+                return
+            choice = plan.resolve(access.scope_id, result)
+            result.pop("rain_refs", None)
+            if choice.state == "reading":
+                audit(choice)
+                if choice.choice == "rain_chain":
+                    yield AssistantEvent(
+                        "result", {**result, "brief": choice.text, "step_status": "completed", "step_index": 1, "step_count": 3}
+                    )
+                    if not await allowed():
+                        yield finish(denied)
+                        return
+                    yield AssistantEvent("status", {"text": "已定位原始降水记录，正在核对感知智能体回执。"})
+                    continue
+                yield AssistantEvent(
+                    "status", {"text": "已锁定事件，正在核对处置链。" if choice.choice == "chain" else "正在核对同一预警下的未结任务。"}
+                )
+                continue
+            if choice.state == "verified" or choice.reason in {"gap", "missing", "no_replay"}:
+                position = 2 if choice.reason == "rain_chain" else 1
+                count = position + int(bool(choice.receipts))
+                marker = {
+                    "step_index": position,
+                    "step_count": count,
+                    "step_status": "completed" if choice.state == "verified" else "incomplete",
+                }
+                if position > 1:
+                    marker["depends_on"] = position - 1
+                yield AssistantEvent("intent", {**intent.as_dict(), **marker, "requires_confirmation": False})
+                if not await allowed():
+                    yield finish(denied)
+                    return
+                yield AssistantEvent("result", {**result, **marker, "brief": choice.text, "verification": choice.public()})
+                if choice.receipts:
+                    if not await allowed():
+                        yield finish(denied)
+                        return
+                    yield AssistantEvent(
+                        "result",
+                        {
+                            "action": "evidence.inspect",
+                            "receipts": list(choice.receipts),
+                            "summary": f"已核对 {len(choice.receipts)} 个原批次。",
+                            "step_index": count,
+                            "step_count": count,
+                            "depends_on": position,
+                            "step_status": "completed",
+                        },
+                    )
+            yield finish(choice if await allowed() else denied)
+            return
+
     async def _verify_research(
         self, session: AssistantSession, goal: verification.Goal, *, operator: Operator | None, identity_kind: str
     ) -> AsyncGenerator[AssistantEvent, None]:
@@ -603,7 +734,7 @@ class AssistantService:
         identity_kind: str,
         region_code: str | None,
         progressive: bool,
-        verification_plan: verification.Verification | None = None,
+        verification_plan: verification.Verification | operational.OperationalPlan | None = None,
     ) -> AsyncGenerator[AssistantEvent, None]:
         """Bounded fan-out, one parent per dependent step. No write or model fallback."""
         total = len(steps)
@@ -667,8 +798,15 @@ class AssistantService:
             for attempt in range(2):
                 access = current_access()
                 if verification_plan:
-                    if not access or access.scope_id != verification_plan.scope_id or not await access.valid():
+                    if (
+                        not access
+                        or access.scope_id != verification_plan.scope_id
+                        or not access.allows(intent.action or "")
+                        or not await access.valid()
+                    ):
                         return blocked("访问资格已变化，请重新选择身份。")
+                    if verification_plan.attempts >= 6:
+                        return blocked("查证已达到读取上限。")
                     verification_plan.attempts += 1
                 if attempt and access and not await access.valid():
                     return index, [], "访问资格已变化，请重新选择身份。", False
@@ -690,7 +828,11 @@ class AssistantService:
                                 idempotency_key=None,
                                 identity_kind=identity_kind,
                                 parallel_read=True,
-                                verify_research=verification_plan is not None,
+                                verify_research=isinstance(verification_plan, verification.Verification),
+                                rain_window=verification_plan.request.window
+                                if isinstance(verification_plan, operational.OperationalPlan) and intent.action == "station.list"
+                                else None,
+                                rain_usage=isinstance(verification_plan, operational.OperationalPlan) and verification_plan.request.usage,
                             )
                         ) as stream,
                     ):
@@ -1154,6 +1296,8 @@ class AssistantService:
         identity_kind: str,
         parallel_read: bool = False,
         verify_research: bool = False,
+        rain_window: RainWindow | None = None,
+        rain_usage: bool = False,
     ) -> AsyncGenerator[AssistantEvent, None]:
         if intent.rejected:
             self._reject(session, action=intent.rejected, reason="建议的动作不在注册表内")
@@ -1226,6 +1370,8 @@ class AssistantService:
             approved=False,
             idempotency_key=idempotency_key,
             verify_research=verify_research,
+            rain_window=rain_window,
+            rain_usage=rain_usage,
         )
         read_started = time.monotonic()
         verb = "准备" if action.spec.writes else "正在处理"

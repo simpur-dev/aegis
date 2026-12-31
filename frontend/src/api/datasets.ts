@@ -108,6 +108,19 @@ export interface LineageReport {
   }[]
   batches?: {dataset_id: string; version: string; operation: Operation | 'ingest'; batch_id: string}[]
 }
+export interface RainEvidence {
+  dataset_id: string
+  version: string
+  batch_id: string
+  fingerprint: string
+  aggregation: '24h' | '1h'
+  value: number | null
+  valid: number
+  missing: number
+  absent: number
+  samples: { record_id: string; ordinal: number; file: string; quality: 'ok' | 'missing'; value: number | null;
+    latitude?: number; longitude?: number }[]
+}
 export interface Batch {
   id: string
   operation: Operation
@@ -189,6 +202,8 @@ export interface Usage {
 
 const datasetPath = (id: string) => '/' + encodeURIComponent(id)
 export const datasetApi = {
+  rain: async (id: string, version: string, params: Record<string, string>, signal: AbortSignal) =>
+    (await http.get<RainEvidence>(datasetPath(id) + '/versions/' + encodeURIComponent(version) + '/rain', { params, signal })).data,
   catalog: async (signal?: AbortSignal) => (await http.get<Catalog>('', { signal })).data,
   lineage: async (params: { trace_id?: string; warning_id?: string; task_id?: string }, signal?: AbortSignal) =>
     (await http.get<LineageReport>('/lineage', { params: { ...params, limit: 50 }, signal })).data,

@@ -99,6 +99,17 @@ def _station_names(path: Path, mtime: int) -> tuple[tuple[str, str], ...]:
     return tuple(pairs)
 
 
+def ledger_label(code: str, settings: Settings) -> str:
+    from aegis.services.map_weather import _hourly_paths
+
+    path, _ = _hourly_paths(settings)
+    try:
+        places = {place for place, region in _station_names(path, path.stat().st_mtime_ns) if region == code}
+    except (OSError, csv.Error, UnicodeError):
+        return code
+    return places.pop() if len(places) == 1 else code
+
+
 def ledger_region(text: str, explicit: str | None, default: str | None, settings: Settings | None) -> str | None:
     """编码与地名都严格按本地台账解释，不能将外部地理区划编码套入平台。"""
     from aegis.config import get_settings

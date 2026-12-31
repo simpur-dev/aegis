@@ -197,16 +197,42 @@ function receiptLine(row: Item): Line[] {
   }
   if (!steps.length || !/^[a-z0-9][a-z0-9_-]*$/i.test(dataset) || !/^[a-f0-9-]{36}$/.test(batch) || !version) return []
   const operations: Record<string, string> = { clean: '清洗', import: '导入', replay: '回放', index: '索引' }
+  const source = dataset === 'nasa-glc' && row.operation === 'clean' && /^wrn_[a-f0-9]{6,24}$/.test(text(row.origin_warning))
+    ? { origin_warning: text(row.origin_warning), step: 'transform' } : undefined
   return [{
     name: dataset + ' · ' + (operations[text(row.operation)] || '处理'),
-    category: steps.length + ' 步', detail: join(steps[0]?.tool, '批次 ' + batch.slice(0, 8)),
-    link: { label: '查看批次', path: '/data-processing', query: { dataset, panel: 'runs', run: batch, batch_version: version } },
+    category: steps.length + ' 步', detail: join((source ? steps.find(s => s.id === 'transform') : steps[0])?.tool, '批次 ' + batch.slice(0, 8)),
+    link: { label: source ? '核对演练原件' : '查看批次', path: '/data-processing', query: { dataset, panel: 'runs', run: batch, batch_version: version, ...source } },
+  }]
+}
+
+function rainLine(rain: Item): Line[] {
+  const dataset = text(rain.dataset_id)
+  const pin = text(rain.fingerprint)
+  const version = text(rain.version)
+  const run = text(rain.batch_id)
+  const w = rain.window
+  if (!isItem(w) || w.dataset !== dataset || !['precip-hourly', 'precip-grid', 'precip-daily'].includes(dataset) ||
+    !/^[a-f0-9]{64}$/.test(pin) || !/^[a-f0-9]{20,24}$/.test(version) || !/^[a-f0-9-]{36}$/.test(run)) return []
+  const query: Record<string, string> = {
+    dataset, panel: 'runs', run, step: 'quality', batch_version: version, rain_pin: pin,
+    rain_end: text(w.end), rain_count: text(w.count), rain_region: text(w.region),
+  }
+  if (dataset === 'precip-grid') Object.assign(query, { rain_row: text(w.row), rain_column: text(w.column) })
+  const samples = list(rain.samples)
+  return [{
+    name: dataset === 'precip-grid' ? '吉隆格点日降水' : dataset === 'precip-hourly' ? '县域小时降水' : '县域日降水',
+    detail: join(text(samples[0]?.file).split('/').at(-1), '批次 ' + run.slice(0, 8)),
+    category: rain.state === 'ok' ? text(rain.value) + ' mm' : rain.state === 'missing' ? '有缺测' : '时段不全',
+    tone: rain.state === 'ok' ? 'blue' : 'warning',
+    link: { label: '核对原始读数', path: '/data-processing', query },
   }]
 }
 
 const lines = computed<Line[]>(() => {
   const f = frame.value
   if (!f) return []
+  if (f.action === 'station.list' && isItem(f.rain)) return rainLine(f.rain)
   if (f.action === 'evidence.inspect' && Array.isArray(f.receipts)) return f.receipts.filter(isItem).flatMap(receiptLine)
   if (f.action === 'station.list' && Array.isArray(f.references) && Array.isArray(f.items) && !f.items.length) {
     return f.references.filter(isItem).map(row => ({

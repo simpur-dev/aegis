@@ -1342,7 +1342,7 @@ def _build_assistant_registry(
         ChainExplain(store, container.datasets),
         TaskList(store.tasks, store),
         TaskGet(store.tasks, store, container.datasets),
-        StationList(store, container.datasets.station_references, container.datasets.station_directory),
+        StationList(store, container.datasets.station_references, container.datasets.station_directory, container.datasets.rain_window),
         AgentList(registry, gateway),
         ResearchQuery(lambda code: resolve_duty_region(settings, code)),
         ResearchStart(

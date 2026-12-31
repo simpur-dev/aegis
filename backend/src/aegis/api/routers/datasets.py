@@ -15,6 +15,7 @@ from aegis.container import PlatformContainer
 from aegis.domain.operator import OperatorRole, role_at_least
 from aegis.integrations.dataset_catalog import Asset, CleanSelection, DatasetError, ToolRun
 from aegis.integrations.dataset_workbench import JobConflict, WorkbenchUnavailable
+from aegis.integrations.rain_evidence import EvidenceMismatch, RainWindow
 from aegis.services.access import current_access
 from aegis.services.case_scene import VERSION_PATTERN, read_scene
 
@@ -150,6 +151,34 @@ def build_router() -> APIRouter:
                 "file_reason": snapshot.reason,
             }
         return {"dataset": asset.describe(), **history}
+
+    @router.get("/{dataset_id}/versions/{version}/rain")
+    async def rain_receipt(
+        dataset_id: Literal["precip-daily", "precip-hourly", "precip-grid"],
+        version: Version,
+        batch: UUID,
+        region: str,
+        end: datetime,
+        count: int,
+        fingerprint: Annotated[str, Query(pattern=r"^[a-f0-9]{64}$")],
+        ctn: Container,
+        row: int | None = None,
+        column: int | None = None,
+    ):
+        _asset(ctn, dataset_id, protected=True)
+        try:
+            window = RainWindow(dataset=dataset_id, region=region, end=end, count=count, row=row, column=column)
+        except (ValueError, OverflowError) as exc:
+            raise HTTPException(422, "降水区划、格网或时间窗无效") from exc
+        try:
+            result = await ctn.datasets.rain_window(window, version=version, batch=batch)
+        except WorkbenchUnavailable as exc:
+            raise HTTPException(503, "降水台账暂不可查") from exc
+        except EvidenceMismatch as exc:
+            raise HTTPException(409, "无法核对原始降水批次") from exc
+        if result["fingerprint"] != fingerprint:
+            raise HTTPException(409, "降水样本或处理回执已变化，请重新查证")
+        return result
 
     @router.get("/{dataset_id}/jobs/{job_id}")
     async def job(dataset_id: str, job_id: UUID, ctn: Container):

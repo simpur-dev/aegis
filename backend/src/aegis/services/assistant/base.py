@@ -14,11 +14,14 @@ import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
 
 from pydantic import BaseModel
 
 from aegis.domain.operator import Operator, OperatorRole, role_at_least
+
+if TYPE_CHECKING:
+    from aegis.integrations.rain_evidence import RainWindow
 
 
 class ActionDomain(StrEnum):
@@ -123,6 +126,8 @@ class ActionContext:
     now: float = field(default_factory=time.monotonic)
     input_version: str = ""
     verify_research: bool = False
+    rain_window: RainWindow | None = None
+    rain_usage: bool = False
 
 
 class ActionError(RuntimeError):

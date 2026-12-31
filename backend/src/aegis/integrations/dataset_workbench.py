@@ -32,6 +32,7 @@ from aegis.integrations.dataset_catalog import (
     selected_originals,
 )
 from aegis.integrations.dataset_lineage import assemble, read_lineage
+from aegis.integrations.rain_evidence import RainWindow, read_window
 from aegis.integrations.receipt_queue import ReceiptQueue
 from aegis.retrieval.docs import KnowledgeDoc
 from aegis.retrieval.port import IndexedRow, IndexFilter
@@ -750,6 +751,25 @@ class DatasetWorkbench:
                 trace,
             )
         return {"items": [dict(row) for row in rows[:limit]], "next_before": rows[limit - 1]["id"] if len(rows) > limit else None}
+
+    async def rain_window(self, window: RainWindow, *, version: str | None = None, batch: UUID | None = None, usage: bool = False) -> dict:
+        async with self._require_pool() as conn, conn.transaction(isolation="repeatable_read", readonly=True):
+            rain = await read_window(conn, window, version=version, batch=batch)
+            if usage and rain["state"] == "ok" and window.count == 1 and window.dataset != "precip-grid":
+                # Only a unique, successful, record-level receipt can nominate a follow-up read.
+                rows = await conn.fetch(
+                    """SELECT DISTINCT trace_id,evidence->>'event_id' AS event_id FROM dataset_consumption
+                       WHERE dataset_id=$1 AND version=$2 AND stage='perceive' AND outcome='answered'
+                         AND evidence->'record_ids'=jsonb_build_array($3::text)
+                         AND evidence#>>'{input,0,source}'='replay:' || $1
+                         AND evidence#>'{input,0,value}'=to_jsonb($4::float8) LIMIT 2""",
+                    window.dataset,
+                    rain["version"],
+                    rain["samples"][0]["record_id"],
+                    rain["value"],
+                )
+                return {**rain, "refs": [dict(row) for row in rows]}
+            return rain
 
     async def station_directory(self, *, region: str | None, limit: int) -> tuple[list[dict], list[dict]] | None:
         if not self.ready or not hasattr(self._store, "station_directory"):

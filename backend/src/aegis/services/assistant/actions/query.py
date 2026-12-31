@@ -17,6 +17,7 @@ from aegis.domain.messages import WarningRecord, utc_now
 from aegis.domain.operator import OperatorRole
 from aegis.domain.overview_source import OverviewSource, chain_source
 from aegis.domain.task import OPEN_TASK_STATUSES
+from aegis.integrations.rain_evidence import EvidenceMismatch
 from aegis.services.assistant.base import (
     Action,
     ActionContext,
@@ -956,13 +957,23 @@ class StationList(Action):
         stations: Any,
         references: Callable[..., Awaitable[list[dict[str, Any]]]] | None = None,
         directory: Callable[..., Awaitable[tuple[list[dict], list[dict]] | None]] | None = None,
+        rain_reader: Callable[..., Awaitable[dict]] | None = None,
     ) -> None:
         self._stations = stations
         self._references = references
         self._directory = directory
+        self._rain_reader = rain_reader
 
     async def execute(self, targets: ResolvedTargets, params: BaseModel, ctx: ActionContext) -> ActionResult:
         assert isinstance(params, StationListParams)
+        if window := ctx.rain_window:
+            if not self._rain_reader or params.region_code != window.region:
+                raise ActionError("E_RAIN_UNAVAILABLE", "无法核实该区划的降水档案。")
+            try:
+                rain = await self._rain_reader(window, usage=ctx.rain_usage)
+            except EvidenceMismatch as exc:
+                raise ActionError("E_RAIN_MISMATCH", "降水记录、时间或批次不匹配。") from exc
+            return ActionResult(data={"rain": rain, "rain_refs": rain.pop("refs", [])}, summary="已读取县域历史降水档案。")
         combined = await self._directory(region=params.region_code, limit=params.limit) if self._directory else None
         if combined is not None:
             rows, references = combined

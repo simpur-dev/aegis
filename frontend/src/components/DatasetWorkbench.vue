@@ -11,7 +11,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 
 import {
-  datasetApi, datasetError, type Asset, type Batch, type Catalog, type Detail,
+  datasetApi, datasetError, type Asset, type Batch, type Catalog, type Detail, type RainEvidence,
   type LineageReport, type Operation, type ToolName, type ToolParameters, type ToolResult, type Usage,
 } from '@/api/datasets'
 import { lookupOperatorSeat, operatorSeat, setOperatorSeat } from '@/api/operatorSeat'
@@ -107,6 +107,15 @@ const cleanYears = computed(() => current.value?.kind === 'grid' || current.valu
 const jobId = computed(() => typeof route.query.run === 'string' ? route.query.run : '')
 type DrillSource = NonNullable<LineageReport['links']>[number]['drill_source']
 const pinnedSource = ref<DrillSource>()
+const rainEvidence = ref<RainEvidence>()
+const selectedSample = ref<HTMLElement | null>(null)
+// Scroll only on a newly mounted evidence target. Polls must leave the operator's position alone.
+watch(selectedSample, el => {
+  el?.scrollIntoView?.({ behavior: 'instant', block: 'center' })
+}, { flush: 'post' })
+const rainKeys = ['rain_pin', 'rain_end', 'rain_count', 'rain_region', 'rain_row', 'rain_column'] as const
+const rainKey = computed(() => JSON.stringify(rainKeys.map(k => [k in route.query, route.query[k]])))
+const hasRain = computed(() => rainKeys.some(k => k in route.query))
 const drillOrigin = computed(() => route.query.origin_warning)
 const linkedVersion = computed(() => route.query.batch_version)
 const requestedStep = computed(() => typeof route.query.step === 'string' ? route.query.step : '')
@@ -209,7 +218,8 @@ let polling = false
 
 function target(dataset: string, panel?: string, run?: string, focus?: string, traceId?: string) {
   const pinned = run && run === jobId.value && dataset === activeId.value ? linkedVersion.value : undefined
-  return { query: { dataset, panel, run, step: focus, trace: traceId, batch_version: pinned, origin_warning: pinned ? drillOrigin.value : undefined } }
+  const rain = pinned && hasRain.value ? Object.fromEntries(rainKeys.map(k => [k, route.query[k]])) : {}
+  return { query: { dataset, panel, run, step: focus, trace: traceId, batch_version: pinned, origin_warning: pinned ? drillOrigin.value : undefined, ...rain } }
 }
 
 function select(asset: Asset): void {
@@ -335,6 +345,24 @@ async function refreshJob(): Promise<void> {
       error.value = '原批次编号或版本与处理回执不一致，请返回来源核对。'
       return
     }
+    if (hasRain.value) {
+      const q = route.query
+      const params: Record<string, string> = { batch: jobId.value }
+      const version = linkedVersion.value
+      if (typeof version !== 'string' || drillOrigin.value !== undefined || !['precip-hourly', 'precip-grid', 'precip-daily'].includes(activeId.value))
+        throw new Error('无法核对所选降水批次。')
+      for (const key of rainKeys) {
+        const value = q[key]
+        if (value === undefined && ['rain_row', 'rain_column'].includes(key)) continue
+        if (typeof value !== 'string' || !value) throw new Error('原始降水定位条件缺失。')
+        params[key === 'rain_pin' ? 'fingerprint' : key.slice(5)] = value
+      }
+      const data = await datasetApi.rain(activeId.value, version, params, request.signal)
+      if (request.signal.aborted) return
+      if (data.fingerprint !== params.fingerprint || data.batch_id !== result.id || data.version !== version || data.dataset_id !== activeId.value)
+        throw new Error('所选降水与原始批次不匹配。')
+      rainEvidence.value = data
+    }
     if (drillOrigin.value !== undefined) {
       const warning = drillOrigin.value
       const linked = typeof warning === 'string' && warning && activeId.value === 'nasa-glc'
@@ -354,9 +382,10 @@ async function refreshJob(): Promise<void> {
     batch.value = result
   } catch (cause) {
     if (!request.signal.aborted) {
-      if (drillOrigin.value !== undefined) {
+      if (drillOrigin.value !== undefined || hasRain.value) {
         batch.value = undefined
         pinnedSource.value = undefined
+        rainEvidence.value = undefined
       }
       error.value = datasetError(cause, '暂时无法读取步骤回执。')
     }
@@ -552,7 +581,8 @@ watch([activeId, () => current.value?.version], () => {
   toolError.value = ''
   toolForm.value = { tool: tools.value[0], source: '', dateFrom: '', dateTo: '', region: '', missing: 'keep', deduplicate: true }
 }, { immediate: true })
-watch([activeId, jobId, linkedVersion, drillOrigin], () => {
+watch([activeId, jobId, linkedVersion, drillOrigin, rainKey], () => {
+  rainEvidence.value = undefined
   pinnedSource.value = undefined
   batch.value = undefined
   void refreshJob()
@@ -981,6 +1011,19 @@ onBeforeUnmount(() => {
                   <div v-if="batch.status === 'failed' && current.operations.includes(batch.operation)" class="actions">
                     <a-button size="small" @click="chooseAction(batch.operation, batch)">重新提交</a-button>
                   </div>
+                  <section v-if="rainEvidence" ref="selectedSample" class="archive-summary event-sample" aria-label="所选降水原始读数">
+                    <strong>{{ rainEvidence.aggregation === '1h' ? '小时累计 · UTC' : '日累计 · 北京时间 20 时截止' }}
+                      · {{ rainEvidence.value === null ? '无法完整累计' : rainEvidence.value + ' mm' }}</strong>
+                    <p>有效 {{ rainEvidence.valid }} 条 · 缺测 {{ rainEvidence.missing }} 条 · 无记录 {{ rainEvidence.absent }} 个时段</p>
+                    <div class="rain-samples">
+                      <article v-for="sample in rainEvidence.samples" :key="sample.record_id">
+                        <span>{{ sample.record_id }}<template v-if="sample.latitude != null"> · {{ sample.latitude }}°N {{ sample.longitude }}°E</template></span>
+                        <b>{{ sample.value === null ? '缺测' : sample.value + ' mm' }}</b>
+                        <small>{{ sample.file }} · 第 {{ sample.ordinal }} 条</small>
+                      </article>
+                    </div>
+                    <p>下方是整批处理回执，输入输出样本可能来自其他时段。</p>
+                  </section>
                   <div v-if="batch.steps?.length" v-glide class="step-rail" aria-label="处理步骤">
                     <RouterLink v-for="item in batch.steps" :key="item.id" :to="target(current.id, 'runs', batch.id, item.id)"
                       :aria-current="item.id === step?.id ? 'step' : undefined">
@@ -1004,7 +1047,7 @@ onBeforeUnmount(() => {
                         <code>{{ match.grid_point.join(', ') }}</code>
                       </div>
                     </div>
-                    <section v-if="pinnedSource" class="archive-summary event-sample" aria-label="所选演练原件">
+                    <section v-if="pinnedSource" ref="selectedSample" class="archive-summary event-sample" aria-label="所选演练原件">
                       <strong>{{ pinnedSource.record_id }} · {{ pinnedSource.event_date }} · {{ pinnedSource.hazard_type === 'landslide' ? '滑坡' : '泥石流' }}</strong>
                       <p>原始 CSV 第 {{ pinnedSource.csv_record }} 条 · 质检通过</p>
                       <p>{{ pinnedSource.file }}</p>
@@ -1225,6 +1268,10 @@ small, .asset-arrow, .meta, .empty { color: var(--aeg-color-text-secondary); }
 .drill-origin p, .event-sample p { margin: 0; }
 .event-sample { font-size: 13px; line-height: 1.55; }
 .event-sample a { color: var(--aeg-color-overview-accent); }
+.rain-samples { max-height: 15rem; overflow: auto; overscroll-behavior: contain; }
+.rain-samples article { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 3px 10px; padding: 8px 0; border-top: 1px solid var(--aeg-color-border); }
+.rain-samples b { color: var(--aeg-color-overview-accent); font-variant-numeric: tabular-nums; }
+.rain-samples small { grid-column: 1 / -1; color: var(--aeg-color-text-secondary); }
 .drill-origin summary { cursor: pointer; padding-block: 6px; }
 .drill-origin details p { margin-top: 4px; font-size: 0.88em; }
 .archive-summary { display: grid; gap: 8px; padding: 14px; border-radius: 14px; background: var(--data-inset); overflow-wrap: anywhere; }
