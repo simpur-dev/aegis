@@ -1,0 +1,213 @@
+"""Run from backend/ against the isolated S2 duty verifier DB, with a closed S2 archive.
+
+Use --out ../.tmp-verify/assistant-s3/<new-folder> and --archive <alpha/beta runs.sqlite>.
+Requires frontend dev dependencies and Playwright Chromium. No model or field access.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import sqlite3
+import sys
+from contextlib import closing
+from functools import partial
+from pathlib import Path
+
+import httpx
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+async def verify_papers(client: httpx.AsyncClient, out: Path) -> None:
+    """Six fresh, confirmed jobs. Compare against actual stored citation pages, in request order."""
+    headers = {"X-Aegis-Project": "paper"}
+
+    async def chat(message, expected):
+        response = await client.post("/api/v1/assistant/chat", headers=headers, json={"message": message, "progressive": True})
+        response.raise_for_status()
+        events = [json.loads(line[5:]) for line in response.text.splitlines() if line.startswith("data:")]
+        rows = [f for f in events if f["type"] == expected]
+        assert len(rows) == 1, [(e["type"], e.get("code"), str(e.get("text", ""))[:120]) for e in events]
+        return rows[0]
+
+    changes = {}
+    for hazard, name, topics in [
+        ("debris_flow", "泥石流", ("资料精度与溯源", "物源与出山口")),
+        ("avalanche", "雪崩", ("沟槽、路径与运动区", "风运雪与风速")),
+        ("lake_outburst", "冰湖溃决", ("遥感影像与边界", "公路路基与道路损害")),
+    ]:
+        runs = []
+        refs = []
+        for topic in topics:
+            proposal = await chat(f"发起波密县{name}历史研究，关注{topic}", "proposal")
+            assert proposal["action"] == "research.start" and proposal["args"]["region"] == "波密县"
+            path = f"/api/v1/assistant/actions/{proposal['action_id']}/confirm"
+            response = await client.post(path, headers=headers, json={})
+            response.raise_for_status()
+            decision = response.json()
+            assert decision["status"] == "executed", decision.get("reason")
+            row = decision["result"]["research_runs"][0]
+            assert row["hazard_type"] == hazard
+            rid = row["run_id"]
+            runs.append(rid)
+            url = f"/api/v1/hazards/runs/{rid}"
+            async with asyncio.timeout(90):
+                while True:
+                    state = (await client.get(url, headers=headers)).raise_for_status().json()
+                    if state["status"] not in {"pending", "running"}:
+                        break
+                    await asyncio.sleep(0.2)
+            assert state["status"] == "completed", (hazard, state["status"], state.get("error"))
+            receipt = (await client.get(url + "/evidence", headers=headers)).raise_for_status().json()
+            assert receipt["status"] == "verified", receipt.get("reason")
+            refs.append({(r["page"], r["excerpt_sha256"]) for r in receipt["inputs"] if r["step"] == "literature.retrieve"})
+        assert runs[0] != runs[1] and refs[0] != refs[1], (hazard, refs)
+        result = await chat("对比 " + " 和 ".join(runs), "result")
+        diff = result["comparison"]
+        assert diff["state"] == "verified" and [r["run_id"] for r in diff["runs"]] == runs, diff["summary"]
+        assert diff["changes"] and all(r["fields"] == ["citation"] for r in diff["changes"]), diff["summary"]
+        assert len(diff["metrics"]) == 3 and all(r["changed"] is False for r in diff["metrics"]), diff["summary"]
+        expected = {"debris_flow": [14, 25], "avalanche": [4, 5], "lake_outburst": [4, 10]}
+        assert [[ref["page"] for ref in side] for side in diff["changes"][0]["citations"]] == [[n] for n in expected[hazard]]
+        for change in diff["changes"]:
+            for idx, group in enumerate(change["citations"]):
+                assert group and all((ref["page"], ref["excerpt_sha256"]) in refs[idx] for ref in group)
+        changes[hazard] = {key: diff[key] for key in ("summary", "metrics", "changes", "stages", "runs")}
+        print(hazard, [[c[0] for c in group] for group in refs], diff["summary"], flush=True)
+    (out / "paper-comparisons.json").write_text(json.dumps(changes, ensure_ascii=False, indent=2), encoding="utf8")
+
+
+async def browser(ctn, client, out, *, sourcepath, db):
+    import uvicorn
+
+    from scripts import assistant_s2_duty as check
+    from scripts.assistant_s0 import SINGLES
+
+    ctn.settings.dataset_research_enabled = True
+    from aegis.api.app import create_app
+    from aegis.services.runs import service
+
+    async with ctn.bundle.durability.acquire() as conn:
+        for project in ("alpha", "beta", "paper"):
+            await conn.execute("INSERT INTO research_projects(project_id,name) VALUES($1,$1)", project)
+            await conn.execute(
+                "INSERT INTO research_memberships(project_id,person_id,can_start) VALUES($1,$2,$3)",
+                project,
+                check.ACTOR,
+                project == "paper",
+            )
+    assert sourcepath.exists() and not Path(str(sourcepath) + "-wal").exists()
+    memory = service.RunStore(Path(":memory:"))
+    with closing(sqlite3.connect(sourcepath.as_uri() + "?mode=ro&immutable=1", uri=True)) as source:
+        source.backup(memory._conn)
+    store = service.RunService(memory)
+    store._next_reap = float("inf")
+    service.reset_run_service(store)
+    server = uvicorn.Server(
+        uvicorn.Config(
+            create_app(ctn.settings, container=ctn), host="127.0.0.1", port=57127, lifespan="off", access_log=False, log_level="error"
+        )
+    )
+    task = asyncio.create_task(server.serve())
+    try:
+        for _ in range(40):
+            if server.started:
+                break
+            await asyncio.sleep(0.1)
+        assert server.started
+        await verify_papers(client, out)
+        env = {k: v for k, v in os.environ.items() if k not in ("POSTGRES_PASSWORD", "S2_DUTY_DSN")}
+        env.update(AEGIS_API_TARGET="http://127.0.0.1:57127")
+        proc = await asyncio.create_subprocess_exec(
+            "node", "scripts/assistant-s3.mjs", cwd=ROOT / "frontend", env=env, stdin=asyncio.subprocess.PIPE
+        )
+        payload = {
+            "operator": check.ACTOR,
+            "key": client.headers["X-Aegis-Operator-Key"],
+            "out": str(out),
+            "singles": SINGLES,
+            "warning": json.loads((out / "archive-drafts.json").read_text(encoding="utf8"))[0]["warning_id"],
+        }
+        await proc.communicate(json.dumps(payload).encode())
+        assert proc.returncode == 0
+        # Use only newly issued temporary principals and the disposable duty_<tag> DB.
+        import threading
+
+        from aegis.services.assistant.actions import research
+
+        alpha = {"X-Aegis-Project": "alpha"}
+        beta = {"X-Aegis-Project": "beta"}
+
+        def rid(project):
+            return memory._conn.execute(
+                "SELECT run_id FROM runs JOIN research_ownership ON object_id=run_id "
+                "WHERE project_id=? AND status='completed' ORDER BY created_at DESC LIMIT 1",
+                (project,),
+            ).fetchone()[0]
+
+        pre = "/api/v1/hazards/runs/"
+        a, b = rid("alpha"), rid("beta")
+        assert (await client.get(pre + a + "/evidence", headers=alpha)).status_code == 200
+        assert (await client.get(pre + a + "/evidence", headers=beta)).status_code == 404
+        assert (await client.get(pre + b + "/report", headers=beta)).status_code == 200
+        async with ctn.bundle.durability.acquire() as conn:
+            assert (await conn.fetchval("SELECT current_database()")) == db
+            await conn.execute("UPDATE research_memberships SET can_export=true WHERE project_id='alpha' AND person_id=$1", check.ACTOR)
+        assert (await client.get(pre + a + "/export", headers=alpha)).status_code == 200
+        fn = research.compare_runs
+        started, release = threading.Event(), threading.Event()
+
+        def delayed(*args):
+            result = fn(*args)
+            started.set()
+            if not release.wait(6):
+                raise TimeoutError
+            return result
+
+        research.compare_runs = delayed
+        try:
+            chat = asyncio.create_task(
+                client.post(
+                    "/api/v1/assistant/chat",
+                    headers=alpha,
+                    json={"message": "对比波密最近两次已完成的泥石流历史灾害分析研究任务", "progressive": True},
+                )
+            )
+            assert await asyncio.to_thread(started.wait, 6)
+            async with ctn.bundle.durability.acquire() as conn:
+                assert (await conn.fetchval("SELECT current_database()")) == db
+                await conn.execute("UPDATE research_memberships SET active=false WHERE project_id='alpha' AND person_id=$1", check.ACTOR)
+            release.set()
+            response = await chat
+            assert '"comparison"' not in response.text and '"research_runs"' not in response.text
+        finally:
+            research.compare_runs = fn
+            release.set()
+        for suffix in ("", "/report", "/evidence", "/export"):
+            assert (await client.get(pre + a + suffix, headers=alpha)).status_code == 403
+        assert (await client.get(pre + b + "/report", headers=beta)).status_code == 200
+        assert (await client.get("/api/v1/datasets/lineage", params={"warning_id": payload["warning"]})).status_code == 200
+        print("revocation during alpha read: blocked current result + status, evidence, export and report; beta and duty available")
+    finally:
+        server.should_exit = True
+        await task
+        service.reset_run_service()
+        memory.close()
+
+
+if __name__ == "__main__":
+    sys.path.insert(0, str(ROOT / "backend"))
+    from scripts import assistant_s2_duty as check
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--archive", type=Path, required=True)
+    args = parser.parse_args()
+    if not __debug__ or args.out.exists():
+        parser.error("Assertions must be enabled. Use a fresh output folder.")
+    db = os.environ.get("S2_DUTY_DSN", "").rsplit("/", 1)[-1]
+    verify = partial(browser, sourcepath=args.archive.resolve(strict=True), db=db)
+    asyncio.run(check.main(args.out.resolve(), s3=True, after_archives=verify))

@@ -463,6 +463,8 @@ interface QueryStep {
 
 export interface IntentFrame extends QueryStep {
   type: 'intent'
+  /** Only a normalized research read, after a duty-scoped denial. */
+  project_question?: string
   action: string | null
   args: Record<string, unknown>
   confidence: number

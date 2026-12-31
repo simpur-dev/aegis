@@ -64,11 +64,24 @@ const runs = computed(() => Array.isArray(props.rows) ? props.rows.filter(isItem
           </p>
           <small>按下方任务顺序对照。产物摘要包含运行信息，时间变化也可能影响摘要。</small>
         </details>
-        <details v-if="entries(comparison.changes).length">
+        <details v-if="entries(comparison.changes).length" :open="entries(comparison.changes).some(change => Array.isArray(change.citations))">
           <summary>输入差异 · {{ comparison.change_count }} 项</summary>
-          <p v-for="(change, i) in entries(comparison.changes)" :key="i">
-            {{ change.file }} · {{ change.step }} · {{ change.change }}
-          </p>
+          <div v-for="(change, i) in entries(comparison.changes)" :key="i" class="compare__change">
+            <strong>{{ change.change }}</strong>
+            <p>{{ change.file }}</p>
+            <template v-if="Array.isArray(change.citations)">
+              <div v-for="(group, side) in change.citations" :key="side" class="compare__citation">
+                <b>{{ side === 0 ? '第一项' : '第二项' }}</b>
+                <div>
+                  <p v-for="(citation, n) in entries(group)" :key="n">
+                    {{ citation.locator || ('第 ' + citation.page + ' 页') }}<span v-if="citation.section"> · {{ citation.section }}</span>
+                    <span v-if="citation.topic"> · {{ citation.topic }}</span>
+                  </p>
+                </div>
+              </div>
+            </template>
+            <small v-else>{{ change.step }}</small>
+          </div>
           <small v-if="Number(comparison.change_count) > 12">仅展示前 12 项，完整输入见各任务回执。</small>
         </details>
       </template>
@@ -125,6 +138,9 @@ const runs = computed(() => Array.isArray(props.rows) ? props.rows.filter(isItem
   cursor: pointer; color: var(--aeg-color-overview-accent); background: var(--aeg-color-brand-soft); }
 .compare, .compare__source { padding: 12px 14px; font-size: 14px; line-height: 1.6; overflow-wrap: anywhere; }
 .compare p, .compare__source p { margin: 4px 0; }
+.compare__change { margin: 4px 0 8px; padding: 10px 12px; background: var(--aeg-color-brand-soft); border-radius: 10px; }
+.compare__citation { display: flex; gap: 10px; align-items: baseline; border-top: 1px solid var(--aeg-color-border-surface); }
+.compare__citation b { flex: none; color: var(--aeg-color-overview-accent); }
 .compare__stage { display: flex; align-items: baseline; gap: 6px 12px; flex-wrap: wrap; border-bottom: 1px solid var(--aeg-color-border-surface); padding: 6px 0; }
 .compare__stage b { flex: 1; }
 .compare summary, .compare__source summary { color: var(--aeg-color-overview-accent); cursor: pointer; padding: 8px 0; }

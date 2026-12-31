@@ -22,6 +22,7 @@ from aegis.domain.enums import HAZARD_CN
 from aegis.domain.operator import Operator, OperatorRole, role_at_least
 from aegis.observability.tracer import Tracer
 from aegis.services.access import current_access, visible_action
+from aegis.services.assistant.actions.research_filters import project_query_draft
 from aegis.services.assistant.audit import AuditTrail
 from aegis.services.assistant.base import Action, ActionContext, ActionError, ResolvedTargets
 from aegis.services.assistant.executor import Executor
@@ -518,6 +519,16 @@ class AssistantService:
                             if event.type == "answer":
                                 summary = str(event.data["text"])
                             elif event.type == "error":
+                                if (
+                                    intent.action == "research.query"
+                                    and access
+                                    and access.duty_role
+                                    and not access.project_id
+                                    and event.data.get("code") == "E_ACTION_NOT_ALLOWED"
+                                ):
+                                    question = project_query_draft(intent.args)
+                                    if question:
+                                        start.data["project_question"] = question
                                 frames.append(AssistantEvent("status", {"text": event.data["message"], "code": event.data["code"]}))
                             else:
                                 if event.type == "result":

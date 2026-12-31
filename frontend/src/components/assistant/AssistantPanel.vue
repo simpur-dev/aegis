@@ -17,7 +17,7 @@ import { AssistantApiError, assistantApi, assistantIdentity, CHAT_LIMITS, hasPla
 import { operatorSeat } from '@/api/operatorSeat'
 import { pendingOverview } from './pendingOverview'
 import { useAssistantContext } from './assistantContext'
-import { enforced, isDuty, project } from '@/api/access'
+import { accessProfile, enforced, isDuty, project, selectProject } from '@/api/access'
 import AssistantProcess from './AssistantProcess.vue'
 import AssistantResult from './AssistantResult.vue'
 import ResearchReceipt from './ResearchReceipt.vue'
@@ -72,7 +72,11 @@ const displayTurns = computed(() => turns.value.map(turn => {
   const compound = results.length > 1 || turn.frames.some(frame =>
     (frame.type === 'intent' || frame.type === 'result') && (frame.step_count ?? 0) > 1 ||
     frame.type === 'answer' && (frame.requested_steps ?? 0) > 1)
-  return { ...turn, visible, process, results, compound, single: compound ? undefined : results[0],
+  const projectReads = turn.frames.flatMap(frame =>
+    frame.type === 'intent' && frame.action === 'research.query' && frame.step_status === 'incomplete' &&
+    typeof frame.project_question === 'string' && /^(查询|对比).{1,100}研究任务$/.test(frame.project_question)
+      ? [{ step: frame.step_index, question: frame.project_question }] : [])
+  return { ...turn, visible, process, results, compound, projectReads, single: compound ? undefined : results[0],
     pending: compound ? undefined : pendingOverview(turn.frames) }
 }))
 
@@ -323,6 +327,21 @@ function fillExample(text: string): void {
     return
   }
   applyExample(text)
+}
+
+function prepareProjectRead(event: SubmitEvent, question: string) {
+  if (!isDuty.value || streaming.value || decisionPending.value || draft.value.trim()) return
+  const id = new FormData(event.currentTarget as HTMLFormElement).get('project')
+  if (typeof id !== 'string' || !id) return
+  // Switching scope clears the old session synchronously. Copy only the reviewed filters.
+  selectProject(id)
+  if (project.value?.project_id !== id) return
+  draft.value = question
+  void nextTick(() => {
+    if (project.value?.project_id === id && draft.value === question) {
+      document.querySelector<HTMLTextAreaElement>('[data-testid="field-message"]')?.focus()
+    }
+  })
 }
 
 function askAboutReport(question: string) {
@@ -1355,6 +1374,26 @@ const emit = defineEmits<{ (event: 'navigate'): void }>()
                 </div>
               </template>
 
+              <template v-if="enforced && isDuty && accessProfile?.projects.length">
+                <details v-for="read in turn.projectReads" :key="read.step" class="project-read" data-testid="project-read">
+                  <summary>第 {{ read.step }} 项 · 切换科研项目继续查询</summary>
+                  <p>{{ read.question }}</p>
+                  <small>切换将清空当前对话，只填入上面的查询。核对后再发送。</small>
+                  <form @submit.prevent="prepareProjectRead($event, read.question)">
+                    <select name="project" aria-label="继续查询的科研项目" required>
+                      <option value="" disabled selected>选择科研项目</option>
+                      <option v-for="grant in accessProfile.projects" :key="grant.project_id" :value="grant.project_id">
+                        {{ grant.name }}
+                      </option>
+                    </select>
+                    <button type="submit" :disabled="streaming || decisionPending || !!draft.trim()">
+                      切换并填入
+                    </button>
+                  </form>
+                  <small v-if="draft.trim()">请先处理输入框里的草稿。</small>
+                </details>
+              </template>
+
               <AssistantResult v-for="(result, index) in turn.results" :key="result.step_index ?? index + 1"
                 :frame="result" :caption="turn.compound ? resultCaption(result, index) : undefined"
                 @navigate="emit('navigate')" @ask="fillExample" @tasks="showRelatedTasks" />
@@ -2347,6 +2386,28 @@ html[data-theme='dark'] .panel {
   color: var(--aeg-color-text-secondary);
   overflow-wrap: anywhere;
 }
+.project-read {
+  padding: 10px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--aeg-color-brand-line);
+  background: var(--aeg-color-brand-soft);
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.project-read summary { cursor: pointer; color: var(--aeg-color-overview-accent); font-weight: 600; }
+.project-read p { margin: 8px 0 2px; }
+.project-read form { display: flex; align-items: stretch; gap: 8px; margin: 8px 0 0; flex-wrap: wrap; }
+.project-read select { flex: 1 1 8em; min-width: 0; background: var(--assistant-surface); }
+.project-read button { background: var(--aeg-color-brand-soft); }
+.project-read button, .project-read select {
+  padding: 9px 12px;
+  max-width: 100%;
+  color: inherit;
+  border-radius: 10px;
+  border: 1px solid var(--aeg-color-brand-line);
+  cursor: pointer;
+}
+.project-read button:disabled { opacity: .6; cursor: default; }
 .frame--answer {
   align-self: flex-start;
   align-items: flex-start;

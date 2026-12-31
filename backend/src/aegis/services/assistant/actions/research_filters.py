@@ -9,7 +9,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validato
 
 from aegis.agents.hazards.data_agent.tools.live_precipitation import PrecipError, load_points
 from aegis.agents.hazards.hazard_inference import HAZARD_KEYWORDS, OUT_OF_SCOPE_TERMS
-from aegis.agents.hazards.hazard_registry import HAZARD_ALIAS
+from aegis.agents.hazards.hazard_registry import HAZARD_ALIAS, HAZARD_CN_NAME
 from aegis.services.assistant import query_scope
 from aegis.services.interpret.text_guard import number_tokens
 
@@ -53,6 +53,11 @@ STUDY_TERMS = {
     "live": ("现场实时研判", "实时风险研判", "实时风险", "实时研判"),
 }
 STUDY_WORDS = re.compile("|".join(sorted((term for terms in STUDY_TERMS.values() for term in terms), key=len, reverse=True)))
+
+
+def normalize_study_scope(text: str) -> str:
+    """Expand the study name before stripping 研究任务, without changing the submitted question."""
+    return re.sub(r"历史\s*(?=(?:科研|研究))", "历史灾害分析", text)
 
 
 class ResearchQueryParams(BaseModel):
@@ -124,6 +129,7 @@ def query_args(text: str, region_code: str | None = None) -> tuple[dict, str]:
         text = _LIMIT.sub("", text)
     if compare and args["limit"] != 2:
         return {}, "每次可对比两次研究，请指定两个编号或最近两次。"
+    text = normalize_study_scope(text)
     kinds = {kind for term in STUDY_WORDS.findall(text) for kind, terms in STUDY_TERMS.items() if term in terms}
     if len(kinds) > 1:
         return {}, "请一次查询一个研究目标。"
@@ -154,6 +160,26 @@ def query_args(text: str, region_code: str | None = None) -> tuple[dict, str]:
     elif region_code and "run_id" not in args:
         args["region"] = region_code
     return args, ""
+
+
+def project_query_draft(args: dict) -> str | None:
+    """Rebuild a standalone read from public filters only. No IDs, free text, or time drift."""
+    allowed = {"compare", "limit", "region", "hazard_type", "study_kind", "status"}
+    if args.keys() - allowed:
+        return None
+    query = ResearchQueryParams.model_validate(args)
+    region = query.region or ""
+    if region and len(region_names(region)) == 1:
+        return None
+    status = next((term + "的" for term, state in _STATUS.items() if state == query.status), "")
+    study = STUDY_TERMS[query.study_kind][0] if query.study_kind else ""
+    hazard = HAZARD_CN_NAME[query.hazard_type] if query.hazard_type else ""
+    verb = "对比" if query.compare else "查询"
+    question = f"{verb}{region}最近 {query.limit} 项{status}{hazard}{study}研究任务"
+    parsed, error = query_args(question)
+    if error or ResearchQueryParams.model_validate(parsed) != query:
+        return None
+    return question
 
 
 def region_names(name: str) -> tuple[str, ...]:

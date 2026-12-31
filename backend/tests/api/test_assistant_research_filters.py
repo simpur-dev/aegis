@@ -9,9 +9,48 @@ import pytest
 
 from aegis.api.app import create_app
 from aegis.services.assistant.actions.research import match_research, research_args
+from aegis.services.assistant.actions.research_filters import ResearchQueryParams, project_query_draft, query_args
 from aegis.services.runs import RunService, RunStore
 from aegis.services.runs import service as runs
 from aegis.services.runs import store as run_store
+
+
+@pytest.mark.parametrize("target", ["历史研究任务", "历史研究", "历史科研任务"])
+def test_history_scope_is_consistent_on_creation_and_read(target):
+    message = f"发起波密县泥石流{target}，关注物源与出山口"
+    args, error = research_args("research.start", message)
+    assert not error and args == {"region": "波密县", "hazard_type": "debris_flow", "user_request": message}
+    query, error = research_args("research.query", f"对比波密县最近两次泥石流{target}")
+    assert not error and query["compare"] and query["study_kind"] == "history"
+    assert query["region"] == args["region"] and query["hazard_type"] == args["hazard_type"]
+
+
+@pytest.mark.parametrize(
+    "question",
+    ["查询最近的多智能体研究任务", "查询波密最近的泥石流研究任务", "对比波密县最近两次已完成的泥石流历史研究任务"],
+)
+def test_project_draft_roundtrip(question):
+    allowed, error = query_args(question)
+    assert not error
+    draft = project_query_draft(allowed)
+    assert draft and match_research(draft) == "research.query"
+    actual, error = research_args("research.query", draft)
+    assert not error and ResearchQueryParams(**allowed) == ResearchQueryParams(**actual)
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        {"run_id": "run_" + "1" * 16},
+        {"region": "某内部地点"},
+        {"created_from": "2026-01-01T00:00:00Z"},
+        {"request": "发起演练"},
+        {"project_id": "alpha"},
+        {"region": "波密县", "other_run_id": "run_" + "2" * 16},
+    ],
+)
+def test_project_draft_rejects_private_filters_or_lossy_rewrites(args):
+    assert project_query_draft(args) is None
 
 
 @pytest.fixture

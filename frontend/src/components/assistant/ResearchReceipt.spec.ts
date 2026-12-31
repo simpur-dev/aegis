@@ -22,6 +22,21 @@ describe('助手与研究任务', () => {
     })
   })
 
+  it('显示各次研究的具体出处，转换版与原版页码分开', () => {
+    const changes = [{ file: '技术要求.doc', change: '引用段落不同', citations: [
+      [{ page: 25, locator: '转换版第 25 页', section: '第二章 4.1', topic: '泥石流调查要素' }],
+      [{ page: 14, section: '第二章 2.2', topic: '资料溯源' }],
+    ] }]
+    const wrapper = mount(ResearchReceipt, {
+      props: { rows: [row], comparison: { state: 'verified', changes, change_count: 1 } }, global,
+    })
+    const sources = wrapper.get('.compare details[open]')
+    expect(sources.text()).toContain('技术要求.doc')
+    expect(sources.findAll('.compare__citation').map(item => item.text())).toEqual([
+      '第一项转换版第 25 页 · 第二章 4.1 · 泥石流调查要素', '第二项第 14 页 · 第二章 2.2 · 资料溯源',
+    ])
+  })
+
   it('只给导入的验收任务标明归档来源', () => {
     const wrapper = mount(ResearchReceipt, { props: { rows: [
       { ...row, origin: 'acceptance', created_at: '2026-11-28T23:00:00Z' },

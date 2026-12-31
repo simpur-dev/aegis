@@ -7,6 +7,7 @@ import re
 from collections import defaultdict
 from pathlib import PurePosixPath
 
+from aegis.agents.hazards.hazard_registry import HAZARD_CN_NAME
 from aegis.services.assistant.actions.research_filters import region_names
 from aegis.services.runs.evidence import digest, recorded_sources
 from aegis.services.runs.store import RunStore
@@ -60,7 +61,22 @@ def _snapshot(store: RunStore, run_id: str) -> dict:
     batches = set()
     # The run pins the whole registry. Each consumed file pins the manifest
     # within that registry, also captured by the agent at research time.
-    manifest = ((report.get("final_report") or {}).get("study") or {}).get("version")
+    study = (report.get("research_result") or {}).get("study") or {}
+    final = (report.get("final_report") or {}).get("study") or {}
+    # The manager may add an audit. The displayed numbers and citations must
+    # still be those of the research output covered by the receipt hash.
+    if (
+        not study
+        or study.get("kind") != request["study_kind"]
+        or study.get("region") != run["region"]
+        or study.get("hazard") != HAZARD_CN_NAME[run["hazard_type"]]
+        or any(
+            study.get(k) != final.get(k)
+            for k in ("kind", "version", "region", "hazard", "metrics", "sources", "citations", "citation_status")
+        )
+    ):
+        return _gap("研究产物与最终报告的范围、指标或引用不一致。")
+    manifest = study.get("version")
     refs = recorded_sources(report)
     if not manifest or len(refs) != len(receipt["inputs"]):
         return _gap("原报告缺少可逐项核对的输入清单。")
@@ -76,12 +92,26 @@ def _snapshot(store: RunStore, run_id: str) -> dict:
                 tool == "literature.retrieve"
                 and (not item.get("page") or any(item.get(k) != source.get(k) for k in ("page", "excerpt_sha256")))
             )
-            or not re.fullmatch("[a-f0-9]{64}", item.get("sha256") or "")
+            or not all(re.fullmatch("[a-f0-9]{64}", item.get(k) or "") for k in ("sha256", "artifact_sha256"))
+            or not item.get("steps")
+            or item["steps"][-1].get("tool") != tool
+            or item.get("artifact") != ("literature.sqlite" if tool == "literature.retrieve" else "index.sqlite")
+            or not re.fullmatch(r"register_[a-f0-9]{32}", item["batch_id"])
         ):
             return _gap("输入版本、文件摘要或处理批次缺失或不一致。")
         batches.add(item["batch_id"])
+        citation = None
+        if tool == "literature.retrieve":
+            if not re.fullmatch("[a-f0-9]{64}", item.get("excerpt_sha256") or ""):
+                return _gap("文献摘录缺少可核对的摘要。")
+            citation = {k: source.get(k) for k in ("page", "locator", "section", "topic", "excerpt_sha256")}
         inputs[item["dataset_id"], item["file"], item["agent"], item["step"]].append(
-            digest([item.get(key) for key in ("sha256", "artifact_sha256", "page", "excerpt_sha256", "steps")])
+            {
+                "sha256": item["sha256"],
+                "artifact_sha256": item["artifact_sha256"],
+                "steps": digest(item["steps"]),
+                "citation": citation,
+            }
         )
     if len(batches) != 1:
         return _gap("登记版本对应多个原始批次，无法确定来源。")
@@ -110,7 +140,7 @@ def _snapshot(store: RunStore, run_id: str) -> dict:
         "quality": {key: cleaning.get(key) for key in ("total_input", "total_output", "duplicates_removed")},
         "version": version,
         "batches": sorted(batches),
-        "inputs": {k: sorted(v) for k, v in inputs.items()},
+        "inputs": {k: sorted(v, key=digest) for k, v in inputs.items()},
         "outputs": outputs,
         "fields": fields,
         "statuses": report.get("agent_status") or {},
@@ -119,12 +149,34 @@ def _snapshot(store: RunStore, run_id: str) -> dict:
     }
 
 
+def _input_diff(key: tuple, first: list, second: list) -> dict | None:
+    if first == second:
+        return None
+    row: dict = {"dataset_id": key[0], "file": PurePosixPath(key[1]).name, "agent": key[2], "step": key[3]}
+    if not first or not second:
+        row.update(change="仅第一项" if first else "仅第二项", fields=["presence"])
+        return row
+    fields = {"sha256": "原件内容", "artifact_sha256": "索引产物", "steps": "处理步骤", "citation": "引用段落"}
+    different = [k for k in fields if {digest(r[k]) for r in first} != {digest(r[k]) for r in second}]
+    if len(first) != len(second):
+        different.append("count")
+        fields["count"] = "读取次数"
+    if not different:
+        # Same set but different frequency or assignment of input records.
+        different = ["association"]
+        fields["association"] = "记录关联"
+    row.update(change="、".join(fields[k] for k in different) + "不同", fields=different)
+    if "citation" in different:
+        row["citations"] = [[r["citation"] for r in group if r["citation"]][:3] for group in (first, second)]
+    return row
+
+
 def compare_runs(store: RunStore, run_ids: list[str]) -> dict:
     if len(run_ids) != 2 or len(set(run_ids)) != 2:
         return _gap("当前条件下不足两项可访问的研究任务，请调整范围或指定两个编号。")
     try:
         left, right = (_snapshot(store, rid) for rid in run_ids)
-    except (ValueError, KeyError, AttributeError, TypeError):
+    except (ValueError, KeyError, AttributeError, TypeError, IndexError, OverflowError):
         return _gap("研究回执结构异常，无法确认差异。")
     for item in (left, right):
         if item.get("state") == "incomplete":
@@ -135,17 +187,13 @@ def compare_runs(store: RunStore, run_ids: list[str]) -> dict:
         return _gap("两次研究的目标不同，不能直接比较。请选择同一种研究类型。")
     a, b = left["inputs"], right["inputs"]
     keys = sorted(a.keys() | b.keys())
-    changes = [
-        {
-            "dataset_id": key[0],
-            "file": PurePosixPath(key[1]).name,
-            "agent": key[2],
-            "step": key[3],
-            "change": "仅第二项" if key not in a else "仅第一项" if key not in b else "内容或处理步骤不同",
-        }
-        for key in keys
-        if a.get(key) != b.get(key)
-    ]
+    changes = [changeset for key in keys if (changeset := _input_diff(key, a.get(key, []), b.get(key, [])))]
+    if left["version"] == right["version"] and (
+        left["manifest"] != right["manifest"]
+        or left["batches"] != right["batches"]
+        or any({"sha256", "artifact_sha256"} & set(c["fields"]) for c in changes)
+    ):
+        return _gap("同一登记版本中的批次、清单或文件校验和存在冲突，请复核原回执。")
     stages = []
     for agent in sorted(set(left["outputs"]) | set(right["outputs"]) | set(left["statuses"]) | set(right["statuses"])):
         first, second = left["fields"].get(agent, {}), right["fields"].get(agent, {})
@@ -183,6 +231,10 @@ def compare_runs(store: RunStore, run_ids: list[str]) -> dict:
         for k in dict.fromkeys([*m1, *m2])
     ]
     summary = f"核对 {len(keys)} 项输入，{len(changes)} 项不同。"
+    if changes and all(c["fields"] == ["citation"] for c in changes):
+        summary += "原件与索引相同，选用的文献段落不同。"
+    elif changes:
+        summary += "差异涉及" + "、".join(dict.fromkeys(c["file"] for c in changes[:3])) + "。"
     if left["version"] != right["version"] or left["batches"] != right["batches"] or left["manifest"] != right["manifest"]:
         summary += "版本或批次不同。"
     if metrics:

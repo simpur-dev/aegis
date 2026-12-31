@@ -17,7 +17,14 @@ from aegis.agents.hazards.study_kind import STUDIES, classify_study
 from aegis.domain.operator import OperatorRole
 from aegis.services.access import current_access
 from aegis.services.assistant.actions.research_compare import compare_runs
-from aegis.services.assistant.actions.research_filters import STUDY_WORDS, TOPIC, ResearchQueryParams, query_args, region_names
+from aegis.services.assistant.actions.research_filters import (
+    STUDY_WORDS,
+    TOPIC,
+    ResearchQueryParams,
+    normalize_study_scope,
+    query_args,
+    region_names,
+)
 from aegis.services.assistant.base import (
     Action,
     ActionContext,
@@ -70,7 +77,7 @@ def research_args(action: str, text: str, *, region_code: str | None = None) -> 
     hazard = inferred["hazards"][0]
     # 目标说明可以跟在逗号后面。它保留在研究请求里，不能拼入地名。
     scope = re.split(r"[，,；;。]\s*(?=评估|分析|研判|考虑|关注|对比|调查|模拟|研究目的)", text, maxsplit=1)[0]
-    region = STUDY_WORDS.sub("", TOPIC.sub("", _START.sub("", scope)))
+    region = STUDY_WORDS.sub("", TOPIC.sub("", normalize_study_scope(_START.sub("", scope))))
     if classify_study(text) == "reconstruction":
         dates = list(re.finditer(r"(?<!\d)(\d{4})[-/年](\d{1,2})[-/月](\d{1,2})(?!\d)日?", text))
         if len(dates) > 1:

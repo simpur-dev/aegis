@@ -88,7 +88,7 @@ async def test_archived_research_pairs(container, monkeypatch):
             # Never update the copied ledger. Corrupt just one returned Python
             # object to test the stop conditions against actual S2 snapshots.
             pair = ids[:2]
-            for field in ("version", "sha256", "batch_id", "output"):
+            for field in ("version", "sha256", "batch_id", "artifact", "artifact_sha256", "steps", "output"):
                 corrupted = ledger.evidence(pair[0])
                 if field == "output":
                     corrupted["outputs"][0]["sha256"] = "0" * 64
@@ -97,6 +97,16 @@ async def test_archived_research_pairs(container, monkeypatch):
                 source = SimpleNamespace(
                     get=ledger.get, evidence=lambda rid, bad=corrupted: bad if rid == pair[0] else ledger.evidence(rid)
                 )
+                assert compare_runs(source, pair)["state"] == "incomplete"
+            # Even a well-formed SHA cannot disagree with another receipt of the same index.
+            conflicted = ledger.evidence(pair[0])
+            conflicted["inputs"][0]["artifact_sha256"] = "1" * 64
+            source = SimpleNamespace(get=ledger.get, evidence=lambda rid: conflicted if rid == pair[0] else ledger.evidence(rid))
+            assert compare_runs(source, pair)["state"] == "incomplete"
+            for field in ("region", "metrics", "citations", "citation_status"):
+                modified = ledger.get(pair[0])
+                modified["result"]["final_report"]["study"][field] = "changed"
+                source = SimpleNamespace(get=lambda rid, bad=modified: bad if rid == pair[0] else ledger.get(rid), evidence=ledger.evidence)
                 assert compare_runs(source, pair)["state"] == "incomplete"
             assert compare_runs(ledger, pair[:1])["state"] == "incomplete"
             mixed = await ask("对比 " + ids[0] + " 和 " + ids[-1])

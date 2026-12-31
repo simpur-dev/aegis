@@ -15,6 +15,7 @@ import os
 import re
 import sys
 from collections import Counter
+from collections.abc import Awaitable, Callable
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -402,7 +403,12 @@ async def verify_s3_archives(ctn: Any, client: httpx.AsyncClient, out: Path) -> 
     print(f"S3 archive drafts {len(verified)}, tasks {sum(len(r['tasks']) for r in verified)}, no dispatch")
 
 
-async def main(out: Path, *, s3: bool = False) -> None:
+async def main(
+    out: Path,
+    *,
+    s3: bool = False,
+    after_archives: Callable[[Any, httpx.AsyncClient, Path], Awaitable[None]] | None = None,
+) -> None:
     dsn = setup(out)
     from aegis.config import Settings
 
@@ -446,6 +452,8 @@ async def main(out: Path, *, s3: bool = False) -> None:
             async with httpx.AsyncClient(transport=transport, base_url="http://local", headers=headers, trust_env=False) as client:
                 if s3:
                     await verify_s3_archives(ctn, client, out)
+                    if after_archives is not None:
+                        await after_archives(ctn, client, out)
                 else:
                     await check(ctn, client, out)
         finally:

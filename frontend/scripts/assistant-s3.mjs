@@ -1,0 +1,213 @@
+import { createServer } from 'vite'
+import { chromium } from '@playwright/test'
+import assert from 'node:assert/strict'
+import { readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+const params = JSON.parse(readFileSync(0, 'utf8'))
+const api = 'http://127.0.0.1:57128'
+const vite = await createServer({
+  server: { host: '127.0.0.1', port: 57128, strictPort: true, open: false },
+  logLevel: 'error',
+})
+await vite.listen()
+let browser
+try {
+  browser = await chromium.launch({ headless: true })
+  for (const [width, height] of [
+    [1440, 900],
+    [390, 844],
+  ]) {
+    const page = await browser.newPage({
+      viewport: { width, height },
+      reducedMotion: 'reduce',
+      serviceWorkers: 'block',
+    })
+    const shot = async (name) => {
+      await page.waitForTimeout(250)
+      await page.screenshot({ path: join(params.out, name + '-' + width + '.png') })
+    }
+    const vis = (id) => page.locator('[data-testid="' + id + '"]:visible').last()
+    page.setDefaultTimeout(14000)
+    await page.route('**/*', (route) =>
+      new URL(route.request().url()).hostname === '127.0.0.1' ? route.continue() : route.abort(),
+    )
+    page.on('pageerror', (err) => console.log('pageerror', err.message.slice(0, 100)))
+    page.on('response', (r) => {
+      if (r.status() >= 400) console.log(new URL(r.url()).pathname, r.status())
+    })
+    try {
+      await page.goto(api + '/assistant', { waitUntil: 'domcontentloaded', timeout: 45000 })
+      await vis('access-operator').fill(params.operator)
+      await vis('access-key').fill(params.key)
+      await vis('access-login').click()
+      await vis('access-project').waitFor()
+      async function send(question) {
+        await vis('field-message').fill(question)
+        const res = page.waitForResponse((r) => r.url().endsWith('/assistant/chat'))
+        await vis('send').click()
+        if (!(await res).ok()) throw Error('chat failed')
+        await vis('send').waitFor()
+      }
+      await send('预警 ' + params.warning + ' 为什么触发，还有哪些任务未完成？用的是哪批数据？')
+      await page.locator('.duty-status:visible').last().waitFor()
+      await page.locator('.duty-status:visible').last().scrollIntoViewIfNeeded()
+      await shot('duty')
+      await page.locator('a[href*="data-processing?trace"]:visible').first().click()
+      await page.locator('.archive-summary:visible').first().waitFor()
+      await page.locator('.archive-summary:visible').first().scrollIntoViewIfNeeded()
+      await shot('duty-batch')
+      const selected = page.locator('.archive-summary a[href*="batch_version"]').first()
+      const archived = new URL(await selected.evaluate((a) => a.href)).searchParams
+      await selected.click()
+      await page.locator('.run-inspector .step-rail:visible').waitFor()
+      if (!(await page.locator('.run-inspector').innerText()).includes(archived.get('run').slice(0, 8)))
+        throw Error('wrong historical processing receipt')
+      await page.goBack()
+      await page.locator('.archive-summary:visible').first().waitFor()
+      await page.goBack()
+      await page.locator('.duty-status:visible').last().waitFor()
+      async function followResearch(turn, first) {
+        const handoff = turn.getByTestId('project-read')
+        await handoff.locator('summary').click()
+        await handoff.getByRole('combobox').selectOption('paper')
+        const pick = handoff.getByRole('button', { name: '切换并填入' })
+        if (first) {
+          await vis('field-message').fill('保留草稿')
+          assert.ok(await pick.isDisabled())
+          await vis('field-message').fill('')
+          await handoff.scrollIntoViewIfNeeded()
+          await shot('handoff')
+        }
+        const question = await handoff.locator('p').innerText()
+        await pick.click()
+        await page.waitForFunction((q) => document.querySelector('[data-testid=field-message]')?.value === q, question)
+        assert.equal(await vis('access-project').inputValue(), 'paper')
+        assert.equal(await page.getByTestId('frame-answer').count(), 0)
+        assert.equal(await page.locator('.turn__user').count(), 0)
+        await send(question)
+        await vis('assistant-research-run').waitFor()
+        await vis('frame-answer').waitFor()
+        const items = page.getByTestId('assistant-research-run')
+        assert.equal(await items.count(), first && width === 390 ? 2 : 5)
+        if (width === 390) for (const item of await items.allTextContents()) assert.match(item, /波密县.*泥石流/)
+        await vis('access-project').selectOption('')
+        await page.getByTestId('assistant-research-run').first().waitFor({ state: 'detached' })
+      }
+      if (width === 1440) {
+        const pairs = []
+        for (const [q, a] of params.singles)
+          for (const [r, b] of params.singles) {
+            if (a === b) continue
+            const start = performance.now()
+            const question = q + '，并' + r
+            await send(question)
+            const turn = page.locator('.turn:visible').filter({ hasText: question }).last()
+            const answer = turn.locator('[data-testid="frame-answer"] .body')
+            await answer.waitFor()
+            const text = await answer.textContent()
+            const denied = [a, b].indexOf('research.query')
+            assert.match(text, /^1\. [\s\S]+\n2\. /, question)
+            const parts = text.split(/\n2\. /)
+            for (const [i, part] of parts.entries()) {
+              assert.equal(/^(?:1\. )?未完成/.test(part), denied === i, question + ' ' + part.slice(0, 90))
+            }
+            if (denied >= 0) {
+              assert.match(parts[denied], /权限|身份|科研|项目/)
+              assert.equal(await turn.locator('[data-action="research.query"]').count(), 0)
+            }
+            const cards = await turn
+              .getByTestId('assistant-result')
+              .evaluateAll((nodes) => nodes.map((node) => [node.dataset.action, node.getAttribute('aria-label')]))
+            for (const [action, heading] of cards) {
+              assert.ok(heading.startsWith('第 ' + ([a, b].indexOf(action) + 1) + ' 项'), heading)
+            }
+            const ms = Math.round(performance.now() - start)
+            const process = turn.locator('details.process')
+            await process.locator('summary').click()
+            await process.getByTestId('frame-intent').first().waitFor()
+            const intents = await process.getByTestId('frame-intent').allTextContents()
+            const results = await process.getByTestId('frame-result').allTextContents()
+            assert.equal(intents.length, 2)
+            assert.equal(results.length, denied < 0 ? 2 : 1)
+            for (const [i, action] of [a, b].entries()) {
+              const matches = (line) => line.includes('第 ' + (i + 1) + ' 项') && line.includes(action)
+              assert.ok(intents.some(matches), question)
+              assert.equal(results.some(matches), i !== denied, question)
+            }
+            await process.locator('summary').click()
+            if (denied >= 0) await followResearch(turn, !pairs.some((p) => p.restricted))
+            pairs.push({ actions: [a, b], restricted: denied >= 0, ms })
+          }
+        assert.equal(pairs.length, 42)
+        writeFileSync(join(params.out, 'pairs.json'), JSON.stringify(pairs, null, 2))
+        console.log(
+          '42 pairs: completed',
+          pairs.filter((p) => !p.restricted).length,
+          'permission boundaries',
+          pairs.filter((p) => p.restricted).length,
+        )
+      } else {
+        const question = '查询最近的预警，并查询波密最近的泥石流研究任务'
+        await send(question)
+        await followResearch(page.locator('.turn:visible').filter({ hasText: question }).last(), true)
+      }
+      await vis('access-project').selectOption('paper')
+      await page.waitForTimeout(300)
+      await send('对比波密最近两次泥石流历史研究')
+      await vis('run-comparison').waitFor()
+      const changes = vis('run-comparison').locator('details').filter({ hasText: '输入差异' })
+      if (!(await changes.evaluate((node) => node.open))) await changes.locator('summary').click()
+      await changes.scrollIntoViewIfNeeded()
+      await shot('citations')
+      assert.match(await changes.innerText(), /引用段落不同/)
+      assert.match(await changes.innerText(), /14/)
+      assert.match(await changes.innerText(), /25/)
+      await vis('access-project').selectOption('alpha')
+      await page.waitForTimeout(300)
+      await send('对比波密最近两次已完成的泥石流历史灾害分析研究任务')
+      await vis('run-comparison').waitFor()
+      await vis('run-comparison').scrollIntoViewIfNeeded()
+      await shot('compare')
+      if (width === 1440) {
+        const details = page.locator('.compare details').first()
+        await details.locator('summary').click()
+        await details.scrollIntoViewIfNeeded()
+        await shot('stages')
+      }
+      const link = page.locator('a[href*="research_batch"]:visible').first()
+      const batch = new URL(await link.evaluate((a) => a.href)).searchParams
+      await link.click()
+      const details = vis('run-evidence')
+      await details.locator('details').first().locator('summary').click()
+      await shot('batch')
+      if (!(await details.innerText()).includes(batch.get('research_batch'))) throw Error('wrong batch')
+      await page.locator('a[href*="mode=research"][href*="run_"]:visible').first().click()
+      await page.waitForURL(/workflow/)
+      await page
+        .getByTestId('current-run-id')
+        .filter({ hasText: batch.get('research_run') })
+        .first()
+        .waitFor({ timeout: 7000 })
+      await page.locator('.research__async-report:visible').first().waitFor()
+      await shot('return')
+      console.log(width, 'roundtrip OK')
+    } catch (e) {
+      await shot('debug')
+      console.log(
+        (
+          await page
+            .locator('.turn__assistant:visible')
+            .last()
+            .innerText({ timeout: 1000 })
+            .catch(() => '')
+        ).slice(0, 230),
+      )
+      throw e
+    } finally {
+      await page.close()
+    }
+  }
+} finally {
+  await browser?.close()
+  await vite.close()
+}
