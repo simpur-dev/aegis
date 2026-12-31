@@ -1,4 +1,4 @@
-"""共享 DEM 取数（NASA SRTM 1 arc-second，经 AWS Terrain Tiles 公开镜像）。
+"""共享 DEM 取数（AWS Terrain Tiles / Skadi，1 角秒）。
 
 设计约束（与项目现状一致）：
 - 运行环境没有 numpy/rasterio/GDAL，本模块**只用标准库**解析 SRTM `.hgt.gz`；
@@ -7,20 +7,25 @@
 - 同一瓦片落盘缓存，重复调用不重复下载（可被多次分析复用）。
 
 SRTM HGT 规格：3601×3601 个 big-endian int16，行优先，从瓦片西北角开始；
-1°×1° 瓦片，采样间隔 1/1200°（约 30 m），空洞值为 -32768。
+1°×1° 瓦片，采样间隔 1/3600°（约 30 m），空洞值为 -32768。
 """
 
 from __future__ import annotations
 
 import array
 import gzip
+import hashlib
+import io
 import logging
 import math
 import os
 import sys
+import threading
 import urllib.error
 import urllib.request
-from dataclasses import dataclass, replace
+import zlib
+from collections.abc import Iterable
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -32,8 +37,8 @@ VOID = -32768
 #: 低于该值的高程一律视为空洞（SRTM 只有 -32768 一个空洞哨兵，这里留出余量）。
 VOID_THRESHOLD = -1000
 BASE_URL = "https://s3.amazonaws.com/elevation-tiles-prod/skadi"
-SOURCE_NAME = "NASA SRTM 1 arc-second (AWS Terrain Tiles / elevation-tiles-prod)"
-SOURCE_LICENSE = "NASA SRTM: public domain; tiles hosted by AWS Open Data (elevation-tiles-prod)"
+SOURCE_NAME = "Mapzen Terrain Tiles / Skadi · AWS Open Data · 1 arc-second"
+SOURCE_LICENSE = "Mapzen terrain attribution: https://github.com/tilezen/joerd/blob/master/docs/attribution.md"
 USER_AGENT = "aegis-hazard-terrain/1.0"
 
 
@@ -81,6 +86,7 @@ class TileInfo:
     fetched_at: str
     cache_hit: bool
     size_bytes: int
+    sha256: str = ""
 
 
 def fetch_tile(latitude: float, longitude: float, timeout_s: float = 60.0) -> TileInfo:
@@ -164,26 +170,36 @@ class DemGrid:
         return self.lat_north - row * self.step_deg, self.lon_west + col * self.step_deg
 
 
-_GRID_CACHE: dict[str, tuple[int, DemGrid]] = {}
+_GRID_CACHE: dict[str, tuple[tuple, DemGrid]] = {}
+_CACHE_LOCK = threading.RLock()
 
 
 def load_grid(info: TileInfo) -> DemGrid:
-    """解压并解析瓦片；同一进程内按 (路径, mtime) 缓存，避免重复解压。"""
-    key = str(info.path.resolve())
-    mtime = info.path.stat().st_mtime_ns
-    cached = _GRID_CACHE.get(key)
-    if cached and cached[0] == mtime:
-        # 复用高程数组，但不能把首次下载的 cache_hit=False 带到后续请求。
-        grid = cached[1]
-        if grid.info != info:
-            grid = replace(grid, info=info)
-            _GRID_CACHE[key] = (mtime, grid)
-        return grid
-    try:
-        raw = gzip.decompress(info.path.read_bytes())
-    except (OSError, EOFError) as exc:
-        raise DemError(f"SRTM 瓦片解压失败：{type(exc).__name__}") from exc
+    """Keep at most four decoded tiles, including all neighbours of a corner."""
+    path = info.path.resolve()
+    key = str(path)
+    stat = path.stat()
+    stamp = (stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino, stat.st_size, info.sha256, info.name, SRTM_SIZE)
+    with _CACHE_LOCK:
+        cached = _GRID_CACHE.get(key)
+        if cached and cached[0] == stamp:
+            grid = cached[1]
+            if grid.info != info:
+                grid = replace(grid, info=info)
+                _GRID_CACHE[key] = (stamp, grid)
+            return grid
+
     expected = SRTM_SIZE * SRTM_SIZE * 2
+    try:
+        if stat.st_size > 32_000_000:
+            raise DemError(f"高程文件过大：{info.name}")
+        encoded = path.read_bytes()
+        if info.sha256 and hashlib.sha256(encoded).hexdigest() != info.sha256:
+            raise DemError(f"高程文件摘要不匹配：{info.name}")
+        with gzip.GzipFile(fileobj=io.BytesIO(encoded)) as stream:
+            raw = stream.read(expected + 1)
+    except (OSError, EOFError, zlib.error) as exc:
+        raise DemError(f"SRTM 瓦片解压失败：{type(exc).__name__}") from exc
     if len(raw) != expected:
         raise DemError(f"SRTM 瓦片尺寸异常：{len(raw)} 字节（应为 {expected}）")
     values = array.array("h")
@@ -201,11 +217,14 @@ def load_grid(info: TileInfo) -> DemGrid:
         size=SRTM_SIZE,
         lat_north=lat_north,
         lon_west=lon_west,
-        step_deg=SRTM_STEP_DEG,
+        step_deg=1.0 / (SRTM_SIZE - 1),
         values=values,
         info=info,
     )
-    _GRID_CACHE[key] = (mtime, grid)
+    with _CACHE_LOCK:
+        if key not in _GRID_CACHE and len(_GRID_CACHE) >= 4:
+            del _GRID_CACHE[next(iter(_GRID_CACHE))]
+        _GRID_CACHE[key] = (stamp, grid)
     return grid
 
 
@@ -224,6 +243,7 @@ class SubGrid:
     actual_bbox: dict
     clipped: bool
     coverage: float
+    mosaic: dict = field(default_factory=dict)
 
     def value(self, row: int, col: int) -> int:
         return self.values[row * self.width + col]
@@ -274,8 +294,8 @@ def crop(grid: DemGrid, latitude: float, longitude: float, radius: float) -> Sub
     return SubGrid(
         width=width,
         height=height,
-        lat_north=actual_lat_max,
-        lon_west=actual_lon_min,
+        lat_north=grid.lat_north - row_top * grid.step_deg,
+        lon_west=grid.lon_west + col_left * grid.step_deg,
         step_deg=grid.step_deg,
         values=values,
         info=grid.info,
@@ -296,11 +316,119 @@ def crop(grid: DemGrid, latitude: float, longitude: float, radius: float) -> Sub
     )
 
 
+def window_tiles(latitude: float, longitude: float, radius: float) -> dict[str, tuple[int, int]]:
+    """Positive-area overlaps only. HGT tiles share their outer rows and columns."""
+    if not (0 < radius <= 20 and -90 <= latitude <= 90 and -180 <= longitude <= 180):
+        raise DemError("地形中心或窗口半径超出支持范围（0–20 km）")
+    south, north, west, east = _bbox(latitude, longitude, radius)
+    if south < -90 or north > 90 or west < -180 or east > 180:
+        raise DemError("当前地形窗口不能跨极点或日期变更线")
+    return {tile_name(y, x): (y, x) for y in range(math.floor(south), math.ceil(north)) for x in range(math.floor(west), math.ceil(east))}
+
+
+def mosaic(grids: Iterable[DemGrid], latitude: float, longitude: float, radius: float) -> SubGrid:
+    """Align native posts on a global integer lattice. Never interpolate over gaps."""
+    needed = window_tiles(latitude, longitude, radius)
+    center = tile_name(latitude, longitude)
+    south, north, west, east = _bbox(latitude, longitude, radius)
+    scale = SRTM_SIZE - 1
+    top, bottom, left, right = (round(v * scale) for v in (north, south, west, east))
+    width, height = right - left + 1, top - bottom + 1
+    count = width * height
+    values = [VOID] * count
+    seen = bytearray(count)
+    overlaps = 0
+    area = 0.0
+    parts: dict[str, dict] = {}
+    primary = None
+    for grid in grids:
+        info = grid.info
+        name = info.name
+        if name not in needed or name in parts:
+            raise DemError(f"瓦片重复或不在研究窗口内：{name}")
+        y, x = needed[name]
+        if (grid.lat_north, grid.lon_west) != (y + 1, x) or grid.size != SRTM_SIZE or grid.step_deg != 1 / scale:
+            raise DemError(f"高程网格的坐标或分辨率不一致：{name}")
+        if name == center:
+            primary = info
+        area += (min(north, y + 1) - max(south, y)) * (min(east, x + 1) - max(west, x))
+        first_row = max(0, top - (y + 1) * scale)
+        last_row = min(height - 1, top - y * scale)
+        first_col = max(0, x * scale - left)
+        last_col = min(width - 1, (x + 1) * scale - left)
+        n = last_col - first_col + 1
+        missing = 0
+        for row in range(first_row, last_row + 1):
+            dest = row * width + first_col
+            src = ((y + 1) * scale - top + row) * grid.size + left + first_col - x * scale
+            line = grid.values[src : src + n].tolist()
+            if len(line) != n:
+                raise DemError(f"高程数据行不完整：{name}")
+            missing += line.count(VOID)
+            if 1 in seen[dest : dest + n]:
+                for i, v in enumerate(line):
+                    if not seen[dest + i]:
+                        continue
+                    overlaps += 1
+                    old = values[dest + i]
+                    if v == VOID:
+                        line[i] = old
+                    elif old != VOID and old != v:
+                        raise DemError(f"高程瓦片接缝冲突：{name}，行 {row} 列 {first_col + i}")
+            seen[dest : dest + n] = b"\x01" * n
+            values[dest : dest + n] = line
+        parts[name] = {"cells": n * (last_row - first_row + 1), "void": missing, "sha256": info.sha256, "url": info.source_url}
+    if primary is None:
+        raise DemError(f"研究中心缺少高程瓦片 {center}")
+    absent = sorted(needed.keys() - parts.keys())
+    valid = sum(v > VOID_THRESHOLD for v in values)
+    if not valid:
+        raise DemError("地形窗口没有有效高程样本")
+    box = {"lat_min": round(south, 6), "lat_max": round(north, 6), "lon_min": round(west, 6), "lon_max": round(east, 6)}
+    bounds = {k: [needed[t][k] for t in parts] for k in (0, 1)}
+    actual = {
+        "lat_min": round(max(south, min(bounds[0])), 6),
+        "lat_max": round(min(north, max(bounds[0]) + 1), 6),
+        "lon_min": round(max(west, min(bounds[1])), 6),
+        "lon_max": round(min(east, max(bounds[1]) + 1), 6),
+    }
+    ratio = area / ((north - south) * (east - west))
+    return SubGrid(
+        width,
+        height,
+        top / scale,
+        left / scale,
+        1 / scale,
+        values,
+        primary,
+        box,
+        actual,
+        bool(absent),
+        round(ratio, 8) if absent else 1.0,
+        {
+            "tiles": parts,
+            "missing_tiles": absent,
+            "duplicate_posts": overlaps,
+            "cells": count,
+            "valid": valid,
+            "uncovered": seen.count(0),
+            "void": count - valid - seen.count(0),
+            "width": width,
+            "height": height,
+            "radius_km": radius,
+            "requested_bbox": box,
+            "coverage_ratio": round(ratio, 8) if absent else 1.0,
+        },
+    )
+
+
 def fetch_dem(latitude: float, longitude: float, radius: float | None = None, *, timeout_s: float | None = None) -> SubGrid:
-    """一站式：定瓦片 → 缓存/下载 → 解析 → 裁剪。"""
-    info = fetch_tile(latitude, longitude, timeout_s=timeout_s or float(_env("AEGIS_TERRAIN_TIMEOUT", "60")))
-    grid = load_grid(info)
-    return crop(grid, latitude, longitude, radius if radius is not None else radius_km())
+    """Public tile loader. Offline studies use their own pinned, network-free loader."""
+    size = radius if radius is not None else radius_km()
+    tiles = window_tiles(latitude, longitude, size)
+    timeout = timeout_s or float(_env("AEGIS_TERRAIN_TIMEOUT", "60"))
+    grids = (load_grid(fetch_tile(y, x, timeout_s=timeout)) for y, x in tiles.values())
+    return mosaic(grids, latitude, longitude, size)
 
 
 __all__ = [

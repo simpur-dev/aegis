@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 import sqlite3
@@ -10,6 +9,7 @@ from contextlib import closing
 from datetime import UTC, date, datetime, timedelta, timezone
 from pathlib import Path
 
+from aegis.agents.hazards import terrain_catalog
 from aegis.agents.hazards.data_agent.tools import terrain_dem as dem
 from aegis.agents.hazards.data_agent.tools.request_area import distance_km
 from aegis.agents.hazards.data_agent.tools.vector_probe import _query_bbox
@@ -17,14 +17,36 @@ from aegis.agents.hazards.data_agent.tools.vector_probe import _query_bbox
 INDEX = Path(__file__).resolve().parents[4] / "data/research_v1/index.sqlite"
 
 
-def cached_dem(latitude: float, longitude: float, radius: float | None = None) -> dem.SubGrid:
-    name = dem.tile_name(latitude, longitude)
-    path = dem.cache_dir() / f"{name}.hgt.gz"
-    if not path.is_file():
-        raise dem.DemError(f"本机未导入高程瓦片 {name}，未联网补取")
-    stat = path.stat()
-    tile = dem.TileInfo(name, path, dem.tile_url(name), datetime.fromtimestamp(stat.st_mtime, UTC).isoformat(), True, stat.st_size)
-    return dem.crop(dem.load_grid(tile), latitude, longitude, radius if radius is not None else dem.radius_km())
+def dem_sources(db: sqlite3.Connection, lat: float, lon: float, radius: float, tiles: dict) -> dict:
+    """Only admit original index entries and independently pinned supplements."""
+    found = {}
+    for name in dem.window_tiles(lat, lon, radius):
+        filename = name + ".hgt.gz"
+        sha = _hash(db, "backend/data/terrain/dem_cache/" + filename)
+        if sha:
+            path = dem.cache_dir() / filename
+            if path.is_file():
+                stat = path.stat()
+                found[name] = {
+                    "sha256": sha,
+                    "bytes": stat.st_size,
+                    "fetched_at": datetime.fromtimestamp(stat.st_mtime, UTC).isoformat(),
+                    "supplement": False,
+                }
+        elif name in tiles and terrain_catalog.tile_path(name).is_file():
+            found[name] = {**tiles[name], "supplement": True}
+    return found
+
+
+def cached_dem(latitude: float, longitude: float, radius: float | None = None, *, sources: dict) -> dem.SubGrid:
+    """Use only files approved for this study. Check the digest of the bytes actually decoded."""
+
+    def grids():
+        for name, row in sources.items():
+            path = terrain_catalog.tile_path(name) if row["supplement"] else dem.cache_dir() / (name + ".hgt.gz")
+            yield dem.load_grid(terrain_catalog.tile_info(name, path, row))
+
+    return dem.mosaic(grids(), latitude, longitude, radius if radius is not None else dem.radius_km())
 
 
 def _summary(db: sqlite3.Connection, name: str) -> dict:
@@ -176,14 +198,12 @@ def local_environment(processed: dict, intent: dict, hazard: str, region: str) -
                 tile = dem.tile_name(lat, lon)
                 # A missing tile is a requirement, never a recorded input.
                 evidence["required_dem"] = tile + ".hgt.gz"
-                path = dem.cache_dir() / (tile + ".hgt.gz")
-                if path.is_file():
-                    with path.open("rb") as f:
-                        sha = hashlib.file_digest(f, "sha256").hexdigest()
-                    if sha == _hash(db, "backend/data/terrain/dem_cache/" + path.name):
-                        evidence["dem"] = {"tile": tile, "sha256": sha}
-                    else:
-                        evidence["issues"].append("高程瓦片与导入版本不一致")
+                manifest, tiles = terrain_catalog.active()
+                evidence["base_version"] = evidence["version"]
+                evidence["version"] = terrain_catalog.manifest_version(evidence["base_version"], manifest)
+                sources = dem_sources(db, lat, lon, dem.radius_km(), tiles)
+                if tile in sources:
+                    evidence["dem"] = {"tile": tile, "sha256": sources[tile]["sha256"], "sources": sources, "supplement_sha256": manifest}
                 w, s, e, n = _query_bbox(lat, lon, 10)
                 counts = dict(
                     db.execute(

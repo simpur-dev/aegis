@@ -58,8 +58,18 @@ def search_pages(query: str, version: str) -> dict:
     hits = []
     try:
         with closing(sqlite3.connect(INDEX.as_uri() + "?mode=ro", uri=True)) as db:
+            # A terrain study may pin a joint manifest. Resolve only that
+            # exact combination, and still verify every original document.
+            from aegis.agents.hazards import terrain_catalog
+
+            first = db.execute("SELECT version FROM documents LIMIT 1").fetchone()
+            if not first:
+                raise ValueError("文献索引为空")
+            base = first[0]
+            if version != base and version != terrain_catalog.manifest_version(base, terrain_catalog.active()[0]):
+                raise ValueError("研究清单与文献版本不匹配")
             for key, doc in DOCUMENTS.items():
-                _verify(db, key, version)
+                _verify(db, key, base)
                 # The corpus is just 78 pages. Match literals, including percent and underscores.
                 for page, text in db.execute("SELECT page,content FROM pages WHERE document=? ORDER BY page", (key,)):
                     count = sum(1 for _ in pattern.finditer(text.lower()))
@@ -128,14 +138,14 @@ def retrieve(evidence: dict, hazard: str, kind: str) -> dict:
     fallback = {"bibliography": refs, "citations": [], "citation_status": "unavailable"}
     if not INDEX.is_file():
         return {**fallback, "citation_note": "本机未建立正文索引，仅列出已登记的文献。"}
-    citations = []
+    citations: list[dict] = []
     query = re.sub(r"\s+", "", str(evidence.get("literature_query") or "")[:2000]).lower()
     try:
         with closing(sqlite3.connect(INDEX.as_uri() + "?mode=ro", uri=True)) as db:
             for key in (hazard, "general"):
                 if key not in DOCUMENTS:
                     continue
-                ref = _verify(db, key, evidence.get("version", ""))
+                ref = _verify(db, key, evidence.get("base_version", evidence.get("version", "")))
                 if ref not in refs:
                     raise ValueError("未登记的文献")
                 citations.append({**ref, "number": len(citations) + 1, **_select(db, key, hazard, kind, query)})

@@ -58,7 +58,21 @@ def _terrain(study: dict, data: dict, evidence: dict) -> bool:
         study["limitations"].append(terrain.get("reason") or "无可核验的地形数据。")
         return False
     dem = evidence["dem"]
-    study["sources"].append({"file": dem["tile"] + ".hgt.gz", "sha256": dem["sha256"]})
+    mosaic = (terrain.get("coverage") or {}).get("mosaic")
+    if mosaic:
+        study["terrain_window"] = mosaic
+        study["terrain_manifest"] = dem.get("supplement_sha256", "")
+        for tile, part in mosaic["tiles"].items():
+            source = dem["sources"][tile]
+            study["sources"].append({"file": tile + ".hgt.gz", "sha256": part["sha256"], "supplement": source["supplement"]})
+        study["findings"].append(
+            f"按 1 角秒原始格网读取 {len(mosaic['tiles'])} 张高程瓦片，去重 {mosaic['duplicate_posts']} 个边界点，"
+            f"有效 {mosaic['valid']} / {mosaic['cells']} 点。"
+        )
+        if mosaic["void"]:
+            study["limitations"].append(f"窗口有 {mosaic['void']} 个无效高程点，未插值填充。")
+    else:
+        study["sources"].append({"file": dem["tile"] + ".hgt.gz", "sha256": dem["sha256"]})
     elev = terrain["elevation_statistics"]["elevation_m"]
     slope = terrain["terrain_features"].get("slope", {})
     hydrology = terrain.get("hydrological_features") or {}
@@ -71,7 +85,7 @@ def _terrain(study: dict, data: dict, evidence: dict) -> bool:
     _add(study, "主沟道长度", channel.get("main_length_km"), "km")
     radius = (terrain.get("processing_parameters") or {}).get("radius_km")
     window = f"地形窗口半径 {radius} km" if radius else "地形窗口"
-    study["findings"].append(f"{window}，海拔 {elev['min']} 至 {elev['max']} m。SRTM 栅格统计不能外推到整个行政区。")
+    study["findings"].append(f"{window}，海拔 {elev['min']} 至 {elev['max']} m。局部高程统计不能外推到整个行政区。")
     if channel.get("gradient", {}).get("m_per_km") is not None:
         study["findings"].append(f"采用填洼和 D8 汇流算法提取局部沟道，平均比降 {channel['gradient']['m_per_km']} m/km。")
     coverage = terrain.get("coverage") or {}
@@ -86,7 +100,9 @@ def _terrain(study: dict, data: dict, evidence: dict) -> bool:
                 tile_name(lat, lon)
                 for lat in range(floor(box["lat_min"]), ceil(box["lat_max"]))
                 for lon in range(floor(box["lon_min"]), ceil(box["lon_max"]))
-            } - {dem["tile"]}
+            } - (set(mosaic["tiles"]) if mosaic else {dem["tile"]})
+            if mosaic:
+                other = set(mosaic["missing_tiles"])
             if other:
                 note += "未纳入计算的相邻瓦片为 " + "、".join(name + ".hgt.gz" for name in sorted(other)) + "。"
         study["limitations"].append(note)

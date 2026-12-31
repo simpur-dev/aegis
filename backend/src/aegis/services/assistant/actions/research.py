@@ -194,8 +194,8 @@ class ResearchStart(Action):
         )
         try:
             if current_access():
-                project_study(request.model_dump())
-                if not ctx.input_version or ctx.input_version != await asyncio.to_thread(input_version):
+                kind = project_study(request.model_dump())
+                if not ctx.input_version or ctx.input_version != await asyncio.to_thread(input_version, kind):
                     raise ActionError("E_RESEARCH_VERSION", "研究输入版本已变化或无法核验，请重新发起研究。")
                 request._approved_version = ctx.input_version
             record = await self._submit(request)

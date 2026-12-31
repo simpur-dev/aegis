@@ -28,6 +28,27 @@ $env:AEGIS_HAZARD_DATA_SOURCE_MODE = 'real'
 
 模拟运行时不会将空交付标记为专题研究成功。离线专题采用本地确定性处理，不请求外部模型。报告中的文件名、哈希及统计可复核。
 
+## 补充地形与逐点核验
+
+2026-12-31 从 [AWS 开放数据目录的 Mapzen Terrain Tiles](https://registry.opendata.aws/terrain-tiles/) 获取 [Skadi 高程瓦片](https://github.com/tilezen/joerd/blob/master/docs/formats.md)。来源含 USGS 分发的 SRTM 等开放高程资料，见[提供方署名说明](https://github.com/tilezen/joerd/blob/master/docs/attribution.md)。仅供地形背景研究，不能据此推断某次灾害发生时的地表状态。
+
+已登记的 36 个中心各取半径参数 8 km 的外接矩形，共涉及 32 张瓦片，其中 7 张在原始导入包中。补充的 25 张压缩文件约 402 MiB。原始缓存 `backend/data/terrain/dem_cache` 和原始研究索引都保持只读。补充包在 `backend/data/terrain/dem_supplement`，不进入 Git。锁定的文件长度、SHA-256、来源和下载时间保存在 [terrain_skadi.json](../backend/scripts/terrain_skadi.json)。
+
+先完成原始研究资料的[登记核验](智能助手_S2权限与证据.md)。从仓库根目录进入后端执行下列命令，最后一步指定一个尚不存在的报告文件。只复核已下载的本地补充包时可省去 `--download`。
+
+```powershell
+Set-Location backend
+$env:PYTHONPATH = (Resolve-Path src).Path
+.venv/Scripts/python.exe scripts/prepare_terrain.py --download
+if ($LASTEXITCODE -ne 0) { throw '高程补充包未通过核验' }
+.venv/Scripts/python.exe scripts/verify_terrain_windows.py --out ../reports/terrain-windows.json
+```
+
+- 下载器仅从登记的 AWS 路径取数。校验压缩摘要、解压尺寸、研究窗口和接缝后，原子发布补充清单。中途退出可重跑，不会把暂存文件作为可用数据。
+- `terrain_dem.mosaic` 采用 3601 × 3601 的有符号大端整数网格，西北起算，间隔 1 角秒。对齐到同一经纬度格点，只读取交叠窗口。同位置等值去重，一侧缺测时保留另一侧的有效值，双方缺测保持空洞。有效值冲突时停止地形计算。不会平滑或插值。缺少相邻瓦片时，报告保留缺口和实际覆盖率。
+- 独立核验程序用 `struct.unpack_from` 直接读取原始文件，逐行逐点复核并再次检查共用边界。8 km 覆盖结论仅适用于登记窗口。其他半径、中心和行政区全境需要另验。
+- 例句为「发起八宿县崩塌危岩地形研究，关注坡度」。完成两次同口径研究后，发送「对比八宿县最近两次已完成的崩塌危岩地形研究任务」，再点「查看本次处理批次」。原始资料和补充清单共同确定新地形研究的版本。旧记录只按当时保存的窗口核验，不重新计算。
+
 ## 文献检索与核对
 
 在研究请求中写下关注的因素。选择波密县和雪崩，输入「关注风运雪对雪层的影响」。运行后在「文献与方法依据」查看摘录、所在章节和刊页，展开「出版信息与原件校验」查看 DOI 和原件路径。选择冰湖溃决时可试「NDWI 与人工目视解译」，泥石流可试「对照 3.2 气象水文，核实降雨资料」。研究报告、Markdown 和 HTML 使用同一组编号。旧报告保留运行时的资料版本，重新运行才会生成新引文。

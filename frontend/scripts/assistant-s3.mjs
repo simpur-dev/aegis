@@ -44,6 +44,15 @@ try {
     }
     const vis = (id) => page.locator('[data-testid="' + id + '"]:visible').last()
     page.setDefaultTimeout(14000)
+    await page.addInitScript(() => {
+      const original = window.fetch.bind(window)
+      window.fetch = async (...args) => {
+        const response = await original(...args)
+        if (new URL(response.url).pathname === '/api/v1/assistant/chat')
+          window.latestChat = response.clone().text().catch(() => '')
+        return response
+      }
+    })
     await page.route('**/*', (route) =>
       new URL(route.request().url()).hostname === '127.0.0.1' ? route.continue() : route.abort(),
     )
@@ -58,11 +67,21 @@ try {
       await vis('access-login').click()
       await vis('access-project').waitFor()
       async function send(question) {
+        await page.evaluate(() => { window.latestChat = null })
         await vis('field-message').fill(question)
         const res = page.waitForResponse((r) => r.url().endsWith('/assistant/chat'))
         await vis('send').click()
-        if (!(await res).ok()) throw Error('chat failed')
+        const response = await res
+        if (!response.ok()) throw Error('chat failed')
         await vis('send').waitFor()
+        await page.waitForFunction(() => Boolean(window.latestChat))
+        return page.evaluate(() => window.latestChat)
+      }
+      function stream(body) {
+        const events = body.split(/\r?\n/).filter((line) => line.startsWith('data:')).map((line) => JSON.parse(line.slice(5)))
+        assert.equal(events[0].llm_configured, false)
+        assert.equal(events.at(-1).type, 'done')
+        return events
       }
       await send('预警 ' + params.warning + ' 为什么触发，还有哪些任务未完成？用的是哪批数据？')
       await page.locator('.duty-status:visible').last().waitFor()
@@ -112,7 +131,11 @@ try {
         assert.equal(await vis('access-project').inputValue(), 'paper')
         assert.equal(await page.getByTestId('frame-answer').count(), 0)
         assert.equal(await page.locator('.turn__user').count(), 0)
-        await send(question)
+        const follow = await stream(await send(question))
+        const intent = follow.find((event) => event.type === 'intent')
+        assert.equal(intent.action, 'research.query')
+        // The handoff explicitly writes the original research.query default into the prompt.
+        if (width === 1440) assert.deepEqual(intent.args, { limit: 5 })
         await vis('assistant-research-run').waitFor()
         await vis('frame-answer').waitFor()
         const items = page.getByTestId('assistant-research-run')
@@ -120,15 +143,23 @@ try {
         if (width === 390) for (const item of await items.allTextContents()) assert.match(item, /波密县.*泥石流/)
         await vis('access-project').selectOption('')
         await page.getByTestId('assistant-research-run').first().waitFor({ state: 'detached' })
+        return { action: intent.action, args: intent.args, count: follow.find((f) => f.type === 'result').research_runs.length }
       }
       if (width === 1440) {
         const pairs = []
+        const expected = {
+          'agent.list': {}, 'metric.report': {}, 'warning.list': { limit: 10 }, 'chain.list': { limit: 8 },
+          'station.list': { region_code: '540121', limit: 20 }, 'history.query': { region_code: '540121' }, 'research.query': {},
+        }
         for (const [q, a] of params.singles)
           for (const [r, b] of params.singles) {
             if (a === b) continue
             const start = performance.now()
             const question = q + '，并' + r
-            await send(question)
+            const events = stream(await send(question))
+            const planned = events.filter((e) => e.type === 'intent').sort((x, y) => x.step_index - y.step_index)
+            assert.deepEqual(planned.map((f) => f.action), [a, b])
+            for (const f of planned) assert.deepEqual(f.args, expected[f.action])
             const turn = page.locator('.turn:visible').filter({ hasText: question }).last()
             const answer = turn.locator('[data-testid="frame-answer"] .body')
             await answer.waitFor()
@@ -163,8 +194,8 @@ try {
               assert.equal(results.some(matches), i !== denied, question)
             }
             await process.locator('summary').click()
-            if (denied >= 0) await followResearch(turn, !pairs.some((p) => p.restricted))
-            pairs.push({ actions: [a, b], restricted: denied >= 0, ms })
+            const follow = denied >= 0 ? await followResearch(turn, !pairs.some((p) => p.restricted)) : undefined
+            pairs.push({ question, actions: [a, b], args: planned.map((f) => f.args), restricted: denied >= 0, follow, ms })
           }
         assert.equal(pairs.length, 42)
         writeFileSync(join(params.out, 'pairs.json'), JSON.stringify(pairs, null, 2))
@@ -212,6 +243,27 @@ try {
       assert.match(await changes.innerText(), /引用段落不同/)
       assert.match(await changes.innerText(), /14/)
       assert.match(await changes.innerText(), /25/)
+      await send('对比八宿县最近两次已完成的崩塌危岩地形研究任务')
+      const terrainLink = page.locator('.run:visible').filter({ hasText: '八宿县' }).locator('a[href*="research_batch"]').first()
+      await terrainLink.waitFor()
+      const terrainRun = new URL(await terrainLink.evaluate((a) => a.href)).searchParams.get('research_run')
+      const realTiles = JSON.parse(readFileSync(join(params.out, 'terrain-runs.json'), 'utf8'))[terrainRun]
+      assert.equal(realTiles.length, 4)
+      await terrainLink.click()
+      const window = page.getByLabel('高程处理窗口')
+      await window.waitFor()
+      assert.match(await window.innerText(), /4 张瓦片/)
+      assert.match(await window.innerText(), /窗口完整覆盖/)
+      const selectedTile = page.locator('.evidence details').filter({ hasText: 'N30E097.hgt.gz' }).first()
+      await selectedTile.locator('summary').click()
+      assert.match(await selectedTile.innerText(), /terrain_dem.mosaic/)
+      for (const row of realTiles) assert.ok((await vis('run-evidence').textContent()).includes(row.sha256))
+      await window.evaluate((el) => el.scrollIntoView({ block: 'start', behavior: 'instant' }))
+      await shot('terrain-window')
+      await selectedTile.scrollIntoViewIfNeeded()
+      await shot('terrain-tile')
+      await page.goBack()
+      await terrainLink.waitFor()
       await vis('access-project').selectOption('alpha')
       await page.waitForTimeout(300)
       await send('对比波密最近两次已完成的泥石流历史灾害分析研究任务')

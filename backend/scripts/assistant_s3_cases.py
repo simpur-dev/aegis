@@ -70,11 +70,31 @@ HAZARDS = (("debris_flow", "泥石流"), ("avalanche", "雪崩"), ("lake_outburs
 ROOT = Path(__file__).resolve().parents[2]
 
 
+# New subject pairs, distinct from the March terrain group. Reuse neither
+# its runs nor its dates. Four counties recur with a different research hazard.
+ADDITIONAL = (*REGIONS[5:], "波密县", "八宿县", "朗县", "萨迦县", "边坝县")
+
+
+def subjects(holdout):
+    if holdout == "additional":
+        return ADDITIONAL
+    return TERRAIN if holdout else REGIONS
+
+
 def freeze(out: Path, holdout):
     files = [
         *sorted((ROOT / "backend/src/aegis/services/assistant").rglob("*.py")),
         ROOT / "backend/src/aegis/api/assistant_api.py",
         ROOT / "backend/src/aegis/services/runs/store.py",
+        ROOT / "backend/src/aegis/services/runs/service.py",
+        ROOT / "backend/src/aegis/services/runs/evidence.py",
+        ROOT / "backend/src/aegis/agents/hazards/terrain_catalog.py",
+        ROOT / "backend/src/aegis/agents/hazards/literature.py",
+        ROOT / "backend/src/aegis/agents/hazards/data_agent/tools/terrain_dem.py",
+        ROOT / "backend/src/aegis/agents/hazards/data_agent/tools/terrain_features.py",
+        ROOT / "backend/src/aegis/agents/hazards/data_agent/nodes/data_output_node.py",
+        ROOT / "backend/src/aegis/agents/hazards/feedback_agent/study_audit.py",
+        ROOT / "backend/scripts/terrain_skadi.json",
         ROOT / "backend/src/aegis/agents/hazards/research_agent/studies.py",
         ROOT / "backend/src/aegis/agents/hazards/offline_assets.py",
         ROOT / "backend/scripts/assistant_s3.py",
@@ -86,8 +106,14 @@ def freeze(out: Path, holdout):
         "routes": ["duty", "research"],
         "cases_per_kind": 5,
         "categories": KINDS,
-        "duty": "one row per UTC day starting March 2022" if holdout else "one row per month, oldest 20 months",
-        "research": TERRAIN if holdout else REGIONS,
+        "duty": (
+            "one row per UTC day starting July 2022"
+            if holdout == "additional"
+            else "one row per UTC day starting March 2022"
+            if holdout
+            else "one row per month, oldest 20 months"
+        ),
+        "research": subjects(holdout),
         "study": "terrain" if holdout else "history",
         "local_dem": holdout,
         "hazards": HAZARDS,
@@ -113,7 +139,7 @@ async def rain_cases(ctn, client, holdout):
             dataset,
             version,
             "day" if holdout else "month",
-            datetime(2022, 3, 1, tzinfo=UTC) if holdout else datetime(2019, 1, 1, tzinfo=UTC),
+            datetime(2022, 7 if holdout == "additional" else 3, 1, tzinfo=UTC) if holdout else datetime(2019, 1, 1, tzinfo=UTC),
         )
     assert len(records) == 20
     cases = []
@@ -163,8 +189,29 @@ async def create_case(client, ledger, region, hazard, label, holdout):
         assert study["region"] == region and study["kind"] == kind and study.get("sources")
         assert frozen["status"] == "verified" and frozen["inputs"] and frozen["outputs"]
         assert all(r["steps"] and r["version"] == study["version"] for r in frozen["inputs"])
+        if holdout:
+            window = study.get("terrain_window", {})
+            tiles = [r for r in frozen["inputs"] if r["file"].endswith(".hgt.gz")]
+            assert status == "completed" and window and not window["missing_tiles"], (
+                region,
+                status,
+                study["summary"],
+                study["limitations"],
+            )
+            assert window["valid"] == window["cells"] == window["width"] * window["height"]
+            assert len(tiles) == len(window["tiles"]) > 0
+            assert sum(r["terrain"]["tile_cells"] for r in tiles) - window["duplicate_posts"] == window["cells"]
+            for item in tiles:
+                name = Path(item["file"]).name.removesuffix(".hgt.gz")
+                assert item["sha256"] == window["tiles"][name]["sha256"]
+                assert any(step["tool"] == "terrain_dem.mosaic" for step in item["steps"])
+                if item["dataset_id"] == "research-skadi":
+                    assert item["artifact_sha256"] == study["terrain_manifest"]
+            web = (await client.get(f"{base}/{rid}/evidence", headers=PROJECT)).raise_for_status().json()
+            assert web["inputs"] == frozen["inputs"]
         refs.append(
             {
+                **({"window": window, "terrain_receipts": tiles} if holdout else {}),
                 "id": rid,
                 "status": status,
                 "metrics": study["metrics"],
@@ -290,7 +337,10 @@ async def evaluate(ctn, client, out, ledger, holdout=False):
     rain = await rain_cases(ctn, client, holdout)
     print("S3: 20 separate historical observation windows ready", flush=True)
     studies = []
-    for index, region in enumerate(TERRAIN if holdout else REGIONS):
+    if holdout == "additional":
+        assert len(set(ADDITIONAL)) == len(TERRAIN) == 20
+        assert all(region != old or i % 5 != j % 5 for i, region in enumerate(ADDITIONAL) for j, old in enumerate(TERRAIN))
+    for index, region in enumerate(subjects(holdout)):
         studies.append(await create_case(client, ledger, region, *HAZARDS[index % 5], holdout))
         if len(studies) % 5 == 0:
             print("S3 research pairs", len(studies), flush=True)

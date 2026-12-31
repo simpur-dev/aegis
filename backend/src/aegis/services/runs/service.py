@@ -125,7 +125,7 @@ class RunService:
         access = current_access()
         if access is not None:
             request = {**request, "study_kind": project_study(request)}
-        pinned = await asyncio.to_thread(input_version)
+        pinned = await asyncio.to_thread(input_version, request.get("study_kind"))
         if access is not None and not pinned:
             raise ProjectStudyError("离线研究索引或原件未完成校验，无法启动项目研究。")
         if approved_version and pinned != approved_version:
@@ -189,7 +189,9 @@ class RunService:
             # The job can have spent minutes waiting for a concurrency slot.
             access = current_access()
             if access is not None:
-                if not context.pinned_version or context.pinned_version != await asyncio.to_thread(input_version):
+                if not context.pinned_version or context.pinned_version != await asyncio.to_thread(
+                    input_version, payload.get("study_kind")
+                ):
                     raise ProjectStudyError("排队期间资料版本已更改，未执行研究。")
                 if not access.can_start or not await access.valid():
                     raise PermissionError("排队期间项目权限已变化，未执行研究。")

@@ -140,6 +140,11 @@ export interface RunEvidence {
   inputs: Array<{
     dataset_id: string; version: string; batch_id: string; file: string; page?: number; sha256: string; excerpt_sha256?: string
     agent: string; step: string; artifact: string; artifact_sha256: string; steps: Array<{name: string; tool: string}>
+    terrain?: {
+      url: string; tile_cells: number; tile_void: number; duplicate_posts: number
+      width: number; height: number; valid: number; void: number; uncovered: number
+      radius_km: number; coverage_ratio: number; missing_tiles: string[]
+    }
   }>
   outputs: Array<{agent: string; sha256: string}>
 }

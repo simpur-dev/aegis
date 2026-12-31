@@ -57,8 +57,8 @@ async def isolated(tmp_path, monkeypatch):
     monkeypatch.setattr(reviews, "_review_store", review)
     monkeypatch.setenv("AEGIS_HAZARD_IMAGE_DIR", str(tmp_path / "images"))
     monkeypatch.setattr(user_image, "_image_store", {})
-    monkeypatch.setattr(runs, "input_version", lambda: VERSION)
-    monkeypatch.setattr(research, "input_version", lambda: VERSION)
+    monkeypatch.setattr(runs, "input_version", lambda kind=None: VERSION)
+    monkeypatch.setattr(research, "input_version", lambda kind=None: VERSION)
     app = FastAPI()
     for router in (hazards, hazards_review, hazards_image):
         app.include_router(router.build_router())
@@ -197,7 +197,7 @@ async def test_recheck_after_queue_before_dispatch(isolated, monkeypatch, change
         assert row["input_version"] == VERSION
         assert service.store.get(key)["request"]["input_version"] == VERSION
         if change == "version":
-            monkeypatch.setattr(runs, "input_version", lambda: "2" * 64)
+            monkeypatch.setattr(runs, "input_version", lambda kind=None: "2" * 64)
         semaphore.release()
         await asyncio.gather(*service._tasks.values())
         if change == "none":
@@ -216,7 +216,7 @@ async def test_approved_study_cannot_use_a_replaced_index(isolated, monkeypatch)
     action = research.ResearchStart(lambda req: submit_research_run(ctn, req), lambda area: area)
     params = research.ResearchStartParams(**STUDY)
     with identity("a"):
-        monkeypatch.setattr(runs, "input_version", lambda: "3" * 64)
+        monkeypatch.setattr(runs, "input_version", lambda kind=None: "3" * 64)
         with pytest.raises(ActionError):
             await action.execute(ResolvedTargets(), params, ActionContext(session_id="test", input_version=VERSION))
         assert not service.list()
@@ -234,7 +234,7 @@ def test_evidence_binds_actual_files_and_immutable_outputs(monkeypatch):
             "a/guide.pdf": {"dataset_id": "doc", "sha256": "s", "document": "guide", "excerpts": {"e": 3}},
         },
     }
-    monkeypatch.setattr(evidence, "_registry", lambda: (VERSION, registry))
+    monkeypatch.setattr(evidence, "_registry", lambda kind=None: (VERSION, registry))
     study = {
         "version": "dataset-v1",
         "sources": [{"file": "data.csv", "sha256": "d"}],

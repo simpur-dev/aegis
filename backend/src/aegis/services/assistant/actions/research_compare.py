@@ -7,6 +7,7 @@ import re
 from collections import defaultdict
 from pathlib import PurePosixPath
 
+from aegis.agents.hazards import terrain_catalog
 from aegis.agents.hazards.hazard_registry import HAZARD_CN_NAME
 from aegis.services.assistant.actions.research_filters import region_names
 from aegis.services.runs.evidence import digest, recorded_sources
@@ -72,15 +73,55 @@ def _snapshot(store: RunStore, run_id: str) -> dict:
         or study.get("hazard") != HAZARD_CN_NAME[run["hazard_type"]]
         or any(
             study.get(k) != final.get(k)
-            for k in ("kind", "version", "region", "hazard", "metrics", "sources", "citations", "citation_status")
+            for k in (
+                "kind",
+                "version",
+                "region",
+                "hazard",
+                "metrics",
+                "sources",
+                "citations",
+                "citation_status",
+                "terrain_window",
+                "terrain_manifest",
+            )
         )
     ):
         return _gap("研究产物与最终报告的范围、指标或引用不一致。")
     manifest = study.get("version")
+    window = study.get("terrain_window") or {}
+    # Older verified runs store their footprint only in the hashed data-agent output.
+    # Never infer it from the current region dictionary or a newly installed tile.
+    terrain = (report.get("data_result") or {}).get("terrain") or {}
+    coverage = terrain.get("coverage") or {}
+    footprint = coverage.get("requested_bbox")
+    if request["study_kind"] in terrain_catalog.KINDS and (
+        not terrain.get("available")
+        or coverage.get("clipped") is not False
+        or coverage.get("coverage_ratio") != 1
+        or not footprint
+        or set(footprint) != {"lat_min", "lat_max", "lon_min", "lon_max"}
+        or (coverage.get("mosaic") or {}) != window
+    ):
+        return _gap("原始数据回执没有可核实的完整地形窗口。")
+    if window and (
+        window.get("requested_bbox") != footprint
+        or window.get("coverage_ratio") != 1
+        or window.get("missing_tiles")
+        or window.get("valid") != window["width"] * window["height"]
+        or {source["file"]: source["sha256"] for source in study["sources"] if source["file"].endswith(".hgt.gz")}
+        != {name + ".hgt.gz": row["sha256"] for name, row in window["tiles"].items()}
+    ):
+        return _gap("研究窗口覆盖或高程来源不完整，无法比较地形。")
     refs = recorded_sources(report)
     if not manifest or len(refs) != len(receipt["inputs"]):
         return _gap("原报告缺少可逐项核对的输入清单。")
     for index, (item, (agent, tool, source)) in enumerate(zip(receipt["inputs"], refs, strict=True)):
+        artifact = "literature.sqlite" if tool == "literature.retrieve" else "index.sqlite"
+        if source.get("supplement"):
+            artifact = terrain_catalog.ARTIFACT
+            if not source["file"].endswith(".hgt.gz") or item.get("artifact_sha256") != study.get("terrain_manifest"):
+                return _gap("补充地形清单与报告中的登记版本不一致。")
         if (
             item.get("version") != manifest
             or not all(item.get(k) for k in ("dataset_id", "file", "batch_id", "agent", "step"))
@@ -95,7 +136,7 @@ def _snapshot(store: RunStore, run_id: str) -> dict:
             or not all(re.fullmatch("[a-f0-9]{64}", item.get(k) or "") for k in ("sha256", "artifact_sha256"))
             or not item.get("steps")
             or item["steps"][-1].get("tool") != tool
-            or item.get("artifact") != ("literature.sqlite" if tool == "literature.retrieve" else "index.sqlite")
+            or item.get("artifact") != artifact
             or not re.fullmatch(r"register_[a-f0-9]{32}", item["batch_id"])
         ):
             return _gap("输入版本、文件摘要或处理批次缺失或不一致。")
@@ -138,6 +179,7 @@ def _snapshot(store: RunStore, run_id: str) -> dict:
         "hazard": run["hazard_type"],
         "study": request["study_kind"],
         "manifest": manifest,
+        "window": footprint if request["study_kind"] in terrain_catalog.KINDS else None,
         "quality": {key: cleaning.get(key) for key in ("total_input", "total_output", "duplicates_removed")},
         "version": version,
         "batches": sorted(batches),
@@ -194,6 +236,8 @@ def compare_runs(store: RunStore, run_ids: list[str]) -> dict:
         return _gap("地区或灾种不一致，请选择同一范围的两项研究。")
     if left["study"] != right["study"]:
         return _gap("两次研究的目标不同，不能直接比较。请选择同一种研究类型。")
+    if left["window"] != right["window"] or (left["study"] in terrain_catalog.KINDS and not left["window"]):
+        return _gap("两次研究的高程窗口不同或未登记，不能比较地形。")
     a, b = left["inputs"], right["inputs"]
     keys = sorted(a.keys() | b.keys())
     changes = [changeset for key in keys if (changeset := _input_diff(key, a.get(key, []), b.get(key, [])))]

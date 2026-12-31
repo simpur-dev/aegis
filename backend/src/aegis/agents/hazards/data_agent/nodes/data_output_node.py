@@ -121,7 +121,10 @@ def data_output_node(state: DataAgentState) -> dict[str, Any]:
         from aegis.agents.hazards.offline_assets import cached_dem, local_environment
 
         environment = local_environment(processed_data_out, intent, hazard_type, str(state.get("region") or ""))
-        terrain_options["loader"] = cached_dem
+        from functools import partial
+
+        sources = (environment["offline"].get("dem") or {}).get("sources", {})
+        terrain_options["loader"] = partial(cached_dem, sources=sources)
     # 历史案例聚合放到地形之后做：跨区域相似案例要用本区地形做可比条件（见下方聚合块）。
 
     if not kind:

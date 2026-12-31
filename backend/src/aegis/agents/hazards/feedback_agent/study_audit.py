@@ -18,7 +18,10 @@ def audit_study(data: dict, study: dict, hazard: str, event_id: str) -> dict:
     expected = sorted(events, key=lambda e: str(e.get("time") or ""), reverse=True)[:20]
     files = list(env.get("files", [])) + env.get("vectors", []) + env.get("inventory", [])
     if env.get("dem"):
-        files.append({"file": env["dem"]["tile"] + ".hgt.gz", "sha256": env["dem"]["sha256"]})
+        if "sources" in env["dem"]:
+            files.extend({"file": t + ".hgt.gz", "sha256": row["sha256"]} for t, row in env["dem"]["sources"].items())
+        else:
+            files.append({"file": env["dem"]["tile"] + ".hgt.gz", "sha256": env["dem"]["sha256"]})
     if env.get("samples"):
         files.append({"file": env["samples"]["path"], "sha256": env["samples"]["sha256"]})
     if env.get("rain", {}).get("file"):
@@ -76,6 +79,20 @@ def audit_study(data: dict, study: dict, hazard: str, event_id: str) -> dict:
     if env.get("dem"):
         terrain = data.get("terrain") or {}
         if terrain.get("available"):
+            if "sources" in env["dem"]:
+                window = (terrain.get("coverage") or {}).get("mosaic") or {}
+                actual = {t: row["sha256"] for t, row in window.get("tiles", {}).items()}
+                cited = {row["file"].removesuffix(".hgt.gz"): row["sha256"] for row in study["sources"] if row["file"].endswith(".hgt.gz")}
+                checks.append(
+                    (
+                        "拼接输入和全部引用逐片一致",
+                        bool(actual)
+                        and actual == cited == {t: row["sha256"] for t, row in env["dem"]["sources"].items()}
+                        and study.get("terrain_window") == window
+                        and window.get("valid") == terrain["data_quality"]["valid_cells"]
+                        and study.get("terrain_manifest") == env["dem"]["supplement_sha256"],
+                    )
+                )
             checks.append(("地形瓦片与读取记录一致", terrain["dem"]["tile"] == env["dem"]["tile"] and terrain["dem"]["cache_hit"]))
     failed = [name for name, ok in checks if not ok]
     return {

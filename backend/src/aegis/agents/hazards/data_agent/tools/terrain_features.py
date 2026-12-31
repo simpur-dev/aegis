@@ -296,6 +296,7 @@ def build_terrain(
         "actual_bbox": sub.actual_bbox,
         "clipped": sub.clipped,
         "coverage_ratio": sub.coverage,
+        "mosaic": sub.mosaic,
         "tile": sub.info.name,
     }
     result = {

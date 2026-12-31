@@ -83,22 +83,23 @@ class ExecutionOutcome:
 log = logging.getLogger("aegis.services.assistant.executor")
 
 
-async def _version() -> str:
+async def _version(arguments: dict) -> str:
+    from aegis.agents.hazards.study_kind import classify_study
     from aegis.services.runs.evidence import input_version
 
-    version = await asyncio.to_thread(input_version)
+    version = await asyncio.to_thread(input_version, classify_study(arguments.get("user_request", "")))
     if not version:
         raise ActionError("E_ACTION_UNAVAILABLE", "尚无可核对的科研输入版本，请先核查资料回执。")
     return version
 
 
-async def _bound_scope(preview: dict[str, Any], name: str) -> dict[str, Any]:
+async def _bound_scope(preview: dict[str, Any], name: str, arguments: dict) -> dict[str, Any]:
     access = current_access()
     if not access:
         return preview
     bound = {**preview, "access": access.binding()}
     if name == "research.start":
-        bound["input_version"] = await _version()
+        bound["input_version"] = await _version(arguments)
     if not await access.valid():
         raise ActionError("E_ACTION_NOT_ALLOWED", "当前人员或项目权限已变更。")
     return bound
@@ -198,7 +199,7 @@ class Executor:
             space_id=ctx.space_id,
             utterance=ctx.utterance[:500],
             resolved_args=arguments,
-            impact_scope=await _bound_scope({}, action.spec.name),
+            impact_scope=await _bound_scope({}, action.spec.name, arguments),
             expires_in_seconds=3600,
             idempotency_key=scoped_key(ctx.idempotency_key),
             # intent 审计行与动作行同事务（对照 _gate 同构）：幂等重放时台账丢弃该行，
@@ -268,7 +269,7 @@ class Executor:
             if access:
                 if not await access.valid():
                     raise ActionError("E_ACTION_NOT_ALLOWED", "访问范围已变更，请重新核实授权。")
-                if access.project_id and record["impact_scope"].get("input_version") != await _version():
+                if access.project_id and record["impact_scope"].get("input_version") != await _version(params.model_dump()):
                     raise ActionError("E_ACTION_CONFLICT", "研究输入已更改，请重新发起并核实提案。")
         except ActionError as exc:
             # 越权/参数/目标失败也要留痕：有台账时 intent 行已随提案落库，这里补一行 rejected 凑成对。
@@ -372,7 +373,7 @@ class Executor:
             space_id=ctx.space_id,
             utterance=ctx.utterance,
             resolved_args=arguments,
-            impact_scope=await _bound_scope(preview.as_dict(), action.spec.name),
+            impact_scope=await _bound_scope(preview.as_dict(), action.spec.name, arguments),
             expires_in_seconds=self._ttl,
             idempotency_key=scoped_key(ctx.idempotency_key),
             review_required=self._reviews.votes_required(action.spec),

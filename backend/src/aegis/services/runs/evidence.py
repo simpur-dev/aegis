@@ -5,9 +5,12 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+from datetime import UTC, datetime
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
+
+from aegis.agents.hazards import terrain_catalog
 
 log = logging.getLogger(__name__)
 ROOT = Path(__file__).resolve().parents[5]
@@ -44,7 +47,7 @@ def artifacts() -> dict:
     return {"manifest": fingerprint(MANIFEST), "indexes": {key: fingerprint(ASSETS / key) for key in INDEXES}}
 
 
-def _registry() -> tuple[str, dict]:
+def _registry(kind: str | None = None) -> tuple[str, dict]:
     expected = artifacts()
     entry = REGISTRY / (digest(expected) + ".json")
     raw = entry.read_bytes()
@@ -55,13 +58,34 @@ def _registry() -> tuple[str, dict]:
     for name, source in registry["sources"].items():
         if fingerprint(source_path(name)) != source["sha256"]:
             raise ValueError("原件已更改")
-    return hashlib.sha256(raw).hexdigest(), registry
+    base = hashlib.sha256(raw).hexdigest()
+    if kind not in terrain_catalog.KINDS:
+        return base, registry
+    overlay, tiles = terrain_catalog.active()
+    if not overlay:
+        return base, registry
+    for tile, meta in tiles.items():
+        path = terrain_catalog.tile_path(tile)
+        relative = path.relative_to(ROOT).as_posix()
+        if f"backend/data/terrain/dem_cache/{path.name}" in registry["sources"] or fingerprint(source_path(relative)) != meta["sha256"]:
+            raise ValueError("补充瓦片冲突或与登记版不符")
+        registry["sources"][relative] = {"dataset_id": "research-skadi", "sha256": meta["sha256"], "supplement": True}
+    # One joint validation batch, while the original document and SQLite versions stay unchanged.
+    version = digest({"base": base, "supplement": overlay})
+    registry["artifacts"]["indexes"][terrain_catalog.ARTIFACT] = overlay
+    registry["artifacts"]["manifest"] = terrain_catalog.manifest_version(expected["manifest"], overlay)
+    published = (terrain_catalog.DIRECTORY / terrain_catalog.ARTIFACT).stat().st_mtime
+    registry["registered_at"] = datetime.fromtimestamp(published, UTC).isoformat()
+    registry["batch_id"] = "register_" + version[:32]
+    registry["base_registration"] = base
+    registry["steps"].append({"name": "核验高程补充清单与原始登记版", "tool": "terrain_catalog.active / fingerprint"})
+    return version, registry
 
 
-def input_version() -> str:
+def input_version(kind: str | None = None) -> str:
     """Bind approval to the local index, original files and registration batch. Empty means unavailable."""
     try:
-        return _registry()[0]
+        return _registry(kind)[0]
     except (OSError, ValueError, TypeError, AttributeError, KeyError):
         return ""
 
@@ -108,11 +132,11 @@ def build_receipt(run_id: str, result: dict, pinned: str) -> dict:
     if not pinned:
         return receipt
     try:
-        current, registry = _registry()
+        study = (result.get("final_report") or {}).get("study") or {}
+        current, registry = _registry(study.get("kind"))
         if current != pinned:
             return unavailable(run_id, "任务期间资料版本已变化，不能确认输入来源。")
         version = registry["artifacts"]["manifest"]
-        study = (result.get("final_report") or {}).get("study") or {}
         processed = (result.get("data_result") or {}).get("processed_data") or {}
         missing = 0
         outputs = {key: digest(value) for key, value in result.items() if key.endswith("_result") and isinstance(value, dict) and value}
@@ -148,6 +172,57 @@ def build_receipt(run_id: str, result: dict, pinned: str) -> dict:
             }
             if literature:
                 source.update(page=item.get("page"), excerpt_sha256=item["excerpt_sha256"])
+            if row.get("supplement"):
+                if (
+                    not item.get("supplement")
+                    or not study.get("terrain_window")
+                    or study.get("terrain_manifest") != registry["artifacts"]["indexes"][terrain_catalog.ARTIFACT]
+                ):
+                    missing += 1
+                    continue
+                source.update(artifact=terrain_catalog.ARTIFACT, artifact_sha256=registry["artifacts"]["indexes"][terrain_catalog.ARTIFACT])
+                # Supplement tiles were never in the intake SQLite index.
+                source["steps"] = [
+                    {"name": "核对公开瓦片长度和 SHA-256", "tool": "prepare_terrain.acquire"},
+                    {"name": "检查登记窗口的覆盖和接缝", "tool": "prepare_terrain.check_windows"},
+                    {"name": "核对补充清单与文件指纹", "tool": "terrain_catalog.active / fingerprint"},
+                    {"name": "读取研究区高程统计", "tool": tool},
+                ]
+            if name.endswith(".hgt.gz") and study.get("terrain_window"):
+                window = study["terrain_window"]
+                part = window["tiles"].get(Path(name).name.split(".")[0])
+                if not part or part["sha256"] != row["sha256"]:
+                    missing += 1
+                    continue
+                source["steps"][-1:-1] = [
+                    {"name": "校验压缩文件与解码高程", "tool": "terrain_dem.load_grid / gzip.GzipFile"},
+                    {"name": f"窗口取样 {part['cells']} 点，空洞 {part['void']} 点", "tool": "terrain_dem.mosaic"},
+                    {
+                        "name": f"合并重叠 {window['duplicate_posts']} 点，窗口有效 {window['valid']} / {window['cells']} 点",
+                        "tool": "terrain_features.build_terrain",
+                    },
+                ]
+                source.update(
+                    terrain={
+                        "url": part["url"],
+                        "tile_cells": part["cells"],
+                        "tile_void": part["void"],
+                        **{
+                            k: window[k]
+                            for k in (
+                                "width",
+                                "height",
+                                "valid",
+                                "duplicate_posts",
+                                "void",
+                                "uncovered",
+                                "radius_km",
+                                "coverage_ratio",
+                                "missing_tiles",
+                            )
+                        },
+                    }
+                )
             receipt["inputs"].append(source)
         if receipt["inputs"]:
             partial = missing or not outputs or processed.get("catalog_status") in ("missing", "partial")

@@ -1,0 +1,182 @@
+{
+  "attribution": "https://github.com/tilezen/joerd/blob/master/docs/attribution.md",
+  "format": "HGT gzip, big-endian signed int16, 3601x3601, NW origin, 1 arc-second, metres, NoData -32768",
+  "source": "https://s3.amazonaws.com/elevation-tiles-prod/skadi",
+  "tiles": {
+    "N27E088": {
+      "bytes": 19126851,
+      "etag": "bfb7bdef0a65d396ae55cc4ae9fe76e4-3",
+      "fetched_at": "2026-12-31T06:19:14.897056+00:00",
+      "last_modified": "Sat, 23 Apr 2016 09:28:17 GMT",
+      "sha256": "7fe3800064057256cc431a0d7d7258899b251b8facc355c3c45d93ad5d127ee1"
+    },
+    "N28E085": {
+      "bytes": 17399423,
+      "etag": "74f122ca0883d0dfe5749c8610cbb420-3",
+      "fetched_at": "2026-12-31T06:19:16.643745+00:00",
+      "last_modified": "Thu, 28 Apr 2016 12:04:39 GMT",
+      "sha256": "0430900f931bfbd53b5f2cd84ecfc4b23150df5ede14120d28368a63025c0120"
+    },
+    "N28E086": {
+      "bytes": 16133363,
+      "etag": "0ce14cfb8fbcae97f51077a481bafca4-2",
+      "fetched_at": "2026-12-31T06:19:16.458065+00:00",
+      "last_modified": "Sat, 23 Apr 2016 22:27:26 GMT",
+      "sha256": "492bbef252dc022aa91d7a80d0f1bd913c69b86cc57157e251f77549f1260f0c"
+    },
+    "N28E088": {
+      "bytes": 14463542,
+      "etag": "54419d33e59cdd0c9542406c733e4338-2",
+      "fetched_at": "2026-12-31T06:19:17.747867+00:00",
+      "last_modified": "Wed, 27 Apr 2016 02:01:04 GMT",
+      "sha256": "00f91737fc11f34bbeb33e8d413f020c54c2c7a0048cf86ff57dfa370ddd9331"
+    },
+    "N28E089": {
+      "bytes": 15335378,
+      "etag": "e6ad5ec08c328e182b730b393dcac866-2",
+      "fetched_at": "2026-12-31T06:19:19.804548+00:00",
+      "last_modified": "Fri, 29 Apr 2016 01:09:48 GMT",
+      "sha256": "16eca079c8e9b9b27fad95094d5900e86f52ea0415fc18455e8714e1ba1cf1f9"
+    },
+    "N28E092": {
+      "bytes": 17316444,
+      "etag": "c7b506379746575b4a1c544336501795-3",
+      "fetched_at": "2026-12-31T06:19:20.665354+00:00",
+      "last_modified": "Tue, 26 Apr 2016 20:25:33 GMT",
+      "sha256": "3aa15d36abd64aa3359085884110c19f92a835a9cf60218e358a26ed1c748cd9"
+    },
+    "N28E093": {
+      "bytes": 18964416,
+      "etag": "8daa8979bf1a7f14f1fc4daa631da6e7-3",
+      "fetched_at": "2026-12-31T06:19:20.960494+00:00",
+      "last_modified": "Tue, 26 Apr 2016 06:02:13 GMT",
+      "sha256": "6acb6c3f51abc4a97e7b8cb241069c385966403103ee448c102384027380b850"
+    },
+    "N29E083": {
+      "bytes": 15341808,
+      "etag": "c8648d01d6f0621014c95977a8e77803-2",
+      "fetched_at": "2026-12-31T06:19:22.938620+00:00",
+      "last_modified": "Sat, 23 Apr 2016 01:59:21 GMT",
+      "sha256": "321401d4c67ea0e383da7e8ed807c0b383425ed4d95f9310510e34b28b78563e"
+    },
+    "N29E084": {
+      "bytes": 14399850,
+      "etag": "f0047a73e7750139e752a4cd0bcdf080-2",
+      "fetched_at": "2026-12-31T06:19:28.296849+00:00",
+      "last_modified": "Thu, 28 Apr 2016 17:59:31 GMT",
+      "sha256": "95ab7092a9dfc8ff164d019da8be7d5852c2fbb0f0e12ec88697614d1abee629"
+    },
+    "N29E085": {
+      "bytes": 14242029,
+      "etag": "cbc03cfcaa1079c170c8ccb7f9a5eaab-2",
+      "fetched_at": "2026-12-31T06:19:23.915840+00:00",
+      "last_modified": "Thu, 28 Apr 2016 12:09:13 GMT",
+      "sha256": "4d8c69571aa67ee2fecb50f960403cb2f7719f96d97aa8b83a1503b95a356492"
+    },
+    "N29E087": {
+      "bytes": 16576007,
+      "etag": "dbba25fddd1cadd91e28c22038dbde9b-2",
+      "fetched_at": "2026-12-31T06:19:26.244625+00:00",
+      "last_modified": "Tue, 26 Apr 2016 07:04:48 GMT",
+      "sha256": "66f9b21e83b450a93dc599ea7716105928e96c574e33479c6c5fd99d6685f53a"
+    },
+    "N29E088": {
+      "bytes": 15830663,
+      "etag": "549a5616dd2ddba74e9b9937404968bd-2",
+      "fetched_at": "2026-12-31T06:19:27.574114+00:00",
+      "last_modified": "Wed, 27 Apr 2016 03:12:18 GMT",
+      "sha256": "040c14ed03c6d81f18159d50fd792e133e93a8bb7f5960ad6fae604e15a212e7"
+    },
+    "N29E089": {
+      "bytes": 16375633,
+      "etag": "2e4b5be6584bfc163510a5348718b501-2",
+      "fetched_at": "2026-12-31T06:19:28.949380+00:00",
+      "last_modified": "Fri, 29 Apr 2016 00:58:59 GMT",
+      "sha256": "5a4a4b80051377af5811fbb02431b7cc84e0ad24fbef3ab37395024894b11b32"
+    },
+    "N29E092": {
+      "bytes": 17346651,
+      "etag": "681382257a85a2e6e6cbe648901a0f6a-3",
+      "fetched_at": "2026-12-31T06:19:31.506450+00:00",
+      "last_modified": "Sat, 23 Apr 2016 22:54:31 GMT",
+      "sha256": "3b034ee898cb2378e60930702e47e71e3b4b2559c283e04a9dcd829274c7835b"
+    },
+    "N29E093": {
+      "bytes": 17870988,
+      "etag": "309a29465f1166658f1aff283b6e7abe-3",
+      "fetched_at": "2026-12-31T06:19:34.830338+00:00",
+      "last_modified": "Sun, 24 Apr 2016 10:33:27 GMT",
+      "sha256": "36d61fdc7d19ad9f8d3087ee9a7997fa4f9cb848d296cafee17986eab54c7d16"
+    },
+    "N29E096": {
+      "bytes": 18191944,
+      "etag": "9b3966119c96c6fa1b51fb86c5ce1663-3",
+      "fetched_at": "2026-12-31T06:19:35.321184+00:00",
+      "last_modified": "Fri, 29 Apr 2016 01:11:21 GMT",
+      "sha256": "fc59d86a81e19704c34b205833960a42fa62860e095124642e72153cbd5f053e"
+    },
+    "N29E098": {
+      "bytes": 18332484,
+      "etag": "097a8be9bfd51c207cf26bc5db575f6a-3",
+      "fetched_at": "2026-12-31T06:19:11.585875+00:00",
+      "last_modified": "Tue, 26 Apr 2016 03:20:26 GMT",
+      "sha256": "2fa61ebee39e9a7de7e8c36736038e361b8aacb455b38d2fbc071fdf204eb763"
+    },
+    "N30E095": {
+      "bytes": 17933703,
+      "etag": "8d41a42d0cb139b17f6d6c66672fc4eb-3",
+      "fetched_at": "2026-12-31T06:19:12.055836+00:00",
+      "last_modified": "Sat, 23 Apr 2016 04:05:48 GMT",
+      "sha256": "1cdee9a30851d3e21897f711b547a89e5321fa804d7fafe0e7749ea5c9bef99f"
+    },
+    "N30E097": {
+      "bytes": 17726965,
+      "etag": "50da2538d2f7f5561430a792073969b5-3",
+      "fetched_at": "2026-12-31T06:19:37.387654+00:00",
+      "last_modified": "Tue, 26 Apr 2016 21:31:43 GMT",
+      "sha256": "b45e63094507057e69e6a99ee2337ab2bb527d62c73940f5a45781637602840e"
+    },
+    "N30E098": {
+      "bytes": 16940878,
+      "etag": "5e2bdd6506f26c7214a14fb20fe7339d-3",
+      "fetched_at": "2026-12-31T06:19:39.474878+00:00",
+      "last_modified": "Sat, 23 Apr 2016 10:23:00 GMT",
+      "sha256": "190ffe21bb02213db47ffbf6bb415c0ce4a5206b443a861efd66caf3c8f53a26"
+    },
+    "N31E094": {
+      "bytes": 17436932,
+      "etag": "c3f3d1730838e845dbac221716c96f6f-3",
+      "fetched_at": "2026-12-31T06:19:10.756529+00:00",
+      "last_modified": "Tue, 26 Apr 2016 22:46:00 GMT",
+      "sha256": "94fe2187a468cbd9e05741a8d8c82d825fa58e1c59d9dd10d285b268440956f5"
+    },
+    "N31E095": {
+      "bytes": 17048998,
+      "etag": "57043e3feb36670ebfc607904190f3ce-3",
+      "fetched_at": "2026-12-31T06:19:39.025475+00:00",
+      "last_modified": "Wed, 27 Apr 2016 03:13:10 GMT",
+      "sha256": "904ffb1639993b60eac8511e79737ca1fad02a4323a15feffdffccfadd94da51"
+    },
+    "N31E096": {
+      "bytes": 16932680,
+      "etag": "1ddbcf94f6d8d95af6ff68cbde46836b-3",
+      "fetched_at": "2026-12-31T06:19:40.795873+00:00",
+      "last_modified": "Tue, 26 Apr 2016 21:27:08 GMT",
+      "sha256": "29f269b93acb91c6aad410e6934661a849322cdaa50e78ca190e301c04ac1220"
+    },
+    "N31E097": {
+      "bytes": 16856386,
+      "etag": "c56066254ff4ece44f36896f9973feda-3",
+      "fetched_at": "2026-12-31T06:19:42.675051+00:00",
+      "last_modified": "Sun, 24 Apr 2016 22:27:51 GMT",
+      "sha256": "d2303744ff3b851d0ccb668e7fe1decd5c1aff1a37c9ade8affc96251496886d"
+    },
+    "N31E098": {
+      "bytes": 17653383,
+      "etag": "cfd59c4b6dac759d247c6587a8d549f0-3",
+      "fetched_at": "2026-12-31T06:19:42.908416+00:00",
+      "last_modified": "Sun, 24 Apr 2016 11:06:15 GMT",
+      "sha256": "2b7517a4ffe0c5580d3c637d6c07a5587807c808cd3d3cb40b02569f2ddd2936"
+    }
+  }
+}

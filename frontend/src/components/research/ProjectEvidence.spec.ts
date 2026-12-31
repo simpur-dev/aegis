@@ -31,6 +31,27 @@ afterEach(() => {
 })
 
 describe('科研产物边界', () => {
+  it('高程回执按窗口统计，分片显示来源，缺失邻片时不显示完整覆盖', async () => {
+    const version = 'a'.repeat(64)
+    const batch = 'register_' + '8'.repeat(32)
+    const inputs = ['N29E096', 'N30E096'].map((tile) => ({
+      dataset_id: 'research-skadi', batch_id: batch, version, file: tile + '.hgt.gz', sha256: 'c'.repeat(64),
+      agent: 'research_agent', step: 'analyze', artifact: 'terrain-supplement.json', artifact_sha256: 'd'.repeat(64),
+      steps: [{ name: '合并边界', tool: 'terrain_dem.mosaic' }],
+      terrain: { url: tile, tile_cells: 8, tile_void: 0, width: 5, height: 3, valid: 12,
+        duplicate_posts: 4, void: 0, uncovered: 3, radius_km: 8, coverage_ratio: 0.8, missing_tiles: ['N30E097'] },
+    }))
+    vi.spyOn(runs, 'getRunEvidence').mockResolvedValue({ run_id: runId, input_version: version, status: 'verified', outputs: [], inputs })
+    const wrapper = mount(RunEvidence, { props: { runId, version, batch } })
+    await flushPromises()
+    expect(wrapper.get('.terrain').text()).toContain('2 张瓦片')
+    expect(wrapper.get('.terrain').text()).toContain('12 个有效点')
+    expect(wrapper.get('.terrain').text()).toContain('缺少 N30E097')
+    expect(wrapper.text()).not.toContain('完整覆盖')
+    expect(wrapper.text()).toContain('terrain_dem.mosaic')
+    wrapper.unmount()
+  })
+
   it('差异输入置顶并核对摘录指纹，错页或记录错位不展示', async () => {
     const version = 'a'.repeat(64)
     const batch = 'register_' + '9'.repeat(32)

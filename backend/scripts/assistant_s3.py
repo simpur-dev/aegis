@@ -79,6 +79,37 @@ async def verify_papers(client: httpx.AsyncClient, out: Path) -> None:
         print(hazard, [[c[0] for c in group] for group in refs], diff["summary"], flush=True)
     (out / "paper-comparisons.json").write_text(json.dumps(changes, ensure_ascii=False, indent=2), encoding="utf8")
 
+    # Exercise the proposal, approval, actual four-tile calculation and both frozen receipts.
+    os.environ["AEGIS_TERRAIN_ENABLED"] = "1"
+    terrain = {}
+    for focus in ("坡度", "高程分析"):
+        proposal = await chat(f"发起八宿县崩塌危岩地形研究，关注{focus}", "proposal")
+        assert proposal["action"] == "research.start" and proposal["args"]["region"] == "八宿县"
+        confirm = await client.post(f"/api/v1/assistant/actions/{proposal['action_id']}/confirm", headers=headers, json={})
+        decision = confirm.raise_for_status().json()
+        assert decision["status"] == "executed", decision.get("reason")
+        run = decision["result"]["research_runs"][0]
+        assert run["hazard_type"] == "rockfall"
+        url = "/api/v1/hazards/runs/" + run["run_id"]
+        async with asyncio.timeout(120):
+            while True:
+                state = (await client.get(url, headers=headers)).raise_for_status().json()
+                if state["status"] not in {"pending", "running"}:
+                    break
+                await asyncio.sleep(0.25)
+        assert state["status"] == "completed", state.get("error")
+        receipt = (await client.get(url + "/evidence", headers=headers)).raise_for_status().json()
+        rows = [r for r in receipt["inputs"] if r.get("terrain")]
+        assert receipt["status"] == "verified" and len(rows) == 4
+        pages = await client.get("/api/v1/hazards/literature/pages", headers=headers, params={"version": rows[0]["version"], "q": "地质"})
+        assert pages.raise_for_status().json()["hits"] and pages.json()["version"] == rows[0]["version"]
+        assert {Path(r["file"]).name[:7] for r in rows} == {"N29E096", "N29E097", "N30E096", "N30E097"}
+        terrain[run["run_id"]] = rows
+    assert len(terrain) == 2
+    result = await chat("对比 " + " 和 ".join(terrain), "result")
+    assert result["comparison"]["state"] == "verified", result["comparison"]["summary"]
+    (out / "terrain-runs.json").write_text(json.dumps(terrain, ensure_ascii=False, indent=2), encoding="utf8")
+
 
 async def browser(ctn, client, out, *, sourcepath, db, dist, benchmark, scenarios, access_only, holdout):
     import uvicorn
@@ -304,6 +335,13 @@ if __name__ == "__main__":
     parser.add_argument("--archive", type=Path, required=True)
     parser.add_argument("--scenarios", action="store_true", help="Run the two isolated 20-case suites separately from the browser suite")
     parser.add_argument("--holdout", action="store_true", help="Run the separate terrain and 2022 precipitation cohort")
+    parser.add_argument(
+        "--additional",
+        dest="holdout",
+        action="store_const",
+        const="additional",
+        help="Use the July 2022 cohort and distinct terrain subjects",
+    )
     parser.add_argument("--access-only", action="store_true")
     parser.add_argument("--dist", type=Path, help="Local production build to preview")
     parser.add_argument("--benchmark", action="store_true", help="Include S0-style timing in a production preview")
