@@ -22,6 +22,7 @@ from aegis.domain.enums import HAZARD_CN
 from aegis.domain.operator import Operator, OperatorRole, role_at_least
 from aegis.observability.tracer import Tracer
 from aegis.services.access import current_access, visible_action
+from aegis.services.assistant import verification
 from aegis.services.assistant.audit import AuditTrail
 from aegis.services.assistant.base import Action, ActionContext, ActionError, ResolvedTargets
 from aegis.services.assistant.dependencies import inspect_receipts, linked, resolve
@@ -271,7 +272,13 @@ class AssistantService:
         session.active = True
         try:
             yield meta
-            if handoff:
+            goal = None
+            if progressive and getattr(self._settings, "assistant_research_verification_enabled", False):
+                goal = verification.parse_goal(body, region_code)
+            if goal and (not handoff or (access and access.project_id and goal.handoff() == body)):
+                session.clear_subject()
+                response = self._verify_research(session, goal, operator=operator, identity_kind=identity_kind)
+            elif handoff:
                 plan = read_plan(self._classifier, body, bool(access and access.project_id)) if access else []
                 if not plan or not access or not await access.valid():
                     yield AssistantEvent("error", {"code": "E_HANDOFF_INVALID", "message": "无法核实接续查询，请返回原工作区。"})
@@ -465,6 +472,128 @@ class AssistantService:
             )
         )
 
+    async def _verify_research(
+        self, session: AssistantSession, goal: verification.Goal, *, operator: Operator | None, identity_kind: str
+    ) -> AsyncGenerator[AssistantEvent, None]:
+        """Server-enabled, progressive, read-only. Each adaptive read uses the fixed executor."""
+        access = current_access()
+        turn = secrets.token_hex(8)
+        plan = verification.Verification(goal, access.scope_id if access else "")
+        denied = verification.stop("denied", "请先选择有权限的科研项目，再重新查证。", "denied")
+
+        def audit(decision: verification.Decision) -> None:
+            verification.record(decision, mode="verification", turn=turn, step=plan.step, attempts=plan.attempts, started=plan.started)
+
+        def answer(decision: verification.Decision) -> AssistantEvent:
+            audit(decision)
+            text = decision.text
+            if goal.supplement and decision.reason in {"single", "empty", "evidence_gap"}:
+                text += " 先补齐同一范围的报告与历史输入回执。拟用版本待核实，本次未发起研究。"
+            if decision.state == "denied":
+                text = "1. 未完成 · " + text
+            return AssistantEvent(
+                "answer",
+                {
+                    "text": text,
+                    "verification": decision.public(),
+                    "requested_steps": 1,
+                    "completed_steps": int(decision.state == "verified"),
+                },
+            )
+
+        async def allowed() -> bool:
+            return bool(access and access is current_access() and access.allows("research.query") and await access.valid())
+
+        if goal.clarify:
+            yield answer(verification.stop("scope", goal.clarify, "clarify"))
+            return
+        if not await allowed():
+            if access and not access.project_id and (question := goal.handoff()) and await access.valid():
+                yield AssistantEvent(
+                    "intent",
+                    {
+                        **Intent(action="research.query").as_dict(),
+                        "requires_confirmation": False,
+                        "step_status": "incomplete",
+                        "step_index": 1,
+                        "step_count": 1,
+                        "handoff": {"scope": "project", "question": question, "steps": 1},
+                    },
+                )
+            yield answer(denied)
+            return
+        assert access is not None
+        while True:
+            args = plan.next_args(access.scope_id)
+            intent = Intent(action="research.query", args=args)
+            async with contextlib.aclosing(
+                self._read_steps(
+                    session,
+                    [("只读科研查证", intent)],
+                    operator=operator,
+                    identity_kind=identity_kind,
+                    region_code=None,
+                    progressive=False,
+                    verification_plan=plan,
+                )
+            ) as stream:
+                frames = [frame async for frame in stream]
+            if not await allowed():
+                yield answer(denied)
+                return
+            result = next((f.data for f in frames if f.type == "result"), None)
+            if not result:
+                timed_out = any(f.data.get("read_error") == "timeout" for f in frames)
+                if timed_out:
+                    yield answer(verification.stop("timeout", "读取超时或连接异常，已重试一次，未能核实差异。"))
+                else:
+                    yield answer(verification.stop("unavailable", "当前无法安全读取所选研究，未能核实差异。"))
+                return
+            decision = plan.resolve(access.scope_id, result)
+            if decision.reason in {"invalid", "unavailable"}:
+                yield answer(decision)
+                return
+            if decision.state == "reading":
+                audit(decision)
+                row = result["research_runs"][0]
+                yield AssistantEvent(
+                    "status", {"step_index": 1, "text": f"已定位{row['region']}两项{row['hazard_label']}研究，正在核对原始输入和报告。"}
+                )
+                continue
+            # The list and its pinned comparison form one visible card. Number the
+            # separate receipt projection only after we know that it is needed.
+            marker = {
+                "step_index": 1,
+                "step_count": 1 + int(bool(decision.receipts)),
+                "step_status": "completed" if decision.state == "verified" else "incomplete",
+            }
+            yield AssistantEvent("intent", {**intent.as_dict(), **marker, "requires_confirmation": False})
+            if not await allowed():
+                yield answer(denied)
+                return
+            if comparison := result.get("comparison"):
+                for run in comparison.get("runs", ()):
+                    run.pop("sources", None)
+            yield AssistantEvent("result", {**result, **marker, "verification": decision.public()})
+            if decision.receipts:
+                if not await allowed():
+                    yield answer(denied)
+                    return
+                yield AssistantEvent(
+                    "result",
+                    {
+                        "action": "evidence.inspect",
+                        "receipts": list(decision.receipts),
+                        "summary": f"已定位 {len(decision.receipts)} 份历史输入回执。",
+                        "step_index": 2,
+                        "step_count": 2,
+                        "depends_on": 1,
+                        "step_status": "completed",
+                    },
+                )
+            yield answer(decision if await allowed() else denied)
+            return
+
     async def _read_steps(
         self,
         session: AssistantSession,
@@ -474,6 +603,7 @@ class AssistantService:
         identity_kind: str,
         region_code: str | None,
         progressive: bool,
+        verification_plan: verification.Verification | None = None,
     ) -> AsyncGenerator[AssistantEvent, None]:
         """Bounded fan-out, one parent per dependent step. No write or model fallback."""
         total = len(steps)
@@ -536,6 +666,10 @@ class AssistantService:
             start = AssistantEvent("intent", {**intent.as_dict(), "requires_confirmation": False})
             for attempt in range(2):
                 access = current_access()
+                if verification_plan:
+                    if not access or access.scope_id != verification_plan.scope_id or not await access.valid():
+                        return blocked("访问资格已变化，请重新选择身份。")
+                    verification_plan.attempts += 1
                 if attempt and access and not await access.valid():
                     return index, [], "访问资格已变化，请重新选择身份。", False
                 scope = AssistantSession(session.session_id, session.trace_id, session.updated_at, session.owner)
@@ -544,7 +678,7 @@ class AssistantService:
                 success = False
                 try:
                     async with (
-                        asyncio.timeout(8),
+                        asyncio.timeout(6 if verification_plan else 8),
                         contextlib.aclosing(
                             self._run_intent(
                                 scope,
@@ -556,6 +690,7 @@ class AssistantService:
                                 idempotency_key=None,
                                 identity_kind=identity_kind,
                                 parallel_read=True,
+                                verify_research=verification_plan is not None,
                             )
                         ) as stream,
                     ):
@@ -596,6 +731,8 @@ class AssistantService:
                     break
                 except Exception:
                     return index, [start], "查询失败，请单独重试此项。", False
+            if verification_plan:
+                start.data["read_error"] = "timeout"
             return index, [start], "读取超时或连接异常，已重试一次。", False
 
         try:
@@ -1016,6 +1153,7 @@ class AssistantService:
         idempotency_key: str | None,
         identity_kind: str,
         parallel_read: bool = False,
+        verify_research: bool = False,
     ) -> AsyncGenerator[AssistantEvent, None]:
         if intent.rejected:
             self._reject(session, action=intent.rejected, reason="建议的动作不在注册表内")
@@ -1087,7 +1225,9 @@ class AssistantService:
             operator=operator,
             approved=False,
             idempotency_key=idempotency_key,
+            verify_research=verify_research,
         )
+        read_started = time.monotonic()
         verb = "准备" if action.spec.writes else "正在处理"
         yield AssistantEvent("status", {"text": f"{verb}「{action.spec.title}」"})
         try:
@@ -1142,6 +1282,8 @@ class AssistantService:
             # 对话只展示进度，不回显其他消息的原话、幂等键或设备控制参数。
             fields = ("action_id", "action", "status", "updated_at", "created_at", "expires_at", "review_required")
             frame_data = {"record": {key: data["action"][key] for key in fields if key in data["action"]}}
+        if action_name == "research.query" and not verify_research and isinstance(data.get("comparison"), dict):
+            verification.observe(data["comparison"], session.trace_id, read_started)
         yield AssistantEvent("result", {**frame_data, "action": action_name})
         text = "" if result is None else result.summary
         if not text:

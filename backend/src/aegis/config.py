@@ -165,6 +165,8 @@ class Settings(BaseSettings):
     # 语义交互（完善计划批次 B）：关掉就是"这个出口不存在"（路由一律 503），
     # 不是"看着能用其实不能用"——路由与配置面必须给外部同一个事实。
     assistant_enabled: bool = True
+    # S4.2 默认只记录固定比较的候选。隔离验收由服务端显式开启只读查证。
+    assistant_research_verification_enabled: bool = False
     #: 启动回填读视图的条数：只回填最近 N 条，超出走库查询。默认值需在 P0 实测冷启动后定。
     read_backfill_limit: int = 500
     assistant_session_ttl_seconds: float = 1_800.0

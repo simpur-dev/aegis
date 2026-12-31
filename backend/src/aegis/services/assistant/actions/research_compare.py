@@ -32,7 +32,7 @@ def _metrics(report: dict) -> dict:
     return values
 
 
-def _snapshot(store: RunStore, run_id: str) -> dict:
+def _snapshot(store: RunStore, run_id: str, *, verification: bool = False) -> dict:
     # Both reads go through RunStore's project visibility guard. report() would
     # overlay later human reviews, invalidating the original output fingerprints.
     run = store.get(run_id)
@@ -114,6 +114,7 @@ def _snapshot(store: RunStore, run_id: str) -> dict:
     ):
         return _gap("研究窗口覆盖或高程来源不完整，无法比较地形。")
     refs = recorded_sources(report)
+    sources = []
     if not manifest or len(refs) != len(receipt["inputs"]):
         return _gap("原报告缺少可逐项核对的输入清单。")
     for index, (item, (agent, tool, source)) in enumerate(zip(receipt["inputs"], refs, strict=True)):
@@ -141,6 +142,22 @@ def _snapshot(store: RunStore, run_id: str) -> dict:
         ):
             return _gap("输入版本、文件摘要或处理批次缺失或不一致。")
         batches.add(item["batch_id"])
+        if verification:
+            tools = [step.get("tool") for step in item["steps"]]
+            if not all(isinstance(t, str) and 0 < len(t) <= 160 for t in tools):
+                return _gap("历史处理步骤缺少工具名称。")
+            sources.append(
+                {
+                    "input_index": index,
+                    "fingerprint": item.get("excerpt_sha256") or item["sha256"],
+                    "file": PurePosixPath(item["file"]).name,
+                    "dataset_id": item["dataset_id"],
+                    "step": item["step"],
+                    "tools": tools,
+                    "sha256": item["sha256"],
+                    "artifact_sha256": item["artifact_sha256"],
+                }
+            )
         citation = None
         if tool == "literature.retrieve":
             if not re.fullmatch("[a-f0-9]{64}", item.get("excerpt_sha256") or ""):
@@ -182,6 +199,10 @@ def _snapshot(store: RunStore, run_id: str) -> dict:
         "window": footprint if request["study_kind"] in terrain_catalog.KINDS else None,
         "quality": {key: cleaning.get(key) for key in ("total_input", "total_output", "duplicates_removed")},
         "version": version,
+        "sources": sources,
+        "radius": study.get("radius_km"),
+        "analysis_time": request.get("analysis_time") or None,
+        "method": (report.get("research_result") or {}).get("method"),
         "batches": sorted(batches),
         "inputs": inputs,
         "outputs": outputs,
@@ -222,11 +243,11 @@ def _input_diff(key: tuple, first: list, second: list) -> dict | None:
     return row
 
 
-def compare_runs(store: RunStore, run_ids: list[str]) -> dict:
+def compare_runs(store: RunStore, run_ids: list[str], *, verification: bool = False) -> dict:
     if len(run_ids) != 2 or len(set(run_ids)) != 2:
         return _gap("当前条件下不足两项可访问的研究任务，请调整范围或指定两个编号。")
     try:
-        left, right = (_snapshot(store, rid) for rid in run_ids)
+        left, right = (_snapshot(store, rid, verification=verification) for rid in run_ids)
     except (ValueError, KeyError, AttributeError, TypeError, IndexError, OverflowError):
         return _gap("研究回执结构异常，无法确认差异。")
     for item in (left, right):
@@ -236,6 +257,11 @@ def compare_runs(store: RunStore, run_ids: list[str]) -> dict:
         return _gap("地区或灾种不一致，请选择同一范围的两项研究。")
     if left["study"] != right["study"]:
         return _gap("两次研究的目标不同，不能直接比较。请选择同一种研究类型。")
+    if verification:
+        if left["analysis_time"] != right["analysis_time"] or (left["study"] == "reconstruction" and not left["analysis_time"]):
+            return _gap("两次研究的分析时刻不一致或事件日期缺失，请先核对时间口径。")
+        if left["radius"] != right["radius"] or not left["radius"]:
+            return _gap("研究半径不同或未登记，请先核对空间范围。")
     if left["window"] != right["window"] or (left["study"] in terrain_catalog.KINDS and not left["window"]):
         return _gap("两次研究的高程窗口不同或未登记，不能比较地形。")
     a, b = left["inputs"], right["inputs"]
@@ -302,7 +328,7 @@ def compare_runs(store: RunStore, run_ids: list[str]) -> dict:
         summary += "报告结论标签不全。"
     if any(s["changed"] is None for s in stages):
         summary += "部分环节缺少可比产物。"
-    return {
+    result: dict = {
         "state": "verified",
         "summary": summary,
         "input_count": len(keys),
@@ -315,3 +341,10 @@ def compare_runs(store: RunStore, run_ids: list[str]) -> dict:
             {key: r[key] for key in ("run_id", "version", "manifest", "quality", "batches", "outcome", "reason")} for r in (left, right)
         ],
     }
+    if verification:
+        for row, snapshot in zip(result["runs"], (left, right), strict=True):
+            row["sources"] = snapshot["sources"]
+            row["method"] = str(snapshot["method"] or "")[:100]
+            row["radius_km"] = snapshot["radius"]
+            row["analysis_time"] = snapshot["analysis_time"]
+    return result

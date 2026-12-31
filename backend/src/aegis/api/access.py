@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 from typing import Any
@@ -67,6 +68,21 @@ def route_allowed(path: str, method: str, actor: Access) -> bool:
         return False
     # A duty admin cannot mint credentials for another person's project access.
     return not (path.startswith("/api/v1/operators/") and path.endswith("/keys") and method == "POST")
+
+
+def _revoked_stream(progress: tuple[str, str] | None, delivered: int) -> bytes:
+    """Close only an already-open chat. Never forward the rejected chunk."""
+    if not progress or not delivered:
+        return b""
+    turn, session = progress
+    frames = [
+        {"type": "error", "code": "E_ACCESS_CHANGED", "message": "权限已变化，请重新选择工作范围。"},
+        {"type": "done", "session_id": session},
+    ]
+    return "".join(
+        "data: " + json.dumps({**frame, "turn_id": turn, "seq": delivered + i}, ensure_ascii=False) + "\n\n"
+        for i, frame in enumerate(frames, 1)
+    ).encode()
 
 
 class AccessMiddleware:
@@ -182,9 +198,10 @@ class AccessMiddleware:
         token = request_access.set(actor)
         pending: Message | None = None
         blocked = False
+        delivered = 0
 
         async def guarded(message: Message) -> None:
-            nonlocal pending, blocked
+            nonlocal pending, blocked, delivered
             if blocked:
                 return
             if message["type"] == "http.response.start":
@@ -204,8 +221,11 @@ class AccessMiddleware:
             elif message["type"] == "http.response.body" and message.get("body") and not await valid():
                 blocked = True
                 await audit(403, "E_ACCESS_CHANGED")
-                await send({"type": "http.response.body", "body": b"", "more_body": False})
+                progress = scope["state"].get("assistant_progress") if path == ASSISTANT + "/chat" else None
+                await send({"type": "http.response.body", "body": _revoked_stream(progress, delivered), "more_body": False})
                 return
+            if path == ASSISTANT + "/chat" and "assistant_progress" in scope["state"]:
+                delivered += sum(line.startswith(b"data: ") for line in message.get("body", b"").splitlines())
             await send(message)
 
         try:

@@ -24,6 +24,7 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from aegis import __version__
 from aegis.api.assistant_api import build_router as build_assistant_router
@@ -154,8 +155,7 @@ def create_app(settings: Settings | None = None, *, container: PlatformContainer
     app.add_middleware(access.AccessMiddleware)
     app.include_router(access.build_router())
 
-    @app.middleware("http")
-    async def enforce_service_token(request: Request, call_next: Any) -> Any:
+    def check_service_token(request: Request) -> JSONResponse | None:
         """§4.8.1：配了 `service_token` 就整个业务 API 面都要带凭据（常量时间比对）；没配则照旧开放。
 
         为什么用中间件而不是逐条路由挂 `dependencies=`：那种写法已经证明会漏——29 条业务路由里
@@ -171,9 +171,9 @@ def create_app(settings: Settings | None = None, *, container: PlatformContainer
             expected = getattr(getattr(app.state, "container", None), "agent_read_token", "")
             if expected and _token_matches(presented_token(request.headers), expected):
                 request.state.agent_read = True
-                return await call_next(request)
+                return None
         if not cfg.service_token or request.method == "OPTIONS" or not request.url.path.startswith("/api/"):
-            return await call_next(request)
+            return None
         presented = presented_token(request.headers)
         if not presented or not _token_matches(presented, cfg.service_token):
             return JSONResponse(
@@ -185,7 +185,22 @@ def create_app(settings: Settings | None = None, *, container: PlatformContainer
                     }
                 },
             )
-        return await call_next(request)
+        return None
+
+    def enforce_service_token(inner: ASGIApp) -> ASGIApp:
+        # Pass through ASGI directly. A browser can close a stream while switching projects.
+        # BaseHTTPMiddleware treats a disconnect before headers as a missing response.
+        async def dispatch(scope: Scope, receive: Receive, send: Send) -> None:
+            if scope["type"] == "http":
+                denial = check_service_token(Request(scope))
+                if denial is not None:
+                    await denial(scope, receive, send)
+                    return
+            await inner(scope, receive, send)
+
+        return dispatch
+
+    app.add_middleware(enforce_service_token)
 
     # 端点本体在 `routers/` 的各资源模块里；这里的顺序就是 OpenAPI 的分组顺序。
     # 闸不挂在任何一条路由上：上面那道中间件对 `/api/` 整面生效，"新端点漏挂"结构上不可能发生。

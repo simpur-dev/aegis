@@ -211,6 +211,10 @@ def build_router() -> APIRouter:
         def encode(frame: dict) -> str:
             nonlocal sequence
             if payload.progressive:
+                if frame.get("type") == "meta" and getattr(ctn.settings, "assistant_research_verification_enabled", False):
+                    # Server-generated stream metadata only. The middleware counts delivered frames,
+                    # since the producer may be several frames ahead when permission changes.
+                    request.state.assistant_progress = (turn_id, frame["session_id"])
                 sequence += 1
                 frame.update(turn_id=turn_id, seq=sequence)
                 if frame.get("type") in ("result", "intent", "status"):

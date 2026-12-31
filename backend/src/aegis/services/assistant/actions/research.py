@@ -247,7 +247,11 @@ class ResearchQuery(Action):
                 ]
             else:
                 records = service.list(limit=2, filters=filters)
-            comparison = await asyncio.to_thread(compare_runs, service.store, [r["run_id"] for r in records])
+            ids = [r["run_id"] for r in records]
+            if ctx.verify_research:
+                comparison = await asyncio.to_thread(compare_runs, service.store, ids, verification=True)
+            else:
+                comparison = await asyncio.to_thread(compare_runs, service.store, ids)
             if (
                 len(records) == 2
                 and records[0].get("study_kind") != records[1].get("study_kind")
