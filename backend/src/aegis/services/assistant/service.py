@@ -44,7 +44,9 @@ from aegis.services.assistant.intent import (
 from aegis.services.assistant.narrate import narrate_result
 from aegis.services.assistant.registry import ActionRegistry
 from aegis.services.assistant.review import DualReview, ReviewPolicy
+from aegis.services.assistant.selector import Evidence, Focus, Selector, split_priority
 from aegis.services.interpret.text_guard import invented_numbers
+from aegis.services.llm.decision_budget import Denied
 from aegis.services.llm.prompt_guard import fence_untrusted
 from aegis.services.operator_auth import OperatorKeyError
 from aegis.storage.store import AuditRecord, SupportsControlActions
@@ -174,8 +176,10 @@ class AssistantService:
         control_actions: SupportsControlActions | None = None,
         control_actions_persistent: bool = False,
         operator_auth: Any | None = None,
+        selector: Selector | None = None,
     ) -> None:
         self._registry = registry
+        self._selector = selector
         self._llm = llm
         self._settings = settings or get_settings()
         self._classifier = IntentClassifier(registry, llm=llm, settings=self._settings)
@@ -276,10 +280,11 @@ class AssistantService:
             yield meta
             goal = None
             operation = None
+            primary, prioritize = split_priority(body) if not handoff else (body, False)
             if progressive and getattr(self._settings, "assistant_research_verification_enabled", False):
-                goal = verification.parse_goal(body, region_code)
+                goal = verification.parse_goal(primary, region_code)
             if progressive and not handoff and getattr(self._settings, "assistant_duty_verification_enabled", False):
-                operation = operational.parse_request(body, region_code, self._settings)
+                operation = operational.parse_request(primary, region_code, self._settings)
             if operation:
                 session.clear_subject()
                 response = self._verify_operation(session, operation, operator=operator, identity_kind=identity_kind)
@@ -306,8 +311,14 @@ class AssistantService:
                     idempotency_key=idempotency_key,
                     identity_kind=identity_kind,
                 )
+            verified: list[dict] = []
             async with contextlib.aclosing(response) as events:
                 async for event in events:
+                    if prioritize and (operation or goal) and access:
+                        if event.type == "result":
+                            verified.append(event.data)
+                        if event.type == "answer" and verified:
+                            event = await self._priority(event, verified, body, identity_kind, idempotency_key, started)
                     yield event
         finally:
             session.active = False
@@ -316,6 +327,32 @@ class AssistantService:
         self.replies += 1
         self._tracer.record("assistant_reply_ms", max(elapsed, 0.0), trace_id=session.trace_id)
         yield self._done(session, started)
+
+    async def _priority(
+        self, event: AssistantEvent, results: list[dict], question: str, identity: str, key: str | None, started: float
+    ) -> AssistantEvent:
+        access = current_access()
+        if not access or not await access.valid():
+            return AssistantEvent("error", {"code": "E_ACCESS_CHANGED", "message": "工作范围已变化，请重新查询。"})
+        try:
+            bound = Evidence.bind(results, event.data.get("verification", {}).get("state", ""))
+            if not bound or not bound.options:
+                return event
+            remaining = 28 - (time.perf_counter() - started)
+            if self._selector and remaining > 0:
+                focus = await self._selector.choose(bound, access, identity, question, key, timeout=min(6, remaining))
+            else:
+                first = bound.options[0]
+                focus = Focus(first, bound.project(first), "local")
+            if not await access.valid():
+                raise Denied("revoked")
+        except Denied:
+            return AssistantEvent("error", {"code": "E_ACCESS_CHANGED", "message": "授权或依据已变化，请重新查证。"})
+        except (TypeError, ValueError, KeyError, IndexError, AttributeError, StopIteration):
+            return AssistantEvent(
+                "answer", {**event.data, "completed_steps": 0, "text": event.data["text"] + "\n无法核实优先项，请查看原始回执。"}
+            )
+        return AssistantEvent("answer", {**event.data, "focus": focus.public(), "text": focus.text + "\n" + event.data["text"]})
 
     def _done(self, session: AssistantSession, started: float) -> AssistantEvent:
         return AssistantEvent(

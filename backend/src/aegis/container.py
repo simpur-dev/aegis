@@ -1272,6 +1272,12 @@ def create_container(
         )
 
     if cfg.assistant_enabled:
+        from aegis.services.assistant.selector import Selector
+        from aegis.services.llm.decision_budget import DecisionBudget
+
+        selector = None
+        if cfg.assistant_decision_batch and gateway_llm and cfg.secured_access and cfg.store_backend == "postgres":
+            selector = Selector(cfg.assistant_decision_batch, DecisionBudget(bundle.durability), gateway_llm)
         container.assistant = AssistantService(
             registry=_build_assistant_registry(
                 container,
@@ -1285,7 +1291,10 @@ def create_container(
                 collab=collab,
                 notifier=notifier,
             ),
-            llm=gateway_llm,
+            # A general model key does not authorize sending raw user text for
+            # classification, plan repair or polishing. Only the bounded selector can call out.
+            llm=None,
+            selector=selector,
             settings=cfg,
             tracer=tracer,
             # 动作台账：写动作的"待确认 → 执行"落这里。内存形态也能跑，但重启即失（能力面如实标注）
@@ -1316,10 +1325,14 @@ def _build_assistant_registry(
     所以助手嘴上说的等级、数字与大屏上的必然同源（架构铁律 4）。
     """
 
+    from aegis.knowledge.memory_store import InMemoryKnowledgeProvider
+
+    # plan.ask receives free text. Keep its recall local even when the research
+    # Manager has its own graph or embedding provider configured.
+    local_cases = knowledge if isinstance(knowledge, InMemoryKnowledgeProvider) else InMemoryKnowledgeProvider()
+
     async def recall_plan(query: str = "", hazard_type: str | None = None, limit: int = 3) -> list[dict[str, Any]]:
-        if knowledge is None:
-            return []
-        matches = await knowledge.recall(
+        matches = await local_cases.recall(
             query,
             hazard_type=hazard_type,
             limit=int(limit),

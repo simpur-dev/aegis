@@ -38,6 +38,8 @@ from aegis.config import LlmModelRoute, Settings, get_settings
 from aegis.domain.messages import now_iso
 from aegis.errors import AegisError, ErrorCode
 from aegis.observability.tracer import Tracer, percentile
+from aegis.services.llm.decision_budget import MODEL as SELECTOR_MODEL
+from aegis.services.llm.decision_channel import DecisionChannel, Receipt
 from aegis.services.llm.quality_eval import structured_first_pass_rate
 
 log = logging.getLogger("aegis.services.llm")
@@ -123,6 +125,32 @@ class LlmGateway:
         return self._model
 
     # ---------- 路由解析 ----------
+
+    def decision_channel(self) -> DecisionChannel:
+        # This endpoint cannot accept normal chat messages, custom model routes or tool calls.
+        return DecisionChannel(self._api_key, self._base_url)
+
+    def record_decision(self, receipt: Receipt, started: float, trace: str, valid: bool) -> None:
+        usage = receipt.usage
+        self._record(
+            LlmCallRecord(
+                task="assistant.evidence",
+                model=SELECTOR_MODEL,
+                prompt_version="s44-1",
+                temperature=0,
+                max_tokens=64,
+                latency_ms=(time.monotonic() - started) * 1000,
+                prompt_tokens=usage.hit + usage.miss,
+                completion_tokens=usage.output,
+                total_tokens=usage.hit + usage.miss + usage.output,
+                validation="ok" if valid else "malformed",
+                trace_id=trace,
+                agent_id="assistant",
+                at=now_iso(),
+                structured=True,
+                attempt=1,
+            )
+        )
 
     def _route_for(self, task: str) -> LlmModelRoute:
         route = self._routes.get(task)

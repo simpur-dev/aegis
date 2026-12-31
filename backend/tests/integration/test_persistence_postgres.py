@@ -348,6 +348,7 @@ class TestMigrations:
             "019_overview_source.sql",
             "020_workflow_drafts.sql",
             "021_research_access.sql",
+            "022_assistant_decisions.sql",
         ]
         assert {r["name"]: r["checksum"] for r in ledger} == {
             path.name: checksum(path.read_text(encoding="utf-8")) for path in migration_files()

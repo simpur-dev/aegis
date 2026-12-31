@@ -68,7 +68,7 @@ async def prepare(ctn, client, store):
             await conn.execute("UPDATE research_memberships SET can_start=false WHERE person_id=$1 AND project_id='alpha'", duty.ACTOR)
 
 
-async def browser(ctn, client, out, dist, *, operations=None):
+async def browser(ctn, client, out, dist, *, operations=None, selector=False):
     """Serve the private production bundle and API on one ephemeral loopback socket."""
     import socket
 
@@ -104,7 +104,7 @@ async def browser(ctn, client, out, dist, *, operations=None):
             }
             proc = await asyncio.create_subprocess_exec(
                 "node",
-                "scripts/assistant-s43.mjs" if operations else "scripts/assistant-s42.mjs",
+                "scripts/assistant-s44.mjs" if selector else "scripts/assistant-s43.mjs" if operations else "scripts/assistant-s42.mjs",
                 cwd=replay.ROOT / "frontend",
                 stdin=asyncio.subprocess.PIPE,
             )
@@ -226,8 +226,28 @@ async def evaluate(ctn, client, store, out, dist):
     replay.save(out / "verification.json", {"cases": cases, "fixture_runs": 1, "runs": initial["runs"][0], "new_runs_during_reads": 0})
 
 
-async def exercise(out: Path, folder: Path, db: str, dist: Path | None, *, operations: bool = False):
+async def exercise(out: Path, folder: Path, db: str, dist: Path | None, *, operations: bool = False, selector: bool = False):
     dsn = duty.setup(out)
+    if selector:
+        from scripts.assistant_s44 import evaluate_selection as check
+    elif operations:
+        from scripts.assistant_s43 import evaluate_operations as check
+    else:
+        check = evaluate
+
+    async def run(ctn, client, store):
+        if selector or operations:
+            await check(ctn, client, store, out, folder, dist)
+        else:
+            await check(ctn, client, store, out, dist)
+
+    await in_clone(dsn, folder, db, run, operations=operations, batch="offline44" if selector else "")
+
+
+async def in_clone(dsn: str, folder: Path, db: str, run, *, operations: bool = False, batch: str = ""):
+    """Shared clone lifecycle. Caller installs its own network policy before application imports."""
+    if not re.fullmatch(r"duty_[a-f0-9]{8}", db) or not re.fullmatch(r"postgresql://s0:[a-zA-Z0-9_-]+@127\.0\.0\.1:55493/" + db, dsn):
+        raise ValueError("Expected a disposable verification database")
     import httpx
 
     from aegis.config import Settings
@@ -248,10 +268,13 @@ async def exercise(out: Path, folder: Path, db: str, dist: Path | None, *, opera
         delivery_mode="mock",
         retrieval_enabled=False,
         assistant_research_verification_enabled=True,
-        assistant_duty_verification_enabled=operations,
+        assistant_duty_verification_enabled=operations or bool(batch),
+        assistant_decision_batch=batch,
     )
     assert not config.llm_api_key and not config.hazard_llm_api_key
-    ctn = create_container(config, with_simulator=False)
+    from aegis.services.llm.llm_gateway import LlmGateway
+
+    ctn = create_container(config, with_simulator=False, llm_gateway=LlmGateway(settings=config) if batch else None)
     await ctn.start(with_mock_agents=False, with_ingest_loop=False)
     try:
         ctn.settings.dataset_research_enabled = True
@@ -265,19 +288,14 @@ async def exercise(out: Path, folder: Path, db: str, dist: Path | None, *, opera
             headers = {"X-Aegis-Operator": duty.ACTOR, "X-Aegis-Operator-Key": issued.plaintext}
             async with httpx.AsyncClient(transport=transport, base_url="http://local", headers=headers, trust_env=False) as client:
                 with research_copy(folder / "runs.sqlite.gz", restore=True) as store:
-                    if operations:
-                        from scripts.assistant_s43 import evaluate_operations
-
-                        await evaluate_operations(ctn, client, store, out, folder, dist)
-                    else:
-                        await evaluate(ctn, client, store, out, dist)
+                    await run(ctn, client, store)
         finally:
             await ctn.operator_auth.revoke_key(duty.ACTOR, issued.key.key_id)
     finally:
         await ctn.shutdown()
 
 
-def main(*, operations: bool = False):
+def main(*, operations: bool = False, selector: bool = False):
     parser = argparse.ArgumentParser()
     parser.add_argument("--seed", required=True, type=Path)
     parser.add_argument("--seed-sha256", required=True)
@@ -296,7 +314,7 @@ def main(*, operations: bool = False):
         db = os.environ["S2_DUTY_DSN"].rsplit("/", 1)[-1]
         assert out.parent == replay.WORK and not out.exists() and out.name == db.replace("_", "-")
         replay.verify_seed(folder, args.seed_sha256, os.environ["S42_IMAGE"], REFERENCE)
-        asyncio.run(exercise(out, folder, db, dist, operations=operations))
+        asyncio.run(exercise(out, folder, db, dist, operations=operations, selector=selector))
         return
     image = subprocess.check_output(["docker", "image", "inspect", replay.IMAGE, "--format", "{{.Id}}"], text=True).strip()
     if not re.fullmatch("sha256:[a-f0-9]{64}", image) or replay.digest(replay.LOCK) != replay.LOCK_DIGEST:
@@ -323,7 +341,11 @@ def main(*, operations: bool = False):
                     [
                         sys.executable,
                         "-B",
-                        str(Path(__file__).with_name("assistant_s43.py")) if operations else __file__,
+                        str(Path(__file__).with_name("assistant_s44.py"))
+                        if selector
+                        else str(Path(__file__).with_name("assistant_s43.py"))
+                        if operations
+                        else __file__,
                         "--seed",
                         str(folder),
                         "--seed-sha256",

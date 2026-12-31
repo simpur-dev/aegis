@@ -1369,6 +1369,11 @@ const emit = defineEmits<{ (event: 'navigate'): void }>()
                         @click="fillExample(turn.pending.question)">查最近 {{ turn.pending.limit }} 条 <ArrowRightOutlined aria-hidden="true" /></button>
                     </div>
                   </div>
+                  <span v-else-if="frame.focus" class="body" aria-live="polite">
+                    <strong class="priority-label" data-testid="priority-mode">{{ frame.focus.mode === 'model' ? '模型选项 · 本地核验' :
+                      ['single', 'local'].includes(frame.focus.reason) ? '规则查证' : '已回退到规则查证' }}</strong>
+                    {{ frame.text }}
+                  </span>
                   <span v-else class="body" aria-live="polite">{{ conciseAnswer(turn.single, frame.text) }}</span>
                   <button class="reply-copy" type="button" aria-label="复制完整回复" title="复制完整回复" data-testid="copy-answer" @click="copyReply(completeAnswer(turn.single, frame.text))">
                     <CopyOutlined aria-hidden="true" />
@@ -2454,6 +2459,13 @@ html[data-theme='dark'] .panel {
   white-space: pre-wrap;
   text-wrap: pretty;
   max-width: 76ch;
+}
+.priority-label {
+  display: block;
+  color: var(--aeg-color-overview-accent);
+  font-size: 0.86em;
+  font-weight: 650;
+  margin-bottom: 4px;
 }
 .frame--pending {
   position: relative;

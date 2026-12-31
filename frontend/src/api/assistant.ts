@@ -533,6 +533,7 @@ export function hasPlanSteps(result?: ResultFrame): result is ResultFrame & {
 export interface AnswerFrame {
   type: 'answer'
   text: string
+  focus?: { mode: 'fixed' | 'model'; reason: string; check: string; text: string }
   requested_steps?: number
   completed_steps?: number
 }
