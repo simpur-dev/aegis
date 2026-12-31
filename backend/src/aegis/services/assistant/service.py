@@ -22,12 +22,12 @@ from aegis.domain.enums import HAZARD_CN
 from aegis.domain.operator import Operator, OperatorRole, role_at_least
 from aegis.observability.tracer import Tracer
 from aegis.services.access import current_access, visible_action
-from aegis.services.assistant.actions.research_filters import project_query_draft
 from aegis.services.assistant.audit import AuditTrail
 from aegis.services.assistant.base import Action, ActionContext, ActionError, ResolvedTargets
 from aegis.services.assistant.dependencies import inspect_receipts, linked, resolve
 from aegis.services.assistant.executor import Executor
 from aegis.services.assistant.guard import WriteRateLimiter
+from aegis.services.assistant.handoff import portable_read, read_plan
 from aegis.services.assistant.intent import (
     Intent,
     IntentClassifier,
@@ -243,6 +243,7 @@ class AssistantService:
         idempotency_key: str | None = None,
         identity_kind: str = "declared",
         progressive: bool = False,
+        handoff: bool = False,
     ) -> AsyncGenerator[AssistantEvent, None]:
         started = time.perf_counter()
         body = str(text or "").strip()[:2_000]
@@ -270,8 +271,17 @@ class AssistantService:
         session.active = True
         try:
             yield meta
-            async with contextlib.aclosing(
-                self._respond_turn(
+            if handoff:
+                plan = read_plan(self._classifier, body, bool(access and access.project_id)) if access else []
+                if not plan or not access or not await access.valid():
+                    yield AssistantEvent("error", {"code": "E_HANDOFF_INVALID", "message": "无法核实接续查询，请返回原工作区。"})
+                    yield self._done(session, started)
+                    return
+                response = self._read_steps(
+                    session, plan, operator=operator, identity_kind=identity_kind, region_code=None, progressive=progressive
+                )
+            else:
+                response = self._respond_turn(
                     session,
                     body,
                     progressive=progressive,
@@ -281,7 +291,7 @@ class AssistantService:
                     idempotency_key=idempotency_key,
                     identity_kind=identity_kind,
                 )
-            ) as events:
+            async with contextlib.aclosing(response) as events:
                 async for event in events:
                     yield event
         finally:
@@ -553,16 +563,14 @@ class AssistantService:
                             if event.type == "answer":
                                 summary = str(event.data["text"])
                             elif event.type == "error":
-                                if (
-                                    intent.action == "research.query"
-                                    and access
-                                    and access.duty_role
-                                    and not access.project_id
-                                    and event.data.get("code") == "E_ACTION_NOT_ALLOWED"
-                                ):
-                                    question = project_query_draft(intent.args)
-                                    if question:
-                                        start.data["project_question"] = question
+                                if access and event.data.get("code") == "E_ACTION_NOT_ALLOWED" and not access.allows(intent.action or ""):
+                                    next_read = portable_read(steps, index - 1)
+                                    if next_read:
+                                        question, size = next_read
+                                        target = "duty" if access.project_id else "project"
+                                        start.data["handoff"] = {"scope": target, "question": question, "steps": size}
+                                        if target == "project" and size == 1:
+                                            start.data["project_question"] = question
                                 frames.append(AssistantEvent("status", {"text": event.data["message"], "code": event.data["code"]}))
                             else:
                                 if event.type == "result":

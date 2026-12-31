@@ -176,6 +176,9 @@ class AccessMiddleware:
             if actor is None or not route_allowed(path, method, actor):
                 await deny(403, "E_ACCESS_FORBIDDEN", "当前身份无此范围的访问权限，请检查值班资格或项目授权。")
                 return
+            # Reuse the authentication decision only inside this request. Each
+            # response body and each protected write still rechecks authority.
+            scope["state"]["verified_operator"] = result.operator
         token = request_access.set(actor)
         pending: Message | None = None
         blocked = False

@@ -606,7 +606,7 @@ class PostgresStore:
         region_code: str | None = None,
         risk_level: int | None = None,
     ) -> UrgentInbox:
-        async with self.acquire() as conn, conn.transaction(isolation="repeatable_read", readonly=True):
+        async with self.acquire() as conn:
             return await alerts.urgent_inbox(conn, as_of, source=source, limit=limit, region_code=region_code, risk_level=risk_level)
 
     async def ack_alert(self, alert_id: str, operator_id: str) -> dict[str, Any] | None:
@@ -1414,30 +1414,42 @@ class PostgresStore:
         if limit <= 0:
             raise QueryFailedError("limit 必须为正", detail={"limit": limit})
 
-        rows: list[dict[str, object]] = []
-        seen: set[str] = set()
+        fetched: list[dict[str, Any]] = []
         if self.connected:
             try:
                 async with self.acquire() as conn:
                     fetched = await geo.stations_list(conn, region_code=region_code, station_id=station_id, limit=limit)
             except Exception as exc:
                 log.warning("站点维表读取失败，清单退回读视图", extra={"error": f"{type(exc).__name__}: {exc}"})
-            else:
-                for record in fetched:
-                    registered_id = str(record["station_id"])
-                    seen.add(registered_id)
-                    rows.append(
-                        station_ledger_row(
-                            registered_id,
-                            str(record.get("region_code") or ""),
-                            name_zh=str(record.get("name_zh") or ""),
-                            hazard_focus=record.get("hazard_focus") or (),
-                            elevation_m=record.get("elevation_m"),
-                            lon=record.get("lon"),
-                            lat=record.get("lat"),
-                            geom=record.get("geom"),
-                        )
-                    )
+        return await self._merge_stations(fetched, region_code, station_id, limit)
+
+    async def station_directory(self, *, region: str | None, research: bool, limit: int) -> tuple[list[dict], list[dict]]:
+        geo.check_limit(limit)
+        async with self.acquire() as conn:
+            entries = await conn.fetch(geo.STATION_DIRECTORY, region, research, limit)
+        stations = await self._merge_stations([r["station"] for r in entries if r["station"]], region, None, limit)
+        return stations, [] if stations else sorted([r["reference"] for r in entries if r["reference"]], key=lambda r: r["record_id"])
+
+    async def _merge_stations(
+        self, fetched: list[dict], region_code: str | None, station_id: str | None, limit: int
+    ) -> list[dict[str, object]]:
+        rows: list[dict[str, object]] = []
+        seen: set[str] = set()
+        for record in fetched:
+            registered_id = str(record["station_id"])
+            seen.add(registered_id)
+            rows.append(
+                station_ledger_row(
+                    registered_id,
+                    str(record.get("region_code") or ""),
+                    name_zh=str(record.get("name_zh") or ""),
+                    hazard_focus=record.get("hazard_focus") or (),
+                    elevation_m=record.get("elevation_m"),
+                    lon=record.get("lon"),
+                    lat=record.get("lat"),
+                    geom=record.get("geom"),
+                )
+            )
 
         for row in await self._read.list_stations(region_code=region_code, station_id=station_id, limit=limit):
             if row["station_id"] not in seen:

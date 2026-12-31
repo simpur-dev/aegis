@@ -17,7 +17,7 @@ import { AssistantApiError, assistantApi, assistantIdentity, CHAT_LIMITS, hasPla
 import { operatorSeat } from '@/api/operatorSeat'
 import { pendingOverview } from './pendingOverview'
 import { useAssistantContext } from './assistantContext'
-import { accessProfile, enforced, isDuty, project, selectProject } from '@/api/access'
+import { accessProfile, enforced, isDuty, project } from '@/api/access'
 import AssistantProcess from './AssistantProcess.vue'
 import AssistantResult from './AssistantResult.vue'
 import ResearchReceipt from './ResearchReceipt.vue'
@@ -25,7 +25,7 @@ import ReportForm from '@/components/reports/ReportForm.vue'
 import AlertStack from '@/components/assistant/AlertStack.vue'
 import HandlingBar from '@/components/assistant/HandlingBar.vue'
 import { useAssistantCapabilities } from '@/composables/useAssistantCapabilities'
-import { useAssistantSession } from '@/composables/useAssistantSession'
+import { continuedRead, useAssistantSession } from '@/composables/useAssistantSession'
 import { OVERVIEW_SOURCE_LABELS, type OverviewSource } from '@/api/overview'
 import { alertSource, useAlerts } from '@/composables/useAlerts'
 import { useConversationScroll } from '@/composables/useConversationScroll'
@@ -51,6 +51,7 @@ const {
 const {
   frames, sentTexts, sessionId, decisions, draft, reporter, regionCode, streaming, streamError, clearTimeline, newConversation,
   pendingText, recoverableQuestion, refreshProposal, send, stopStream, handlingWarning,
+  transferring, returnLabel, transferError, continueRead, returnToSource,
 } = useAssistantSession()
 const { turns, mainFrames, quietFrames } = useConversationModel(frames, sentTexts)
 
@@ -72,11 +73,24 @@ const displayTurns = computed(() => turns.value.map(turn => {
   const compound = results.length > 1 || turn.frames.some(frame =>
     (frame.type === 'intent' || frame.type === 'result') && (frame.step_count ?? 0) > 1 ||
     frame.type === 'answer' && (frame.requested_steps ?? 0) > 1)
-  const projectReads = turn.frames.flatMap(frame =>
-    frame.type === 'intent' && frame.action === 'research.query' && frame.step_status === 'incomplete' &&
-    typeof frame.project_question === 'string' && /^(查询|对比).{1,100}研究任务$/.test(frame.project_question)
-      ? [{ step: frame.step_index, question: frame.project_question }] : [])
-  return { ...turn, visible, process, results, compound, projectReads, single: compound ? undefined : results[0],
+  const projectReads = turn.frames.flatMap(frame => {
+    if (frame.type !== 'intent' || frame.step_status !== 'incomplete' || !frame.handoff || !frame.step_index) return []
+    const { scope, question, steps } = frame.handoff
+    if (typeof question !== 'string' || !question || question.length > 256 || !Number.isInteger(steps) || steps < 1 ||
+        (scope === 'project' ? !isDuty.value || !accessProfile.value?.projects.length :
+          scope !== 'duty' || !project.value || !accessProfile.value?.duty_role)) return []
+    return [{ step: frame.step_index, target: scope, question, steps, completed: continuedRead(frame) }]
+  })
+  const shown = visible.map(frame => {
+    if (frame.type !== 'answer' || !projectReads.some(r => r.completed)) return frame
+    const text = frame.text.split('\n').map(line => {
+      const index = Number(/^(\d+)\. 未完成/.exec(line)?.[1])
+      const done = projectReads.find(r => r.completed && index >= r.step && index < r.step + r.steps)
+      return done ? `${index}. 已在${done.target === 'project' ? '科研项目' : '值班工作区'}完成查询。` : line
+    }).join('\n')
+    return { ...frame, text }
+  })
+  return { ...turn, visible: shown, process, results, compound, projectReads, single: compound ? undefined : results[0],
     pending: compound ? undefined : pendingOverview(turn.frames) }
 }))
 
@@ -331,19 +345,11 @@ function fillExample(text: string): void {
   applyExample(text)
 }
 
-function prepareProjectRead(event: SubmitEvent, question: string) {
-  if (!isDuty.value || streaming.value || decisionPending.value || draft.value.trim()) return
-  const id = new FormData(event.currentTarget as HTMLFormElement).get('project')
-  if (typeof id !== 'string' || !id) return
-  // Switching scope clears the old session synchronously. Copy only the reviewed filters.
-  selectProject(id)
-  if (project.value?.project_id !== id) return
-  draft.value = question
-  void nextTick(() => {
-    if (project.value?.project_id === id && draft.value === question) {
-      document.querySelector<HTMLTextAreaElement>('[data-testid="field-message"]')?.focus()
-    }
-  })
+function prepareProjectRead(event: SubmitEvent, question: string, turn: (typeof displayTurns.value)[number], step: number) {
+  if (streaming.value || decisionPending.value || draft.value.trim()) return
+  const id = isDuty.value ? new FormData(event.currentTarget as HTMLFormElement).get('project') : ''
+  if (typeof id !== 'string' || (isDuty.value && !id)) return
+  void continueRead(id, question, turn, step)
 }
 
 function askAboutReport(question: string) {
@@ -1093,6 +1099,14 @@ const emit = defineEmits<{ (event: 'navigate'): void }>()
             <CloseOutlined aria-hidden="true" />
           </button>
         </div>
+        <div v-if="returnLabel || transferError" class="read-return" role="status">
+          <span v-if="transferError">{{ transferError }}</span>
+          <template v-else>
+            <span>{{ streaming ? '正在接续查询…' : '已切换工作范围' }}</span>
+            <button type="button" data-testid="read-return" :disabled="transferring || streaming || decisionPending || !!draft.trim()"
+              @click="returnToSource">{{ returnLabel }} ↗</button>
+          </template>
+        </div>
         <div
           v-show="!compact || dockPane === null"
           ref="scrollHost"
@@ -1376,24 +1390,27 @@ const emit = defineEmits<{ (event: 'navigate'): void }>()
                 </div>
               </template>
 
-              <template v-if="enforced && isDuty && accessProfile?.projects.length">
-                <details v-for="read in turn.projectReads" :key="read.step" class="project-read" data-testid="project-read">
-                  <summary>第 {{ read.step }} 项 · 切换科研项目继续查询</summary>
+              <template v-if="enforced && accessProfile">
+                <section v-for="read in turn.projectReads" :key="read.step" class="project-read" data-testid="project-read">
+                  <strong v-if="read.completed" data-testid="continued-read">已接续 {{ read.steps }} 步 · 详情仅在原授权范围内可见</strong>
+                  <template v-else>
+                  <strong>第 {{ read.step }} 项{{ read.steps > 1 ? '起 · ' + read.steps + ' 步' : '' }} · 待切换至{{ read.target === 'project' ? '科研项目' : '值班' }}</strong>
                   <p>{{ read.question }}</p>
-                  <small>切换将清空当前对话，只填入上面的查询。核对后再发送。</small>
-                  <form @submit.prevent="prepareProjectRead($event, read.question)">
-                    <select name="project" aria-label="继续查询的科研项目" required>
+                  <small>只发送上方查询。10 分钟内可返回查看原结果。</small>
+                  <form @submit.prevent="prepareProjectRead($event, read.question, turn, read.step)">
+                    <select v-if="read.target === 'project'" name="project" aria-label="继续查询的科研项目" required>
                       <option value="" disabled selected>选择科研项目</option>
                       <option v-for="grant in accessProfile.projects" :key="grant.project_id" :value="grant.project_id">
                         {{ grant.name }}
                       </option>
                     </select>
-                    <button type="submit" :disabled="streaming || decisionPending || !!draft.trim()">
-                      切换并填入
+                    <button type="submit" :disabled="transferring || streaming || decisionPending || !!draft.trim()">
+                      {{ transferring ? '核验权限中…' : '切换并查询' }}
                     </button>
                   </form>
                   <small v-if="draft.trim()">请先处理输入框里的草稿。</small>
-                </details>
+                  </template>
+                </section>
               </template>
 
               <AssistantResult v-for="(result, index) in turn.results" :key="result.step_index ?? index + 1"
@@ -2396,19 +2413,24 @@ html[data-theme='dark'] .panel {
   line-height: 1.6;
   overflow-wrap: anywhere;
 }
-.project-read summary { cursor: pointer; color: var(--aeg-color-overview-accent); font-weight: 600; }
+.project-read strong { color: var(--aeg-color-overview-accent); font-weight: 600; }
+.read-return { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; flex: none;
+  padding: 6px 12px; font-size: 13px; background: var(--aeg-color-brand-soft); }
+.read-return button { color: var(--aeg-color-overview-accent); font-weight: 600; background: transparent; min-height: 36px;
+  border: none; cursor: pointer; padding: 4px 8px; }
+.read-return button:disabled { opacity: .6; cursor: default; }
 .project-read p { margin: 8px 0 2px; }
 .project-read form { display: flex; align-items: stretch; gap: 8px; margin: 8px 0 0; flex-wrap: wrap; }
 .project-read select { flex: 1 1 8em; min-width: 0; background: var(--assistant-surface); }
-.project-read button { background: var(--aeg-color-brand-soft); }
+.project-read button { background: linear-gradient(115deg,#55e0ee,#7eb5ff); font-weight: 650; color: #052343; min-height: 42px; }
 .project-read button, .project-read select {
   padding: 9px 12px;
   max-width: 100%;
-  color: inherit;
   border-radius: 10px;
   border: 1px solid var(--aeg-color-brand-line);
   cursor: pointer;
 }
+.project-read select { color: inherit; min-height: 42px; }
 .project-read button:disabled { opacity: .6; cursor: default; }
 .frame--answer {
   align-self: flex-start;

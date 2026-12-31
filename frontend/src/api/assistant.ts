@@ -365,6 +365,7 @@ export interface ConfirmResultDto {
 
 export interface ChatRequestDto {
   message: string
+  handoff?: { project_id: string | null; revision: string }
   session_id?: string
   reporter?: string
   region_code?: string
@@ -373,11 +374,12 @@ export interface ChatRequestDto {
 }
 
 /**
- * 只发后端声明过的 5 个键：多一个键就是 422，空字符串也会被 pydantic 的
+ * 只发后端声明的键，多一个键就是 422，空字符串也会被 pydantic 的
  * `min_length` 判死，所以可选键要么有值要么不带。
  */
 function toChatBody(request: ChatRequestDto): ChatRequestDto {
   const body: ChatRequestDto = { message: request.message }
+  if (request.handoff) body.handoff = request.handoff
   if (request.session_id) body.session_id = request.session_id
   if (request.reporter) body.reporter = request.reporter
   if (request.region_code) body.region_code = request.region_code
@@ -465,6 +467,7 @@ export interface IntentFrame extends QueryStep {
   type: 'intent'
   /** Only a normalized research read, after a duty-scoped denial. */
   project_question?: string
+  handoff?: { scope: 'project' | 'duty'; question: string; steps: number }
   action: string | null
   args: Record<string, unknown>
   confidence: number

@@ -940,21 +940,30 @@ class StationList(Action):
         example="站点台账里有哪些站",
     )
 
-    def __init__(self, stations: Any, references: Callable[..., Awaitable[list[dict[str, Any]]]] | None = None) -> None:
+    def __init__(
+        self,
+        stations: Any,
+        references: Callable[..., Awaitable[list[dict[str, Any]]]] | None = None,
+        directory: Callable[..., Awaitable[tuple[list[dict], list[dict]] | None]] | None = None,
+    ) -> None:
         self._stations = stations
         self._references = references
+        self._directory = directory
 
     async def execute(self, targets: ResolvedTargets, params: BaseModel, ctx: ActionContext) -> ActionResult:
         assert isinstance(params, StationListParams)
-        rows = await self._stations.list_stations(region_code=params.region_code, limit=params.limit)
+        combined = await self._directory(region=params.region_code, limit=params.limit) if self._directory else None
+        if combined is not None:
+            rows, references = combined
+        else:
+            rows = await self._stations.list_stations(region_code=params.region_code, limit=params.limit)
+            references = await self._references(region=params.region_code, limit=params.limit) if not rows and self._references else []
         items = [dict(row) for row in rows]
-        if not items and self._references:
-            references = await self._references(region=params.region_code, limit=params.limit)
-            if references:
-                return ActionResult(
-                    data={"items": [], "count": 0, "references": references},
-                    summary=f"未查到已登记的监测站。数据工作台另有以下 {len(references)} 个降水代理点，仅用于历史分析。",
-                )
+        if not items and references:
+            return ActionResult(
+                data={"items": [], "count": 0, "references": references},
+                summary=f"未查到已登记的监测站。数据工作台另有以下 {len(references)} 个降水代理点，仅用于历史分析。",
+            )
         return _listed(items, "个站点")
 
 

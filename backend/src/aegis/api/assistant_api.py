@@ -23,6 +23,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from aegis.api.deps import OperatorKeyHeader, get_container
 from aegis.container import PlatformContainer
 from aegis.domain.operator import Operator
+from aegis.services.access import current_access
 from aegis.services.assistant import ERROR_STATUS, AssistantService
 from aegis.services.assistant.base import ActionError
 from aegis.services.operator_auth import OperatorKeyError
@@ -37,11 +38,18 @@ _ACTION_ID_PATTERN = r"^act_[0-9a-f]{6,24}$"
 OperatorHeader = Annotated[str | None, Header(alias="X-Aegis-Operator")]
 
 
+class ReadHandoff(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    project_id: str | None = Field(max_length=64)
+    revision: str = Field(min_length=1, max_length=128)
+
+
 class ChatRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     message: str = Field(min_length=1, max_length=2_000)
     progressive: bool = False
+    handoff: ReadHandoff | None = None
     session_id: str | None = Field(default=None, pattern=_SESSION_PATTERN)
     reporter: str | None = Field(default=None, min_length=2, max_length=64)
     region_code: str | None = Field(default=None, pattern=r"^[0-9A-Z]{6,24}$")
@@ -165,10 +173,30 @@ def build_router() -> APIRouter:
         x_operator_key: OperatorKeyHeader = None,
     ) -> Response:
         service = _assistant(ctn)
-        operator, identity_kind = await _identity(ctn, x_operator, x_operator_key)
+        operator = getattr(request.state, "verified_operator", None)
+        if operator is not None and operator.operator_id == x_operator and x_operator_key:
+            identity_kind = "key"
+        else:
+            operator, identity_kind = await _identity(ctn, x_operator, x_operator_key)
+        transfer = payload.handoff
+        if transfer is not None:
+            actor = current_access()
+            if (
+                not actor
+                or identity_kind != "key"
+                or actor.project_id != transfer.project_id
+                or actor.revision != transfer.revision
+                or payload.session_id
+                or payload.region_code
+                or payload.reporter
+            ):
+                raise HTTPException(
+                    status_code=403, detail={"code": "E_HANDOFF_SCOPE", "message": "工作范围或授权已变化，请重新核对身份。"}
+                )
         stream = service.respond(
             payload.message,
             progressive=payload.progressive,
+            handoff=transfer is not None,
             session_id=payload.session_id,
             operator=operator,
             reporter=payload.reporter,

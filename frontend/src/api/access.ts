@@ -164,6 +164,22 @@ export function selectProject(id: string) {
   }
 }
 
+/** A handoff may dispatch a read immediately, so verify both memberships first.
+ * The caller must still be in the same turn when the fresh response arrives. */
+export async function switchForRead(id: string, revision: string, stillReady: () => boolean) {
+  const before = accessSignal()
+  const actor = profile.value
+  if (!key || !actor?.operator_id || !actor.enforced || id === selection.value) return false
+  await readProfile(actor.operator_id, key, false)
+  const next = profile.value
+  if (!next || !revision || before.aborted || !stillReady() ||
+    next.person_id !== actor.person_id || next.operator_id !== actor.operator_id) return false
+  if (id ? next.projects.find(p => p.project_id === id)?.revision !== revision :
+    (!next.duty_role || next.revision !== revision)) return false
+  replace(next, key, id)
+  return true
+}
+
 export function startAccess() {
   started.value = true
   registerAccess({

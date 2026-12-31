@@ -73,9 +73,12 @@ ROOT = Path(__file__).resolve().parents[2]
 # New subject pairs, distinct from the March terrain group. Reuse neither
 # its runs nor its dates. Four counties recur with a different research hazard.
 ADDITIONAL = (*REGIONS[5:], "波密县", "八宿县", "朗县", "萨迦县", "边坝县")
+FRESH = TERRAIN[1:] + TERRAIN[:1]
 
 
 def subjects(holdout):
+    if holdout == "fresh":
+        return FRESH
     if holdout == "additional":
         return ADDITIONAL
     return TERRAIN if holdout else REGIONS
@@ -85,6 +88,18 @@ def freeze(out: Path, holdout):
     files = [
         *sorted((ROOT / "backend/src/aegis/services/assistant").rglob("*.py")),
         ROOT / "backend/src/aegis/api/assistant_api.py",
+        ROOT / "backend/src/aegis/api/access.py",
+        ROOT / "backend/src/aegis/container.py",
+        ROOT / "backend/src/aegis/integrations/dataset_workbench.py",
+        ROOT / "backend/src/aegis/persistence/alerts.py",
+        ROOT / "backend/src/aegis/persistence/geo.py",
+        ROOT / "backend/src/aegis/persistence/postgres.py",
+        ROOT / "frontend/src/api/access.ts",
+        ROOT / "frontend/src/api/assistant.ts",
+        ROOT / "frontend/src/composables/useAssistantSession.ts",
+        ROOT / "frontend/src/components/assistant/AssistantPanel.vue",
+        ROOT / "frontend/scripts/assistant-s3.mjs",
+        ROOT / "frontend/scripts/assistant-s3-timing.mjs",
         ROOT / "backend/src/aegis/services/runs/store.py",
         ROOT / "backend/src/aegis/services/runs/service.py",
         ROOT / "backend/src/aegis/services/runs/evidence.py",
@@ -107,7 +122,9 @@ def freeze(out: Path, holdout):
         "cases_per_kind": 5,
         "categories": KINDS,
         "duty": (
-            "one row per UTC day starting July 2022"
+            "one row per UTC day starting December 2022"
+            if holdout == "fresh"
+            else "one row per UTC day starting July 2022"
             if holdout == "additional"
             else "one row per UTC day starting March 2022"
             if holdout
@@ -139,7 +156,7 @@ async def rain_cases(ctn, client, holdout):
             dataset,
             version,
             "day" if holdout else "month",
-            datetime(2022, 7 if holdout == "additional" else 3, 1, tzinfo=UTC) if holdout else datetime(2019, 1, 1, tzinfo=UTC),
+            datetime(2022, {"fresh": 12, "additional": 7}.get(holdout, 3), 1, tzinfo=UTC) if holdout else datetime(2019, 1, 1, tzinfo=UTC),
         )
     assert len(records) == 20
     cases = []
@@ -333,7 +350,10 @@ async def check_one(ctn, client, route, spec):
 
 
 async def evaluate(ctn, client, out, ledger, holdout=False):
-    freeze(out, holdout)
+    if holdout == "fresh":
+        assert len(set(FRESH)) == 20
+        for group in (ADDITIONAL, TERRAIN):
+            assert all(region != old or i % 5 != j % 5 for i, region in enumerate(FRESH) for j, old in enumerate(group))
     rain = await rain_cases(ctn, client, holdout)
     print("S3: 20 separate historical observation windows ready", flush=True)
     studies = []

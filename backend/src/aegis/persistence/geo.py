@@ -108,6 +108,33 @@ def build_stations_in_polygon(*, polygon_wkt: str, region_code: str | None = Non
     return sql, args
 
 
+_STATION_SELECT = f"""SELECT {STATION_FIELDS},
+       ST_X(geom::geometry) AS lon,
+       ST_Y(geom::geometry) AS lat,
+       ST_AsEWKT(geom::geometry) AS geom
+FROM monitoring_stations"""
+
+STATION_REFERENCES = """SELECT r.record_id, r.version, r.region_code, r.record #>> '{original,name_zh}' AS name_zh
+    FROM dataset_active a JOIN dataset_records r USING (dataset_id, version)
+    JOIN dataset_versions v USING (dataset_id, version)
+    WHERE r.dataset_id = 'stations' AND ($1::text IS NULL OR r.region_code = $1)
+      AND (NOT v.research_only OR $2) AND r.record->>'quality' = 'ok'
+      AND r.record_id LIKE 'PR-%'"""
+
+# Historical points remain separate and are only considered for an empty ledger.
+STATION_DIRECTORY = f"""
+    WITH stations AS MATERIALIZED (
+        {_STATION_SELECT} WHERE ($1::text IS NULL OR region_code = $1) ORDER BY station_id LIMIT $3
+    )
+    SELECT to_jsonb(s) AS station, NULL::jsonb AS reference FROM stations s
+    UNION ALL
+    SELECT NULL, to_jsonb(r) FROM (
+        {STATION_REFERENCES} AND NOT EXISTS (SELECT 1 FROM stations)
+        ORDER BY r.record_id LIMIT LEAST($3,200)
+    ) r
+"""
+
+
 def build_stations_list(*, region_code: str | None = None, station_id: str | None = None, limit: int = MAX_LIMIT) -> tuple[str, list[Any]]:
     """站点维表清单：与半径/面查询不同，这里不带任何距离条件，唯一要求是 `station_id` 稳定升序。
 
@@ -124,16 +151,7 @@ def build_stations_list(*, region_code: str | None = None, station_id: str | Non
         args.append(station_id)
         conditions.append(f"station_id = ${len(args)}")
     args.append(limit)
-    sql = (
-        f"SELECT {STATION_FIELDS},\n"
-        f"       ST_X(geom::geometry) AS lon,\n"
-        f"       ST_Y(geom::geometry) AS lat,\n"
-        f"       ST_AsEWKT(geom::geometry) AS geom\n"
-        f"FROM monitoring_stations\n"
-        f"WHERE {' AND '.join(conditions) or '1=1'}\n"
-        f"ORDER BY station_id\n"
-        f"LIMIT ${len(args)}\n"
-    )
+    sql = f"{_STATION_SELECT}\nWHERE {' AND '.join(conditions) or '1=1'}\nORDER BY station_id\nLIMIT ${len(args)}\n"
     return sql, args
 
 

@@ -197,7 +197,7 @@ async def urgent_alert_counts(pool: Any, *, as_of: datetime) -> tuple[int, int]:
 async def urgent_inbox(
     conn: Any, as_of: datetime, *, source: OverviewSource | None, limit: int, region_code: str | None, risk_level: int | None
 ) -> UrgentInbox:
-    # Counts and preview use exactly the same predicates and repeatable-read snapshot.
+    # Counts and preview share a single PostgreSQL statement snapshot.
     eligible = f"""
         FROM assistant_alerts a
         LEFT JOIN warnings w USING (warning_id)
@@ -210,21 +210,37 @@ async def urgent_inbox(
     """
     args = (as_of, region_code, risk_level, source)
     result = UrgentInbox()
-    for row in await conn.fetch(
-        f"SELECT ({SOURCE_SQL}) AS source, count(*) AS total, min(a.level) AS severity {eligible} GROUP BY 1", *args
-    ):
-        result.counts[row["source"]] = row["total"]
-        if row["source"] == "field":
-            result.field_level = row["severity"]
-    if limit > 0 and any(result.counts.values()):
+    if limit <= 0:
+        counts = await conn.fetch(
+            f"SELECT ({SOURCE_SQL}) AS source, count(*) AS total, min(a.level) AS severity {eligible} GROUP BY 1", *args
+        )
+    else:
+        # Keep timestamps typed. Only the four group counts and at most N details
+        # cross the wire, even if one source has no row in the newest N.
         rows = await conn.fetch(
-            f"""SELECT a.warning_id, a.level, a.region_code, a.status, a.created_at,
-                       COALESCE(w.title_zh, '') AS title, ({SOURCE_SQL}) AS source
-                {eligible} ORDER BY a.created_at DESC, a.alert_id DESC LIMIT $5""",
+            f"""WITH eligible AS MATERIALIZED (
+                    SELECT a.alert_id, a.warning_id, a.level, a.region_code, a.status, a.created_at,
+                           COALESCE(w.title_zh, '') AS title, ({SOURCE_SQL}) AS source
+                    {eligible}
+                )
+                SELECT source, count(*) AS total, min(level) AS severity,
+                       NULL AS alert_id, NULL AS warning_id, NULL AS level, NULL AS region_code,
+                       NULL AS status, NULL AS created_at, NULL AS title
+                FROM eligible GROUP BY source
+                UNION ALL
+                (SELECT source, NULL, NULL, alert_id, warning_id, level, region_code, status, created_at, title
+                 FROM eligible ORDER BY created_at DESC, alert_id DESC LIMIT $5)
+                ORDER BY created_at DESC, alert_id DESC""",
             *args,
             limit,
         )
-        result.items = [dict(row) for row in rows]
+        counts = [row for row in rows if row["total"] is not None]
+        fields = ("warning_id", "level", "region_code", "status", "created_at", "title", "source")
+        result.items = [{k: row[k] for k in fields} for row in rows if row["total"] is None]
+    for row in counts:
+        result.counts[row["source"]] = row["total"]
+        if row["source"] == "field":
+            result.field_level = row["severity"]
     return result
 
 

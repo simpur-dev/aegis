@@ -6,7 +6,7 @@ import { defineComponent } from 'vue'
 import AccessScope from '@/components/AccessScope.vue'
 import { useAssistantSession } from '@/composables/useAssistantSession'
 import { useEventStream } from '@/composables/useEventStream'
-import { assistantIdentity, capabilitiesShape } from './assistant'
+import { assistantApi, assistantIdentity, capabilitiesShape, type AssistantFrame } from './assistant'
 import { operatorSeat } from './operatorSeat'
 import { installServiceToken, setServiceToken } from './serviceToken'
 import {
@@ -43,12 +43,81 @@ beforeEach(async () => {
 })
 afterEach(() => {
   stop()
+  vi.restoreAllMocks()
   vi.unstubAllGlobals()
   vi.clearAllMocks()
   setServiceToken('')
 })
 
 describe('个人身份和科研项目隔离', () => {
+  const question = '查询最近 5 项研究任务'
+  function prepareRead() {
+    const session = useAssistantSession()
+    session.sessionId.value = 'as_source'
+    session.sentTexts.value = ['查询预警，并查询研究任务']
+    session.frames.value = [
+      { type: 'meta', session_id: 'as_source', actions: [], llm_configured: false },
+      { type: 'intent', action: 'research.query', step_status: 'incomplete', step_index: 2, args: {}, confidence: 1,
+        note: '', decided_by: 'rule', handoff: { scope: 'project', question, steps: 1 } },
+      { type: 'answer', text: '仅限值班的结果' },
+    ]
+    const turn = { frames: session.frames.value, userText: session.sentTexts.value[0] }
+    return { session, continueOnce: () => session.continueRead('alpha', question, turn, 2) }
+  }
+  function chatSpy() {
+    return vi.spyOn(assistantApi, 'chat').mockImplementation(async function* (): AsyncGenerator<AssistantFrame> {
+      yield { type: 'meta', session_id: 'as_target', actions: [], llm_configured: false }
+      yield { type: 'answer', text: '仅限科研的结果' }
+      yield { type: 'done', session_id: 'as_target', latency_ms: 12, rejected_count: 0 }
+    })
+  }
+  it('再次核验后只继续所选查询，防双击，返回原会话时不重复执行', async () => {
+    await loginAccess(dual.operator_id, key)
+    const spy = chatSpy()
+    const { session, continueOnce } = prepareRead()
+    session.draft.value = '草稿'
+    await continueOnce()
+    expect(spy).not.toHaveBeenCalled()
+    session.draft.value = ''
+    await Promise.all([continueOnce(), continueOnce()])
+    expect(spy).toHaveBeenCalledTimes(1)
+    const [body] = spy.mock.calls[0]
+    expect(body).toMatchObject({ message: question, handoff: { project_id: 'alpha', revision: author.revision } })
+    expect(body.session_id || body.region_code || body.reporter).toBeFalsy()
+    expect(JSON.stringify(session.frames.value)).not.toContain('仅限值班')
+    expect(session.sessionId.value).toBe('as_target')
+    await session.returnToSource()
+    expect(isDuty.value).toBe(true)
+    expect(session.sessionId.value).toBe('as_source')
+    expect(JSON.stringify(session.frames.value)).not.toContain('仅限科研')
+    expect(spy).toHaveBeenCalledTimes(1)
+  })
+
+  it('项目版本变化或授权撤销时不发送，不自动降级到其他项目', async () => {
+    await loginAccess(dual.operator_id, key)
+    const spy = chatSpy()
+    const { continueOnce } = prepareRead()
+    active = { ...dual, projects: [{ ...author, revision: '2.1.1' }, reader] }
+    await continueOnce()
+    expect(spy).not.toHaveBeenCalled()
+    active = { ...dual, projects: [reader] }
+    await continueOnce()
+    expect(spy).not.toHaveBeenCalled()
+    expect(isDuty.value).toBe(true)
+  })
+
+  it('退出、手动换项目或撤销值班资格后不可恢复先前内容', async () => {
+    await loginAccess(dual.operator_id, key)
+    chatSpy()
+    const { session, continueOnce } = prepareRead()
+    await continueOnce()
+    active = { ...dual, duty_role: null, revision: '2' }
+    await session.returnToSource()
+    expect(session.returnLabel.value).toBe('')
+    expect(session.frames.value).toEqual([])
+    expect(sessionStorage.getItem('aegis.assistant.session.v1')).toBeNull()
+  })
+
   it('登录前不渲染业务，登录后只在内存保存凭证，切换和退出清除前一身份', async () => {
     expect(canChat.value).toBe(false)
     const bar = mount(AccessScope)

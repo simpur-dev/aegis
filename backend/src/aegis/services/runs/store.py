@@ -24,6 +24,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from aegis.services.access import current_access
 from aegis.services.runs import ownership
 
 #: 任务状态（对外词表）
@@ -74,6 +75,9 @@ class RunStore:
         self._path.parent.mkdir(parents=True, exist_ok=True)
         self._owner = uuid.uuid4().hex
         self._lock = threading.Lock()
+        # Only immutable, projected summary rows. No raw reports or write decisions.
+        self._summary_rows: dict[tuple, list[sqlite3.Row]] = {}
+        self._summary_version: tuple[int, int] | None = None
         self._conn = sqlite3.connect(str(self._path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         with self._lock:
@@ -268,6 +272,18 @@ class RunStore:
                 args.append(bound.astimezone(UTC).isoformat())
         where = " WHERE " + " AND ".join(conditions) if conditions else ""
         with self._lock:
+            # Same-connection writes and other connections' commits use different
+            # SQLite counters. A transaction can still roll back, so never memoize it.
+            scope = current_access()
+            cacheable = bool(scope and scope.project_id and f.include_outcome and 0 < limit <= 50 and not self._conn.in_transaction)
+            if cacheable and scope:
+                version = self._conn.total_changes, self._conn.execute("PRAGMA data_version").fetchone()[0]
+                if version != self._summary_version:
+                    self._summary_rows.clear()
+                    self._summary_version = version
+                key = (scope.person_id, scope.operator_id, scope.project_id, scope.revision, f, int(limit))
+                if key in self._summary_rows:
+                    return [{**dict(row), "human_review_required": bool(row["human_review_required"])} for row in self._summary_rows[key]]
             rows = self._conn.execute(
                 "SELECT run_id, status, task_status, hazard_type, region, created_at, finished_at, human_review_required"
                 ", CASE WHEN json_valid(request_json) THEN json_extract(request_json, '$.input_version') END AS input_version"
@@ -275,6 +291,10 @@ class RunStore:
                 " ORDER BY created_at DESC, run_id DESC LIMIT ?",
                 (*args, int(limit)),
             ).fetchall()
+            if cacheable and scope:
+                if len(self._summary_rows) >= 64:
+                    del self._summary_rows[next(iter(self._summary_rows))]
+                self._summary_rows[key] = rows
         return [{**dict(row), "human_review_required": bool(row["human_review_required"])} for row in rows]
 
     def list(self, limit: int = 20) -> builtins.list[dict]:

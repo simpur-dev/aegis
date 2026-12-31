@@ -347,6 +347,7 @@ class TestMigrations:
             "018_receipt_recovery.sql",
             "019_overview_source.sql",
             "020_workflow_drafts.sql",
+            "021_research_access.sql",
         ]
         assert {r["name"]: r["checksum"] for r in ledger} == {
             path.name: checksum(path.read_text(encoding="utf-8")) for path in migration_files()
@@ -787,6 +788,8 @@ class TestStationInventory:
         rows = await store.list_stations()
 
         assert [row["station_id"] for row in rows] == ["PG-S1", "PG-S2"]
+        directory, references = await store.station_directory(region=None, research=False, limit=20)
+        assert directory == rows and references == []
         assert rows[0]["name_zh"] == "拉萨河站" and rows[0]["hazard_focus"] == ["泥石流"]
         assert rows[0]["elevation_m"] == 3650.0
         assert round(rows[0]["lon"], 3) == 91.28 and round(rows[0]["lat"], 3) == 29.896
@@ -799,6 +802,8 @@ class TestStationInventory:
 
         rows = await store.list_stations()
         by_id = {row["station_id"]: row for row in rows}
+        directory, references = await store.station_directory(region=None, research=True, limit=20)
+        assert directory == rows and references == []
 
         assert set(by_id) == {"PG-S1", "PG-S9"}, "报过数但未登记的站必须进清单，否则地图比真实站数少"
         assert by_id["PG-S9"]["lon"] is None and by_id["PG-S9"]["name_zh"] == ""

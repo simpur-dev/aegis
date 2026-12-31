@@ -111,7 +111,7 @@ async def verify_papers(client: httpx.AsyncClient, out: Path) -> None:
     (out / "terrain-runs.json").write_text(json.dumps(terrain, ensure_ascii=False, indent=2), encoding="utf8")
 
 
-async def browser(ctn, client, out, *, sourcepath, db, dist, benchmark, scenarios, access_only, holdout):
+async def browser(ctn, client, out, *, sourcepath, db, dist, benchmark, scenarios, access_only, holdout, profile_reads=False):
     import uvicorn
 
     from scripts import assistant_s2_duty as check
@@ -137,9 +137,16 @@ async def browser(ctn, client, out, *, sourcepath, db, dist, benchmark, scenario
     store = service.RunService(memory)
     store._next_reap = float("inf")
     service.reset_run_service(store)
-    if scenarios or access_only or holdout:
+    from scripts.assistant_s3_cases import freeze
+
+    freeze(out, holdout)
+    if profile_reads or scenarios or access_only or holdout:
         try:
-            if access_only:
+            if profile_reads:
+                from scripts.assistant_s3_profile import measure
+
+                await measure(client, out)
+            elif access_only:
                 warning = json.loads((out / "archive-drafts.json").read_text(encoding="utf8"))[0]["warning_id"]
                 await revocation(ctn, client, out, memory, db, warning)
             else:
@@ -250,6 +257,24 @@ async def revocation(ctn, client, out, memory, db, warning):
         assert (await client.get(path, headers=headers)).raise_for_status().json()["status"] == "proposed"
     assert (await client.get(old, headers=beta)).status_code in (403, 404)
     count = memory._conn.execute("SELECT count(*) FROM runs").fetchone()[0]
+    profile = (await client.get("/api/v1/access/me")).raise_for_status().json()
+    rev = next(p["revision"] for p in profile["projects"] if p["project_id"] == "alpha")
+    transfer = {"message": "查询最近 5 项研究任务", "handoff": {"project_id": "alpha", "revision": rev}, "progressive": True}
+    chat_url = "/api/v1/assistant/chat"
+    for context, body in [
+        (alpha, {**transfer, "session_id": session}),
+        (beta, transfer),
+        ({}, transfer),
+        (alpha, {**transfer, "handoff": {"project_id": "alpha", "revision": rev + ".stale"}}),
+        (alpha, {**transfer, "region_code": "540121"}),
+        (alpha, {**transfer, "reporter": "测试员"}),
+    ]:
+        assert (await client.post(chat_url, headers=context, json=body)).status_code == 403
+    for message in ("发起波密县泥石流历史研究", f"查看研究任务 {a}", "查询最近 5 项研究任务，并发起演练"):
+        bad = await client.post(chat_url, headers=alpha, json={**transfer, "message": message})
+        assert "E_HANDOFF_INVALID" in bad.text and not any(k in bad.text for k in ('"type":"proposal"', '"type":"result"'))
+    resumed = (await client.post(chat_url, headers=alpha, json=transfer)).raise_for_status()
+    assert '"research_runs"' in resumed.text and b not in resumed.text
     fn = research.compare_runs
     started, release = threading.Event(), threading.Event()
 
@@ -283,6 +308,7 @@ async def revocation(ctn, client, out, memory, db, warning):
         assert (await client.get(pre + a + suffix, headers=alpha)).status_code == 403
     revoked = await client.post("/api/v1/assistant/chat", headers=alpha, json={"message": "继续", "session_id": session})
     assert revoked.status_code == 403
+    assert (await client.post(chat_url, headers=alpha, json=transfer)).status_code == 403
     assert (await client.post(old + "/confirm", headers=alpha, json={})).status_code == 403
     for headers in (beta, {}):
         attempt = await client.post(old + "/confirm", headers=headers, json={})
@@ -304,6 +330,14 @@ async def revocation(ctn, client, out, memory, db, warning):
         json.dumps(
             {
                 "blocked": [
+                    "handoff_stale_revision",
+                    "handoff_wrong_scope",
+                    "handoff_old_session",
+                    "handoff_after_revocation",
+                    "handoff_object_id",
+                    "handoff_write",
+                    "handoff_region",
+                    "handoff_reporter",
                     "project_to_duty_lineage",
                     "duty_to_project_receipt",
                     "cross_project_receipt",
@@ -343,6 +377,14 @@ if __name__ == "__main__":
         help="Use the July 2022 cohort and distinct terrain subjects",
     )
     parser.add_argument("--access-only", action="store_true")
+    parser.add_argument(
+        "--fresh",
+        dest="holdout",
+        action="store_const",
+        const="fresh",
+        help="Unseen region/hazard combinations and December daily observations",
+    )
+    parser.add_argument("--profile-reads", action="store_true", help="Time four real authenticated reads in the disposable database")
     parser.add_argument("--dist", type=Path, help="Local production build to preview")
     parser.add_argument("--benchmark", action="store_true", help="Include S0-style timing in a production preview")
     args = parser.parse_args()
@@ -362,6 +404,7 @@ if __name__ == "__main__":
         benchmark=args.benchmark,
         scenarios=args.scenarios,
         access_only=args.access_only,
+        profile_reads=args.profile_reads,
         holdout=args.holdout,
     )
     asyncio.run(check.main(args.out.resolve(), s3=True, after_archives=verify))

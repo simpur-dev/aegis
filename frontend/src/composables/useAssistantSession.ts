@@ -1,5 +1,5 @@
 import { computed, reactive, ref, watch, watchEffect } from 'vue'
-import { isDuty, enforced, refreshAccess } from '@/api/access'
+import { accessProfile, accessRevision, isDuty, enforced, project, refreshAccess, switchForRead } from '@/api/access'
 
 import type { AssistantFrame, ChatRequestDto, ConfirmResultDto, ProposalFrame } from '@/api/assistant'
 import {
@@ -157,13 +157,14 @@ function stopStream(): void {
   streamError.value = '已停止接收这一轮。已提交的操作请以动作台账为准。'
 }
 
-async function send(): Promise<void> {
+async function send(handoff?: ChatRequestDto['handoff']): Promise<void> {
   if (streaming.value) return
   const text = draft.value.trim()
   const request = {
     message: text,
+    ...(handoff ? { handoff } : {}),
     session_id: sessionId.value ?? undefined,
-    reporter: reporter.value.trim() || undefined,
+    reporter: handoff ? undefined : reporter.value.trim() || undefined,
     region_code: regionCode.value.trim() || undefined,
   }
   const blocked = preflightChat(request)
@@ -285,7 +286,8 @@ async function send(): Promise<void> {
     else streamError.value = error instanceof Error ? `对话中断：${error.message}` : '对话中断'
   } finally {
     if (inflight === controller) {
-      restorePendingText()
+      if (handoff) pendingSend.value = null
+      else restorePendingText()
       streaming.value = false
       pendingText.value = ''
       inflight = null
@@ -391,7 +393,93 @@ rehydrate()
 // 只跟踪真正归档的最近 60 帧，避免每次回复递归遍历一整班的历史结果。
 watchEffect(persist)
 
+// Only the initiating read-only turn can be revisited. Keep its frames out of
+// reactive state, storage and the destination chat. Every other switch drops it.
+const transferring = ref(false)
+const returnLabel = ref('')
+const transferError = ref('')
+// A local completion mark, never the other scope's answer, object IDs or totals.
+const completedReads = new WeakSet<AssistantFrame>()
+export const continuedRead = (frame: AssistantFrame) => completedReads.has(frame)
+let restoreRead: (() => Promise<void>) | undefined
+let expires: ReturnType<typeof setTimeout> | undefined
+
+function forgetReturn() {
+  restoreRead = undefined
+  returnLabel.value = ''
+  transferError.value = ''
+  clearTimeout(expires)
+}
+
+function canMove() {
+  return !streaming.value && !draft.value.trim() && !pendingSend.value &&
+    !Object.values(decisions).some(d => ['busy', 'checking', 'unknown'].includes(d.kind))
+}
+
+async function continueRead(target: string, question: string, origin: { userText: string | null; frames: AssistantFrame[] }, step: number) {
+  const actor = accessProfile.value
+  const source = project.value
+  const sourceRevision = source?.revision ?? actor?.revision
+  const targetRevision = target ? actor?.projects.find(p => p.project_id === target)?.revision : actor?.revision
+  const from = source?.project_id ?? ''
+  if (!enforced.value || !sourceRevision || !targetRevision || transferring.value || !canMove() || !!from === !!target) return
+  const intent = origin.frames.find(frame => frame.type === 'intent' && frame.step_index === step)
+  if (!intent || intent.type !== 'intent' || intent.handoff?.scope !== (target ? 'project' : 'duty') ||
+      intent.handoff.question !== question || continuedRead(intent)) return
+  const count = intent.handoff.steps
+  const isCurrent = () => canMove() && frames.value.includes(intent)
+  if (!isCurrent() || origin.frames.some(frame => frame.type === 'proposal')) return
+  const revision = accessRevision.value
+  const previous = { frames: origin.frames.slice(), text: origin.userText, session: origin.frames.find(f => f.type === 'meta')?.session_id ?? null,
+    reporter: reporter.value, region: regionCode.value }
+  transferring.value = true
+  transferError.value = ''
+  try {
+    if (!await switchForRead(target, targetRevision, isCurrent) || accessRevision.value !== revision + 1) {
+      if (accessRevision.value === revision) transferError.value = '未能核实目标权限或当前对话已变化，未发送查询。'
+      return
+    }
+    const active = accessRevision.value
+    const cutoff = Date.now() + 10 * 60_000
+    let completed = false
+    returnLabel.value = source ? '返回原科研结果' : '返回值班结果'
+    restoreRead = async () => {
+      const ready = () => canMove() && active === accessRevision.value && Date.now() < cutoff && !!restoreRead
+      if (!ready()) return
+      if (!await switchForRead(from, sourceRevision, ready) || accessRevision.value !== active + 1) {
+        if (accessRevision.value === active) {
+          forgetReturn()
+          transferError.value = '原身份已变化，未恢复旧结果。'
+        }
+        return
+      }
+      if (completed) completedReads.add(intent)
+      frames.value = previous.frames
+      sentTexts.value = previous.text ? [previous.text] : []
+      sessionId.value = previous.session
+      reporter.value = previous.reporter
+      regionCode.value = previous.region
+    }
+    expires = setTimeout(forgetReturn, 10 * 60_000)
+    draft.value = question
+    await send({ project_id: target || null, revision: targetRevision })
+    if (accessRevision.value === active && !streamError.value && frames.value.at(-1)?.type === 'done') {
+      const answer = frames.value.find(f => f.type === 'answer')
+      completed = answer?.requested_steps === count && answer.completed_steps === count
+    }
+  } finally {
+    transferring.value = false
+  }
+}
+
+async function returnToSource() {
+  if (transferring.value || !restoreRead) return
+  transferring.value = true
+  try { await restoreRead() } finally { transferring.value = false }
+}
+
 function clearLocalTimeline(): void {
+  forgetReturn()
   for (const timer of expiryTimers.values()) clearTimeout(timer)
   expiryTimers.clear()
   needsCheck.clear()
@@ -482,5 +570,6 @@ export function useAssistantSession() {
   return {
     frames, sentTexts, sessionId, handlingWarning, decisions, draft, reporter, regionCode, streaming, streamError, pendingText, recoverableQuestion,
     clearTimeline, newConversation, refreshProposal, send, stopStream,
+    transferring, returnLabel, continueRead, returnToSource, transferError,
   }
 }

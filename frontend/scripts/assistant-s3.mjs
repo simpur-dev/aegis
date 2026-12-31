@@ -113,11 +113,29 @@ try {
       assert.ok((await page.locator('.run-inspector').innerText()).includes(params.clean.slice(0, 8)))
       await page.goBack()
       await batchLink.waitFor()
+      async function transfer(handoff, destination) {
+        const question = await handoff.locator('p').innerText()
+        const response = page.waitForResponse(r => r.url().endsWith('/assistant/chat'))
+        await page.evaluate(() => { window.latestChat = null })
+        await handoff.getByRole('button', { name: '切换并查询' }).click()
+        const r = await response
+        const body = r.request().postDataJSON()
+        assert.equal(body.handoff.project_id, destination)
+        assert.ok(body.handoff.revision && !body.session_id && !body.region_code && !body.reporter)
+        assert.equal(body.message, question)
+        assert.ok(r.ok(), String(r.status()))
+        await page.waitForFunction(() => Boolean(window.latestChat))
+        const events = stream(await page.evaluate(() => window.latestChat))
+        assert.ok(!events.some(e => ['proposal','error','rejected'].includes(e.type)))
+        await vis('frame-answer').waitFor()
+        assert.equal(await vis('access-project').inputValue(), destination ?? '')
+        assert.equal(await page.locator('.turn__user:visible').count(), 1)
+        return events
+      }
       async function followResearch(turn, first) {
         const handoff = turn.getByTestId('project-read')
-        await handoff.locator('summary').click()
         await handoff.getByRole('combobox').selectOption('paper')
-        const pick = handoff.getByRole('button', { name: '切换并填入' })
+        const pick = handoff.getByRole('button', { name: '切换并查询' })
         if (first) {
           await vis('field-message').fill('保留草稿')
           assert.ok(await pick.isDisabled())
@@ -125,13 +143,7 @@ try {
           await handoff.scrollIntoViewIfNeeded()
           await shot('handoff')
         }
-        const question = await handoff.locator('p').innerText()
-        await pick.click()
-        await page.waitForFunction((q) => document.querySelector('[data-testid=field-message]')?.value === q, question)
-        assert.equal(await vis('access-project').inputValue(), 'paper')
-        assert.equal(await page.getByTestId('frame-answer').count(), 0)
-        assert.equal(await page.locator('.turn__user').count(), 0)
-        const follow = await stream(await send(question))
+        const follow = await transfer(handoff, 'paper')
         const intent = follow.find((event) => event.type === 'intent')
         assert.equal(intent.action, 'research.query')
         // The handoff explicitly writes the original research.query default into the prompt.
@@ -141,8 +153,15 @@ try {
         const items = page.getByTestId('assistant-research-run')
         assert.equal(await items.count(), first && width === 390 ? 2 : 5)
         if (width === 390) for (const item of await items.allTextContents()) assert.match(item, /波密县.*泥石流/)
-        await vis('access-project').selectOption('')
+        if (first) await shot('after-switch')
+        await vis('read-return').click()
         await page.getByTestId('assistant-research-run').first().waitFor({ state: 'detached' })
+        await handoff.waitFor()
+        assert.equal(await vis('access-project').inputValue(), '')
+        await handoff.getByTestId('continued-read').waitFor()
+        assert.match(await turn.getByTestId('frame-answer').innerText(), /已在科研项目完成查询/)
+        assert.doesNotMatch(await turn.innerText(), /run_[a-f0-9]{16}/)
+        if (first) await shot('returned-duty')
         return { action: intent.action, args: intent.args, count: follow.find((f) => f.type === 'result').research_runs.length }
       }
       if (width === 1440) {
@@ -210,7 +229,22 @@ try {
         await send(question)
         await followResearch(page.locator('.turn:visible').filter({ hasText: question }).last(), true)
       }
-      await vis('access-project').selectOption('paper')
+      await send('查询最近的预警，并查询波密县最近两次泥石流历史研究任务，对比这两次研究的输入和结果，再查看差异回执')
+      const multi = page.getByTestId('project-read').filter({hasText:'再查看差异回执'}).last()
+      await multi.getByRole('combobox').selectOption('paper')
+      const linked = await transfer(multi, 'paper')
+      const results = linked.filter(f => f.type === 'result')
+      assert.deepEqual(results.map(f => f.action), ['research.query', 'research.query', 'evidence.inspect'])
+      assert.deepEqual(results.slice(1).map(f => f.depends_on), [1, 2])
+      assert.equal(results[1].comparison.state, 'verified')
+      assert.equal(results[2].receipts.length, 2)
+      await shot('continued-study')
+      await send('查询最近的多智能体研究任务，并查询 540121 的站点台账')
+      const back = await transfer(page.getByTestId('project-read').last(), null)
+      assert.equal(back.find(f => f.type === 'result').action,'station.list')
+      assert.deepEqual(back.find(f => f.type === 'intent').args,{ region_code: '540121', limit: 20 })
+      await vis('read-return').click()
+      await vis('assistant-research-run').waitFor()
       await page.waitForTimeout(300)
       await send(
         '查询波密县历史泥石流研究任务，选择最近两次已完成的同类研究，比较使用的数据集和文献，解释结果差异，再打开存在差异的数据处理记录。',

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -80,6 +81,34 @@ def insert(store, **fields):
     store.set_result(key, {"final_report": {"report_document": {"sections": [{"title": "test"}]}}})
     store.set_status(key, "completed")
     return key
+
+
+@pytest.mark.asyncio
+async def test_summary_memo_respects_access_and_both_sqlite_change_counters(isolated):
+    from aegis.services.runs.store import RunFilters
+
+    _, service, _, _ = isolated
+    store = service.store
+    filters = RunFilters(include_outcome=True)
+    with identity("a"):
+        alpha = insert(store)
+    with identity("b"):
+        beta = insert(store)
+        service.list(1, filters=filters)[0]["run_id"] = "poisoned"
+        assert service.list(1, filters=filters)[0]["run_id"] == beta
+    with identity("a"):
+        assert service.list(1, filters=filters)[0]["run_id"] == alpha
+        assert not service.list(1, filters=RunFilters(include_outcome=True, regions=("吉隆县",)))
+        second = insert(store)
+        assert service.list(2, filters=filters)[0]["run_id"] == second
+        assert {r["run_id"] for r in service.list(1, filters=filters)} == {second}
+        other = sqlite3.connect(store._path)
+        try:
+            with other:
+                other.execute("UPDATE research_ownership SET project_id='b' WHERE object_id=?", (second,))
+        finally:
+            other.close()
+        assert service.list(1, filters=filters)[0]["run_id"] == alpha
 
 
 @pytest.mark.asyncio

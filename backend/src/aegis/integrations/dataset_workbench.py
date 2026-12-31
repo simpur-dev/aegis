@@ -751,19 +751,25 @@ class DatasetWorkbench:
             )
         return {"items": [dict(row) for row in rows[:limit]], "next_before": rows[limit - 1]["id"] if len(rows) > limit else None}
 
+    async def station_directory(self, *, region: str | None, limit: int) -> tuple[list[dict], list[dict]] | None:
+        if not self.ready or not hasattr(self._store, "station_directory"):
+            return None
+        try:
+            rows, refs = await self._store.station_directory(region=region, research=self.research, limit=limit)
+            return rows, refs
+        except Exception:
+            # Retry through the normal inventory path to retain its in-memory fallback.
+            return None
+
     async def station_references(self, *, region: str | None, limit: int) -> list[dict[str, Any]]:
         """仅供查阅已启用的代理点档案，不能混入现场站点清单或实时观测。"""
         if not self.ready:
             return []
+        from aegis.persistence.geo import STATION_REFERENCES
+
         async with self._require_pool() as conn:
             records = await conn.fetch(
-                """SELECT r.record_id, r.version, r.region_code, r.record #>> '{original,name_zh}' AS name_zh
-                   FROM dataset_active a JOIN dataset_records r USING (dataset_id, version)
-                   JOIN dataset_versions v USING (dataset_id, version)
-                   WHERE r.dataset_id = 'stations' AND ($1::text IS NULL OR r.region_code = $1)
-                     AND (NOT v.research_only OR $2) AND r.record->>'quality' = 'ok'
-                     AND r.record_id LIKE 'PR-%'
-                   ORDER BY r.record_id LIMIT $3""",
+                STATION_REFERENCES + " ORDER BY r.record_id LIMIT $3",
                 region,
                 self.research,
                 min(limit, 200),
