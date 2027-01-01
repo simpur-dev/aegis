@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { enforced } from '@/api/access'
+import { accessProfile, enforced } from '@/api/access'
 import { vGlide } from '@/utils/tabGlide'
 /**
  * AlertStack —— 助手面板顶部的「在案告警」区。
@@ -20,10 +20,11 @@ import { clearOperatorSeat, lookupOperatorSeat, operatorSeat, setOperatorSeat } 
 import { RISK_LABELS, type RiskLevel } from '@/api/types'
 import { OVERVIEW_SOURCE_LABELS, type OverviewSource } from '@/api/overview'
 import { alertSource, useAlerts } from '@/composables/useAlerts'
+import RecipientPicker from '@/components/duty/RecipientPicker.vue'
 import { useAssistantCapabilities } from '@/composables/useAssistantCapabilities'
 import { formatOperatingTime } from '@/utils/clock'
 
-const props = defineProps<{ warningId?: string; assistant?: boolean; selectedWarning?: string }>()
+const props = defineProps<{ warningId?: string; assistant?: boolean; selectedWarning?: string; desk?: boolean; readonly?: boolean }>()
 const emit = defineEmits<{ ask: [question: string]; tasks: [warningId: string] }>()
 const { capabilities } = useAssistantCapabilities()
 const pendingOnly = defineModel<boolean>('pendingOnly', { default: false })
@@ -46,6 +47,8 @@ const transferringId = ref('')
 let seatCheck = 0
 
 const seatRoles = { duty: '值班员', lead: '值班长', admin: '管理员' }
+const currentRole = computed(() => enforced.value ? accessProfile.value?.duty_role : seatProfile.value?.role)
+const canTransfer = computed(() => currentRole.value === 'lead' || currentRole.value === 'admin')
 const confirmedSeat = computed(() => {
   const profile = seatProfile.value
   if (!profile?.active || profile.operator_id !== operatorSeat.value || !profile.role) return ''
@@ -54,8 +57,8 @@ const confirmedSeat = computed(() => {
 })
 
 onMounted(() => {
-  refresh()
-  if (operatorSeat.value) void checkSeat(operatorSeat.value)
+  if (!props.desk) refresh()
+  if (operatorSeat.value && !enforced.value) void checkSeat(operatorSeat.value)
 })
 
 watch(assistantIdentity, ({ seat }, previous) => {
@@ -68,7 +71,7 @@ watch(assistantIdentity, ({ seat }, previous) => {
   message.value = seatError.value = ''
   if (seatProfile.value?.operator_id !== seat || previous.serviceRevision !== assistantIdentity.value.serviceRevision) {
     seatProfile.value = null
-    if (seat) void checkSeat(seat)
+    if (seat && !enforced.value) void checkSeat(seat)
   }
 })
 
@@ -90,7 +93,9 @@ async function validatePersonalKey(): Promise<void> {
 const levelLabel = (level: number): string => RISK_LABELS[(level as RiskLevel) in RISK_LABELS ? (level as RiskLevel) : 5]
 
 function alertTitle(card: AlertDto): string {
-  return compactWarningTitle(card.title?.trim() || '', card.region_code) || '区域预警'
+  const title = compactWarningTitle(card.title?.trim() || '', card.region_code)
+  const suffix = '（' + levelLabel(card.level) + '）'
+  return (props.desk && title.endsWith(suffix) ? title.slice(0, -suffix.length) : title) || '区域预警'
 }
 
 function timeOf(card: { created_at: string }): string {
@@ -98,6 +103,8 @@ function timeOf(card: { created_at: string }): string {
 }
 
 function canAct(): boolean {
+  if (props.readonly) return false
+  if (enforced.value) return !!currentRole.value && !!operatorSeat.value
   if (checkingSeat.value) return false
   if (confirmedSeat.value && seatDraft.value.trim() === operatorSeat.value) return true
   if (!seatError.value) seatError.value = '请在这里确认值班席位后再处置。'
@@ -107,13 +114,19 @@ function canAct(): boolean {
   return false
 }
 
+defineExpose({ canAct, canTransfer })
+
+watch(() => props.warningId, () => {
+  transferringId.value = transferTarget.value = message.value = ''
+})
+
 async function run(card: AlertDto, action: () => Promise<string>): Promise<void> {
   if (busyId.value !== '' || !canAct()) return
   busyId.value = card.alert_id || card.warning_id
   const identity = assistantIdentity.value
   try {
     const result = await action()
-    if (identity === assistantIdentity.value) message.value = result
+    if (identity === assistantIdentity.value && (!props.warningId || props.warningId === card.warning_id)) message.value = result
   } finally {
     busyId.value = ''
   }
@@ -207,7 +220,7 @@ const drillsOnly = computed(() => source.value === 'drill' || (groups.value.leng
 
 <template>
   <section class="alerts" :aria-label="listTitle" tabindex="-1" data-testid="alert-stack">
-    <header class="alerts__bar">
+    <header v-if="!desk" class="alerts__bar">
       <span class="alerts__title">{{ listTitle }}</span>
       <span v-if="shownCount" class="alerts__count" :class="{ 'is-drill': drillsOnly }" :aria-label="`${shownCount} 条${listTitle}`">{{ shownCount }}</span>
       <span v-if="syncing" class="alerts__sync">同步中…</span>
@@ -222,8 +235,8 @@ const drillsOnly = computed(() => source.value === 'drill' || (groups.value.leng
         @click="source = group.key">{{ group.label }} {{ group.count }}</button>
     </div>
 
-    <component v-if="!enforced" :is="assistant ? 'details' : 'div'" class="seat-settings">
-      <summary v-if="assistant" data-testid="seat-settings">
+    <component v-if="!enforced" :is="assistant || desk ? 'details' : 'div'" class="seat-settings">
+      <summary v-if="assistant || desk" data-testid="seat-settings">
         {{ confirmedSeat ? '值班席位 · ' + confirmedSeat : '设置值班席位' }}
         <span>{{ seatError || keyError ? '请检查设置' : confirmedSeat ? '更换或退出' : '查询免填，处置前确认' }}</span>
       </summary>
@@ -278,7 +291,7 @@ const drillsOnly = computed(() => source.value === 'drill' || (groups.value.leng
       </div>
     </component>
 
-    <p v-if="message" class="alerts__message" data-testid="alert-message">{{ message }}</p>
+    <p v-if="message" class="alerts__message" role="status" data-testid="alert-message">{{ message }}</p>
     <p v-if="noticeError" class="alerts__message" data-testid="notice-error">{{ noticeError }}</p>
 
     <ul v-if="notices.length" class="alerts__notices" data-testid="notice-list">
@@ -318,11 +331,12 @@ const drillsOnly = computed(() => source.value === 'drill' || (groups.value.leng
             <template v-if="card.region_code && !alertTitle(card).includes(card.region_code)">{{ card.region_code }} · </template>
             <time :datetime="card.created_at" title="北京时间">{{ timeOf(card) }}</time>
             <template v-if="card.assigned_to">｜ 处置 {{ card.assigned_to }}</template>
-            <template v-if="card.ack_by">｜ 确认 {{ card.ack_by }}</template>
+            <template v-if="card.ack_by && (!desk || card.ack_by !== card.assigned_to)">｜ 确认 {{ card.ack_by }}</template>
           </p>
           <p v-if="busyId === (card.alert_id || card.warning_id)" class="alert__busy">执行中…</p>
 
-          <div class="alert__actions">
+          <p v-if="desk && (readonly || !card.alert_id)" class="alert__meta">等待台账同步后可处置</p>
+          <div v-else class="alert__actions">
             <button v-if="assistant && card.warning_id" type="button" class="alert__btn alert__btn--explain"
               data-testid="alert-explain" @click="emit('ask', '解释预警 ' + card.warning_id)">解读</button>
             <button
@@ -333,18 +347,19 @@ const drillsOnly = computed(() => source.value === 'drill' || (groups.value.leng
               :disabled="busyId !== ''"
               @click="onAck(card)"
             >
-              接手
+              {{ desk ? '接手告警' : '接手' }}
             </button>
-            <button v-if="seatProfile?.role !== 'duty'" class="alert__btn" type="button" data-testid="alert-transfer" :disabled="busyId !== ''" @click="toggleTransfer(card)">
+            <button v-if="desk || enforced ? canTransfer : seatProfile?.role !== 'duty'" class="alert__btn" type="button" data-testid="alert-transfer" :disabled="busyId !== ''" @click="toggleTransfer(card)">
               转派
             </button>
-            <button class="alert__btn" type="button" data-testid="alert-snooze" :disabled="busyId !== ''" @click="onSnooze(card)">
+            <button v-if="!desk || (card.status !== 'acked' && !isSnoozed(card))" class="alert__btn" type="button" data-testid="alert-snooze" :disabled="busyId !== ''" @click="onSnooze(card)">
               稍后 15 分
             </button>
           </div>
-          <div v-if="transferringId && transferringId === card.alert_id" class="alert__transfer">
-            <input v-model="transferTarget" class="alert__transfer-input" aria-label="受理席位编号" placeholder="受理席位编号" @keyup.enter="confirmTransfer(card)" />
-            <button class="alert__btn alert__btn--primary" type="button" :disabled="busyId !== ''" @click="confirmTransfer(card)">确认转派</button>
+          <div v-if="!readonly && transferringId && transferringId === card.alert_id" class="alert__transfer">
+            <RecipientPicker v-if="desk" v-model="transferTarget" @confirm="confirmTransfer(card)" />
+            <input v-else v-model="transferTarget" class="alert__transfer-input" aria-label="受理席位编号" placeholder="受理席位编号" @keyup.enter="confirmTransfer(card)" />
+            <button class="alert__btn alert__btn--primary" type="button" :disabled="busyId !== '' || (desk && !transferTarget)" @click="confirmTransfer(card)">确认转派</button>
           </div>
         </div>
       </li>

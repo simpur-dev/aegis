@@ -35,7 +35,7 @@ export const WORKSPACES = [
     to: '/dashboard',
     pages: [
       { to: '/dashboard', label: '态势总览' },
-      { to: '/warnings', label: '告警与任务' },
+      { to: '/warnings#handling', label: '告警与任务' },
     ],
   },
   {

@@ -10,6 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ref } from 'vue'
 
 import type { HandlingTaskDto, SpaceDetailDto, SpaceSummaryDto } from '@/api/spaces'
+import type { StreamEvent } from '@/composables/useEventStream'
 
 const SPACE_A = 'wrn_aaaaaaaaaaaa'
 const SPACE_B = 'wrn_bbbbbbbbbbbb'
@@ -82,7 +83,7 @@ function detailOf(tasks: HandlingTaskDto[], overrides: Partial<SpaceDetailDto> =
   }
 }
 
-function taskEvent(spaceId: string, row: HandlingTaskDto, verb = 'claim'): Record<string, unknown> {
+function taskEvent(spaceId: string, row: HandlingTaskDto, verb = 'claim'): StreamEvent {
   return {
     subject: 'handling.task.changed',
     trace_id: 'trc_t',
@@ -122,6 +123,54 @@ describe('useHandlingSpace', () => {
 
   afterEach(() => {
     vi.useRealTimers()
+  })
+
+  it('值班台和助手可以同时查看不同预警，事件只更新对应任务', async () => {
+    const assistant = await fresh()
+    const { createHandlingSpace } = await import('@/composables/useHandlingSpace')
+    const desk = createHandlingSpace()
+    detailMock.mockImplementation(async (id: string) => detailOf(
+      [task(id === SPACE_A ? STU_A : STU_B, { space_id: id })], { space: summary(id) },
+    ))
+    const events = ref<StreamEvent[]>([])
+    const connected = ref(true)
+    desk.attachStream({ events, connected })
+    assistant.attachStream({ events, connected })
+    desk.selectWarning(SPACE_A)
+    assistant.selectWarning(SPACE_B)
+    await vi.waitFor(() => expect(desk.tasks.value[0]?.task_id).toBe(STU_A))
+    events.value = [taskEvent(SPACE_A, task(STU_A, { status: 'claimed', version: 2 }))]
+    await vi.waitFor(() => expect(desk.tasks.value[0]?.version).toBe(2))
+    expect(assistant.tasks.value[0]?.task_id).toBe(STU_B)
+    expect(assistant.tasks.value[0]?.version).toBe(1)
+    desk.reset()
+    expect(assistant.currentSpaceId.value).toBe(SPACE_B)
+  })
+
+  it('先打开告警深链，再从列表匹配旧处置空间编号', async () => {
+    const desk = await fresh()
+    listMock.mockResolvedValue({ items: [summary(SPACE_B, { warning_id: SPACE_A })], persistent: true })
+    detailMock.mockImplementation(async (id: string) => {
+      if (id === SPACE_A) throw new Error('需用旧编号')
+      return detailOf([task(STU_A, { space_id: SPACE_B })], { space: summary(SPACE_B, { warning_id: SPACE_A }) })
+    })
+    desk.selectWarning(SPACE_A)
+    desk.refresh()
+    await vi.waitFor(() => expect(desk.tasks.value[0]?.task_id).toBe(STU_A))
+    expect(desk.currentSpaceId.value).toBe(SPACE_B)
+    expect(desk.detailError.value).toBe('')
+  })
+
+  it('拒绝把其他预警的回执或任务展示在当前预警下', async () => {
+    const desk = await fresh()
+    detailMock.mockResolvedValueOnce(detailOf([task(STU_A)], { space: summary(SPACE_A, { warning_id: SPACE_B }) }))
+    desk.selectWarning(SPACE_A)
+    await vi.waitFor(() => expect(desk.detailError.value).toContain('不匹配'))
+    expect(desk.tasks.value).toEqual([])
+    detailMock.mockResolvedValueOnce(detailOf([task(STU_A, { space_id: SPACE_B })]))
+    desk.selectWarning(SPACE_A)
+    await vi.waitFor(() => expect(desk.detailError.value).toContain('不匹配'))
+    expect(desk.tasks.value).toEqual([])
   })
 
   it('对账以台账为准：自动选中第一个空间并填充详情', async () => {
@@ -213,6 +262,20 @@ describe('useHandlingSpace', () => {
     events.value = [taskEvent(SPACE_B, task(STU_B, { space_id: SPACE_B }))] as never
     await vi.advanceTimersByTimeAsync(450)
     expect(listMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('认领回执返回了另一条任务时不更新原任务，重新读取成功后才恢复办理', async () => {
+    const desk = await fresh()
+    detailMock.mockResolvedValue(detailOf([task(STU_A)]))
+    claimMock.mockResolvedValue({ task: task(STU_B, { version: 2, status: 'claimed' }) })
+    desk.selectWarning(SPACE_A)
+    await vi.waitFor(() => expect(desk.tasks.value).toHaveLength(1))
+    expect(await desk.claim(desk.tasks.value[0]!)).toContain('不匹配')
+    expect(desk.tasks.value.map(t => t.status)).toEqual(['pending'])
+    expect(await desk.claim(desk.tasks.value[0]!)).toContain('刷新')
+    desk.refresh()
+    await vi.waitFor(() => expect(desk.detailError.value).toBe(''))
+    expect(claimMock).toHaveBeenCalledTimes(1)
   })
 
   it('切预警时立即隐藏上一条任务，迟到的认领结果不能写到另一处置空间', async () => {

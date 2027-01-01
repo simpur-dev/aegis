@@ -78,6 +78,16 @@ export function operatorHeaders(): Record<string, string> {
   return operatorSeat.value === '' ? {} : { [OPERATOR_HEADER]: operatorSeat.value }
 }
 
+/** Only lead/admin users request the directory, and only while choosing a recipient. */
+export async function activeRecipients(signal: AbortSignal) {
+  const { data } = await http.get<{ items: OperatorProfile[] }>('/api/v1/operators', {
+    params: { active_only: true, limit: 500 }, headers: operatorHeaders(), signal,
+  })
+  return data.items.flatMap(row => row.active && row.operator_id
+    ? [{ id: row.operator_id, name: row.display_name || row.operator_id, role: row.role }]
+    : [])
+}
+
 /**
  * 给 axios 实例装席位头拦截器（与 `installServiceToken` 同一形态）。
  *

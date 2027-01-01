@@ -16,7 +16,7 @@ import {
   PlayCircleOutlined, ReloadOutlined, RightOutlined, SearchOutlined, SendOutlined, UnorderedListOutlined,
 } from '@ant-design/icons-vue'
 import { useMediaQuery } from '@vueuse/core'
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 
 import api from '@/api/client'
@@ -25,8 +25,7 @@ import type { HazardType, RiskLevel, TaskUnit, WarningRecord } from '@/api/types
 import { HAZARD_LABELS, RISK_COLORS, RISK_LABELS } from '@/api/types'
 import PageHero from '@/components/PageHero.vue'
 import FreshnessBar from '@/components/FreshnessBar.vue'
-import AlertStack from '@/components/assistant/AlertStack.vue'
-import HandlingBar from '@/components/assistant/HandlingBar.vue'
+import DutyDesk from '@/components/duty/DutyDesk.vue'
 import { useAlerts } from '@/composables/useAlerts'
 import { attachFocusTrap, type FocusTrapHandle } from '@/composables/useFocusTrap'
 import { formatOperatingTime } from '@/utils/clock'
@@ -51,10 +50,8 @@ const visibleWarnings = ref<WarningRecord[]>([])
 const matchingTotal = ref(0)
 const pageLoading = ref(false)
 const pageError = ref('')
-const handlingRoot = ref<HTMLElement | null>(null)
 const route = useRoute()
 const handlingActive = computed(() => route?.hash === '#handling')
-const focusedWarning = computed(() => typeof route?.query.warning === 'string' ? route.query.warning : undefined)
 const open = ref(false)
 const current = ref<WarningRecord | null>(null)
 const currentTasks = ref<TaskUnit[]>([])
@@ -254,19 +251,12 @@ async function inspect(record: WarningRecord): Promise<void> {
   }
 }
 
-function focusSeat(): void {
-  handlingRoot.value?.querySelector<HTMLInputElement>('[data-testid="alert-seat"]')?.focus()
-}
-
-async function showHandling(): Promise<void> {
-  if (route?.hash !== '#handling') return
-  await nextTick()
-  handlingRoot.value?.scrollIntoView?.({ block: 'start' })
-}
-
-watch(() => route?.fullPath, () => {
-  if (handlingActive.value) void showHandling()
-  else reload()
+watch(handlingActive, active => {
+  if (active) {
+    pageRequest?.abort()
+    if (searchTimer) clearTimeout(searchTimer)
+    searchTimer = undefined
+  } else reload()
 })
 
 function isDelivered(delivery: WarningRecord['deliveries'][number]): boolean {
@@ -281,7 +271,6 @@ function reachText(record: WarningRecord): string {
 
 onMounted(() => {
   reload()
-  void showHandling()
   // 刚发布的预警要能自己出现在列表里：这页原先只在挂载时取一次数，
   // 值班员发完一条预警盯着这页，看到的仍是打开那一刻的旧列表，而且没有任何提示。
   timer = setInterval(() => {
@@ -318,26 +307,14 @@ function onDrawerVisible(visible: boolean): void {
 
 <template>
   <div class="warnings-page">
-    <section v-if="handlingActive" id="handling" ref="handlingRoot" class="warnings-panel warnings-handling" aria-labelledby="handling-title">
-      <header class="warnings-handling__header">
-        <h1 id="handling-title">在案处置</h1>
-        <div class="warnings-handling__links">
-          <RouterLink v-if="focusedWarning" :to="{ path: '/warnings', hash: '#handling' }">全部在案</RouterLink>
-          <RouterLink to="/warnings">预警台账</RouterLink>
-        </div>
-      </header>
-      <div class="warnings-handling__panes">
-        <AlertStack :warning-id="focusedWarning" />
-        <HandlingBar :warning-id="focusedWarning" @request-seat="focusSeat" />
-      </div>
-    </section>
+    <DutyDesk v-if="handlingActive" />
 
     <div v-else class="warnings-board">
       <section class="warnings-panel warnings-ledger" aria-label="告警与任务">
-        <PageHero class="warnings-heading" title="告警与任务" caption="查阅已生成的预警、投递回执与关联处置任务。">
+        <PageHero class="warnings-heading" title="预警台账" caption="查阅历次预警、投递回执与关联任务。">
           <template #actions>
             <router-link to="/monitor#drill" custom v-slot="{ href, navigate }">
-              <a-button class="warnings-drill" type="primary" :href="href" @click="navigate">
+              <a-button class="warnings-drill" :href="href" @click="navigate">
                 <template #icon><PlayCircleOutlined aria-hidden="true" /></template>
                 处置演练
               </a-button>
@@ -620,14 +597,11 @@ function onDrawerVisible(visible: boolean): void {
 </template>
 
 <style scoped>
-.warnings-handling { padding: clamp(12px, 2vw, 24px); scroll-margin-top: 16px; }
-.warnings-handling__header { display: flex; flex-wrap: wrap; gap: 8px 14px; justify-content: space-between; align-items: baseline; margin-bottom: 14px; }
-.warnings-handling h1 { margin: 0; font-size: var(--aeg-font-xl); }
-.warnings-handling__links { display: flex; gap: 14px; }
-.warnings-handling__panes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; align-items: start; }
-.warnings-handling__panes :deep(.handling__tasks) { max-height: none; overflow: visible; }
-.warnings-handling-link { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
-@media (max-width: 720px) { .warnings-handling__panes { grid-template-columns: minmax(0, 1fr); } }
+.warnings-handling-link {
+  display: inline-flex; align-items: center; gap: 5px; white-space: nowrap;
+  padding: 9px 14px; border-radius: 12px; background: var(--aeg-color-brand);
+  color: var(--aeg-color-text-inverse); text-decoration: none; font-weight: 650;
+}
 .warnings-page {
   container-type: inline-size;
   --warning-line: var(--aeg-color-command-line);

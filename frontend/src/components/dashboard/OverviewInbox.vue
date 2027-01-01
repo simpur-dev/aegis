@@ -178,7 +178,9 @@ function cardStatus(card: Card): string {
         <small v-if="preview?.data && preview.data.total > preview.data.items.length" class="inbox-status">仅显示最近 {{ preview.data.items.length }} 条</small>
         <RouterLink v-if="selected.source === 'drill' && selected.kind === 'alerts'" class="inbox-action"
           to="/monitor#drill" data-testid="dashboard-drill"><PlayCircleOutlined aria-hidden="true" /> 处置演练</RouterLink>
-        <RouterLink class="inbox-action" :to="selected.kind === 'alerts' ? '/warnings#handling' : '/workflow'">
+        <RouterLink class="inbox-action" :to="selected.kind === 'alerts'
+          ? { path: '/warnings', hash: '#handling', query: { source: selected.source, queue: 'urgent' } }
+          : '/workflow'">
           {{ selected.kind === 'alerts' ? '查看告警处置' : '前往流程编排' }} <ArrowRightOutlined aria-hidden="true" />
         </RouterLink>
       </footer>

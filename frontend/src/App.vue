@@ -332,7 +332,7 @@ const statusTitle = computed<string>(() =>
             <component :is="Component" v-else />
           </RouterView>
           <!-- 服务令牌条常驻页脚：一台机器填一次，但"这台开了鉴权"必须每页都说得出口（§4.8.1） -->
-          <details v-if="route.name === 'dashboard'" class="overview-settings" :open="authRejected">
+          <details v-if="route.name === 'dashboard' || route.name === 'warnings'" class="overview-settings" :open="authRejected">
             <summary>服务令牌设置 · {{ authRejected ? '验证失败' : serviceToken ? '已设置' : '未设置' }}</summary>
             <ServiceTokenBar />
           </details>

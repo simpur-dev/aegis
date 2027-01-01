@@ -8,18 +8,26 @@
  * - 席位输入与告警卡同源，不在本组件另存一份"我是谁"。
  */
 
-import { computed, onMounted, ref, useId, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue'
 
 import { operatorSeat } from '@/api/operatorSeat'
 import type { HandlingTaskDto } from '@/api/spaces'
 import { RISK_LABELS, type RiskLevel } from '@/api/types'
 import { OVERVIEW_SOURCE_LABELS } from '@/api/overview'
 import { alertSource, useAlerts } from '@/composables/useAlerts'
-import { useHandlingSpace } from '@/composables/useHandlingSpace'
+import { createHandlingSpace, useHandlingSpace } from '@/composables/useHandlingSpace'
+import { useEventStream } from '@/composables/useEventStream'
+import RecipientPicker from '@/components/duty/RecipientPicker.vue'
 import { formatOperatingTime } from '@/utils/clock'
 
 const emit = defineEmits<{ 'request-seat': [] }>()
-const props = withDefaults(defineProps<{ warningId?: string; canTransfer?: boolean }>(), { canTransfer: true })
+const props = withDefaults(defineProps<{
+  warningId?: string
+  canTransfer?: boolean
+  desk?: boolean
+  readonly?: boolean
+  checkSeat?: () => boolean
+}>(), { canTransfer: true })
 const pickerId = useId()
 const { cards } = useAlerts()
 const alerts = computed(() => new Map(cards.value.map(card => [card.warning_id, card])))
@@ -31,6 +39,11 @@ function spaceName(warningId: string, createdAt: string): string {
   return [card && OVERVIEW_SOURCE_LABELS[alertSource(card)], time.replace(/^\d{4}-/, ''), title].filter(Boolean).join(' · ')
 }
 
+const workspace = props.desk ? createHandlingSpace() : useHandlingSpace()
+if (props.desk) {
+  workspace.attachStream(useEventStream())
+  onBeforeUnmount(workspace.reset)
+}
 const {
   spaces,
   currentSpaceId,
@@ -51,7 +64,8 @@ const {
   claim,
   ack,
   transfer,
-} = useHandlingSpace()
+} = workspace
+defineExpose({ refresh })
 
 const visibleSpaces = computed(() => props.warningId
   ? spaces.value.filter((space) => space.warning_id === props.warningId)
@@ -73,18 +87,30 @@ const warningContext = computed(() => {
     timestamp,
   }
 })
-const canAct = computed(() => detail.value?.space.status === 'open' && !detailError.value)
+const canAct = computed(() => !props.readonly && detail.value?.space.status === 'open' && !detailError.value &&
+  (!props.warningId || detail.value?.space.warning_id === props.warningId))
+const wrongWarning = computed(() => !!(props.warningId && detail.value && detail.value.space.warning_id !== props.warningId))
+const taskFilter = ref<'all' | 'pending' | 'mine'>('all')
+const mine = computed(() => tasks.value.filter(t => !!operatorSeat.value && t.assignee === operatorSeat.value))
+const pending = computed(() => tasks.value.filter(t => t.status === 'pending'))
+const reported = computed(() => tasks.value.filter(t => t.status === 'acked' || t.status === 'closed').length)
+const visibleTasks = computed(() => taskFilter.value === 'mine' ? mine.value : taskFilter.value === 'pending' ? pending.value : tasks.value)
 const showLoading = computed(() => detailLoading.value && !detail.value)
 
 const busyId = ref('')
+const receipt = ref('')
 const message = ref('')
 const transferringId = ref('')
 const transferTarget = ref('')
 watch([currentSpaceId, operatorSeat], () => {
+  taskFilter.value = 'all'
+  receipt.value = ''
   transferringId.value = transferTarget.value = message.value = ''
 })
 
 function ensureSeat(): boolean {
+  if (!canAct.value) return false
+  if (props.checkSeat) return props.checkSeat()
   if (operatorSeat.value) return true
   emit('request-seat')
   return false
@@ -108,20 +134,24 @@ function onSelect(event: Event): void {
   select(target.value)
 }
 
-async function run(task: HandlingTaskDto, action: () => Promise<string>): Promise<void> {
+async function run(task: HandlingTaskDto, action: () => Promise<string>, success: string): Promise<void> {
   if (busyId.value !== '' || !ensureSeat()) return
   busyId.value = task.task_id
+  receipt.value = ''
   const seat = operatorSeat.value
   try {
     const note = await action()
-    if (seat === operatorSeat.value && currentSpaceId.value === task.space_id) message.value = note
+    if (seat === operatorSeat.value && currentSpaceId.value === task.space_id) {
+      message.value = note
+      if (props.desk && !note) receipt.value = success + ' · ' + (task.objective || task.stu_id)
+    }
   } finally {
     busyId.value = ''
   }
 }
 
-const onClaim = (task: HandlingTaskDto) => run(task, () => claim(task))
-const onAck = (task: HandlingTaskDto) => run(task, () => ack(task))
+const onClaim = (task: HandlingTaskDto) => run(task, () => claim(task), '已认领')
+const onAck = (task: HandlingTaskDto) => run(task, () => ack(task), '回执已提交')
 
 function toggleTransfer(task: HandlingTaskDto): void {
   if (!ensureSeat()) return
@@ -136,7 +166,7 @@ async function confirmTransfer(task: HandlingTaskDto): Promise<void> {
     message.value = '请填写受理席位编号。'
     return
   }
-  await run(task, () => transfer(task, target))
+  await run(task, () => transfer(task, target), '已移交至 ' + target)
   if (!message.value) transferringId.value = ''
 }
 
@@ -153,9 +183,10 @@ watch(() => props.warningId, (warningId, previous) => {
 <template>
   <section class="handling" aria-label="处置空间" tabindex="-1" data-testid="handling-bar">
     <header class="handling__bar">
-      <span class="handling__title">处置空间</span>
+      <span class="handling__title">{{ desk ? '关联任务' : '处置空间' }}</span>
       <span v-if="syncing || detailLoading" class="handling__sync" data-testid="space-syncing" role="status">同步中…</span>
-      <button class="handling__btn" type="button" data-testid="space-refresh" :disabled="syncing || detailLoading" @click="refresh()">刷新</button>
+      <button v-if="!desk" class="handling__btn" type="button" data-testid="space-refresh" :disabled="syncing || detailLoading" @click="refresh()">刷新</button>
+      <span v-else-if="detail && !wrongWarning && tasks.length" class="report-count" data-testid="duty-progress">已回执或关闭 {{ reported }} / {{ tasks.length }}</span>
       <slot name="size" />
     </header>
 
@@ -180,8 +211,13 @@ watch(() => props.warningId, (warningId, previous) => {
       {{ versionConflict }}
     </p>
     <p v-if="message && message !== versionConflict" class="handling__message" role="status" data-testid="space-message">{{ message }}</p>
+    <p v-if="receipt" class="task-receipt" role="status" data-testid="task-receipt">
+      {{ receipt }}
+      <button type="button" aria-label="收起任务结果" @click="receipt = ''">×</button>
+    </p>
 
-    <p v-if="missing" class="handling__empty" role="status" data-testid="space-missing">
+    <p v-if="wrongWarning" class="handling__message" role="alert">任务与所选预警不匹配，已暂停办理，请刷新核对。</p>
+    <p v-else-if="missing" class="handling__empty" role="status" data-testid="space-missing">
       这条预警没有对应的处置空间。
       <button v-if="!warningId" class="handling__seat" type="button" @click="showRecent()">回到最近处置</button>
     </p>
@@ -191,7 +227,7 @@ watch(() => props.warningId, (warningId, previous) => {
     </p>
 
     <template v-else-if="detail && selectedSpace">
-      <div v-if="warningContext" class="handling__context" data-testid="space-warning-context">
+      <div v-if="warningContext && (!desk || !alerts.has(selectedSpace.warning_id))" class="handling__context" data-testid="space-warning-context">
         <div class="handling__context-title">
           <span v-if="warningContext.level && RISK_LABELS[warningContext.level]" class="handling__level"
             :style="{ color: `var(--aeg-risk-text-${warningContext.level})` }">{{ RISK_LABELS[warningContext.level] }}</span>
@@ -203,7 +239,12 @@ watch(() => props.warningId, (warningId, previous) => {
           <time :datetime="warningContext.timestamp">{{ warningContext.timeLabel }} {{ warningContext.time }}</time>
         </div>
       </div>
-      <div class="handling__facts" data-testid="space-facts">
+      <div v-if="desk && tasks.length" class="task-filters" role="group" aria-label="筛选关联任务">
+        <button type="button" :aria-pressed="taskFilter === 'all'" @click="taskFilter = 'all'">全部 {{ tasks.length }}</button>
+        <button type="button" :aria-pressed="taskFilter === 'pending'" @click="taskFilter = 'pending'">待认领 {{ pending.length }}</button>
+        <button type="button" :aria-pressed="taskFilter === 'mine'" @click="taskFilter = 'mine'">我负责 {{ mine.length }}</button>
+      </div>
+      <div v-if="!desk || detail.space.status !== 'open' || !persistent || !operatorSeat" class="handling__facts" data-testid="space-facts">
         <span>任务 {{ detail.tasks_total }}</span>
         <span v-if="detail.space.status !== 'open'">已关闭</span>
         <span>{{ participants.length ? '参与 ' + participants.join('、') : '尚无人认领' }}</span>
@@ -214,8 +255,12 @@ watch(() => props.warningId, (warningId, previous) => {
       </div>
 
       <p v-if="tasks.length === 0" class="handling__empty">这条预警下暂无任务。</p>
+      <p v-else-if="!visibleTasks.length" role="status" class="handling__empty">
+        {{ taskFilter === 'mine' ? (operatorSeat ? '当前席位还没有认领任务。' : '请先确认值班席位。') : '这条预警已无待认领任务。' }}
+        <button class="handling__btn" type="button" @click="taskFilter = 'all'">查看全部</button>
+      </p>
       <ul v-else class="handling__tasks" data-testid="space-tasks">
-        <li v-for="task in tasks" :key="task.task_id" class="handling__task" data-testid="space-task">
+        <li v-for="task in visibleTasks" :key="task.task_id" class="handling__task" data-testid="space-task">
           <div class="handling__summary">
             <details v-if="task.objective">
               <summary>{{ task.objective }}</summary>
@@ -259,7 +304,8 @@ watch(() => props.warningId, (warningId, previous) => {
             </span>
           </div>
           <div v-if="canAct && canTransfer && transferringId === task.task_id" class="handling__transfer">
-            <input
+            <RecipientPicker v-if="desk" v-model="transferTarget" @confirm="confirmTransfer(task)" />
+            <input v-else
               v-model="transferTarget"
               class="handling__input"
               data-testid="task-transfer-target"
@@ -267,7 +313,7 @@ watch(() => props.warningId, (warningId, previous) => {
               placeholder="受理席位编号"
               @keyup.enter="confirmTransfer(task)"
             />
-            <button class="handling__btn" type="button" data-testid="task-transfer-confirm" :disabled="busyId !== ''" @click="confirmTransfer(task)">
+            <button class="handling__btn" type="button" data-testid="task-transfer-confirm" :disabled="busyId !== '' || (desk && !transferTarget)" @click="confirmTransfer(task)">
               确认移交
             </button>
           </div>
@@ -279,6 +325,21 @@ watch(() => props.warningId, (warningId, previous) => {
 </template>
 
 <style scoped>
+.report-count { margin-inline-start: auto; color: var(--aeg-color-text-secondary); font-size: 13px; white-space: nowrap; }
+.task-receipt {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  margin: 0; padding: 5px 8px 5px 12px; border-radius: 10px;
+  font-size: 14px; background: var(--aeg-color-brand-soft); color: var(--aeg-color-text); overflow-wrap: anywhere;
+}
+.task-receipt button { font-size: 18px; padding: 2px 10px; cursor: pointer; color: inherit; background: none; border: 0; }
+.task-filters { display: flex; flex-wrap: wrap; gap: 6px; }
+.task-filters button {
+  font: inherit; font-size: 14px; color: var(--aeg-color-text-secondary); cursor: pointer; border-radius: 10px;
+  padding: 5px 10px; background: transparent; border: 1px solid transparent; min-height: 34px;
+}
+.task-filters button[aria-pressed="true"], .task-filters button:hover {
+  background: var(--aeg-color-brand-soft); color: var(--aeg-color-overview-accent); border-color: var(--aeg-color-border-strong);
+}
 .handling {
   container-type: inline-size;
   display: flex;
