@@ -2,6 +2,7 @@ import axios from 'axios'
 import type { LocationQueryRaw } from 'vue-router'
 
 import type { StationDto } from '@/api/map'
+import { OPERATOR_HEADER, operatorSeat } from '@/api/operatorSeat'
 import { installServiceToken } from '@/api/serviceToken'
 import type { HazardType, RiskLevel, TelemetryReading, WarningRecord } from '@/api/types'
 
@@ -13,7 +14,7 @@ export interface OverviewSection<T> {
 }
 
 export type OverviewSource = 'field' | 'drill' | 'replay' | 'unverified'
-export type OverviewInboxKind = 'alerts' | 'workflows'
+export type OverviewInboxKind = 'alerts' | 'workflows' | 'assignments'
 export interface OverviewInboxSelection { kind: OverviewInboxKind; source: OverviewSource }
 export type OverviewSourceCounts = Record<OverviewSource, number>
 export const OVERVIEW_SOURCE_LABELS: Record<OverviewSource, string> = {
@@ -32,6 +33,38 @@ export interface OverviewInboxItem {
 }
 
 export interface OverviewInboxPreview { total: number; items: OverviewInboxItem[] }
+
+export interface CountyRain {
+  station_id: string
+  latitude: number
+  longitude: number
+  source: string
+  dataset: string
+  months: { month: string; days: number; expected: number; mm: number | null }[]
+}
+
+export interface OverviewCounty {
+  code: string
+  name: string
+  prefecture: string
+  latitude: number
+  longitude: number
+  code_conflict: boolean
+  archive: CountyRain | null
+}
+
+export interface RegionDirectory {
+  counties: OverviewCounty[]
+  as_of: string
+  source: string
+  archive_available: boolean
+}
+
+export interface SeatTasks {
+  operator_id: string
+  source_counts: OverviewSourceCounts
+  items: { warning_id: string; title: string; updated_at: string; source: OverviewSource; amount: number }[]
+}
 
 export type OverviewWarning = WarningRecord & { source_scope?: OverviewSource; revoked_at?: string | null }
 
@@ -64,6 +97,7 @@ export interface OverviewRisk {
 }
 
 export interface OverviewSnapshot {
+  assignments?: OverviewSection<SeatTasks>
   scope: { region_code: string | null; metric: string | null; station_id?: string | null; risk_window: number }
   generated_at: string
   alerts: OverviewSection<{ urgent_count: number; urgent_drill_count: number; source_counts?: OverviewSourceCounts; field_level?: RiskLevel | null }>
@@ -99,7 +133,7 @@ export interface OverviewScopeQuery {
 }
 
 export type OverviewWire = Pick<OverviewSnapshot, 'scope' | 'generated_at' | 'risk'> & {
-  inbox: OverviewSection<Pick<OverviewSnapshot, 'alerts' | 'workflows'>> | null
+  inbox: OverviewSection<Pick<OverviewSnapshot, 'alerts' | 'workflows' | 'assignments'>> | null
   monitoring: OverviewSnapshot['monitor']
   map: OverviewSection<{
     features: OverviewMapFeature[]
@@ -112,8 +146,14 @@ export type OverviewWire = Pick<OverviewSnapshot, 'scope' | 'generated_at' | 'ri
 const http = axios.create({ baseURL: '/', timeout: 12_000 })
 installServiceToken(http)
 
+export async function fetchRegions(signal: AbortSignal): Promise<RegionDirectory> {
+  const { data } = await http.get<RegionDirectory>('/api/v1/overview/regions', { signal })
+  if (!Array.isArray(data?.counties)) throw new Error('区划目录不可用')
+  return data
+}
+
 export async function fetchOverviewInbox(
-  selection: OverviewInboxSelection,
+  selection: { kind: Exclude<OverviewInboxKind, 'assignments'>; source: OverviewSource },
   signal: AbortSignal,
 ): Promise<OverviewSection<OverviewInboxPreview>> {
   const { data } = await http.get<OverviewSection<OverviewInboxPreview>>('/api/v1/overview/inbox', { signal, params: selection })
@@ -127,6 +167,7 @@ export async function fetchOverview(
 ): Promise<OverviewSnapshot> {
   const { data } = await http.get<OverviewWire | OverviewSnapshot>('/api/v1/overview', {
     signal, params: includeInbox ? scope : { ...scope, include_inbox: false },
+    headers: includeInbox && operatorSeat.value ? { [OPERATOR_HEADER]: operatorSeat.value } : undefined,
   })
   if (!('monitoring' in data)) return data
   const unavailable = (section: OverviewSection<unknown> | null) => ({
@@ -137,6 +178,7 @@ export async function fetchOverview(
     scope: data.scope,
     generated_at: data.generated_at,
     risk: data.risk,
+    assignments: data.inbox?.data?.assignments ?? undefined,
     alerts: data.inbox?.data?.alerts ?? unavailable(data.inbox),
     workflows: data.inbox?.data?.workflows ?? unavailable(data.inbox),
     monitor: data.monitoring,

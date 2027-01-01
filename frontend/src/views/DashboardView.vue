@@ -2,7 +2,7 @@
 import type { OverviewInboxSelection, OverviewSnapshot } from '@/api/overview'
 
 let lastOverviewNavigation: {
-  path: string; scrollTop: number; mapOpen: boolean; monitorOpen: boolean; focusedHref: string | null
+  identity: string; path: string; scrollTop: number; mapOpen: boolean; monitorOpen: boolean; focusedHref: string | null
   inboxOpen: OverviewInboxSelection | null
   objectsOpen: boolean
   globalSnapshot: OverviewSnapshot | null
@@ -13,15 +13,21 @@ let lastOverviewNavigation: {
 <script setup lang="ts">
 import { vGlide } from '@/utils/tabGlide'
 import {
-  AimOutlined, AreaChartOutlined, ArrowRightOutlined, ClockCircleOutlined, DownOutlined,
+  AimOutlined, FormOutlined, AreaChartOutlined, ArrowRightOutlined, ClockCircleOutlined, DownOutlined,
   EnvironmentOutlined, ExpandOutlined, ReloadOutlined, UnorderedListOutlined,
 } from '@ant-design/icons-vue'
+import { Modal as AModal } from 'ant-design-vue'
 import { useIntersectionObserver, useMediaQuery } from '@vueuse/core'
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 
-import { overviewSelection, selectionQuery, type OverviewReading, type OverviewScopeQuery, type OverviewSelection } from '@/api/overview'
+import { account, accessProfile, accessRevision } from '@/api/access'
+import { fetchRegions, overviewSelection, selectionQuery, type RegionDirectory, type OverviewScopeQuery, type OverviewSelection } from '@/api/overview'
 import { HAZARD_LABELS, RISK_LABELS } from '@/api/types'
+import { observationLabel, readingText, regionRisk } from '@/components/dashboard/dutyAssessment'
+import RegionWatch from '@/components/dashboard/RegionWatch.vue'
+import RegionEvidence from '@/components/dashboard/RegionEvidence.vue'
+import { metricLabels } from '@/utils/telemetryLabels'
 import AgentBoard from '@/components/dashboard/AgentBoard.vue'
 import OverviewInbox from '@/components/dashboard/OverviewInbox.vue'
 import OverviewObjectDetail from '@/components/dashboard/OverviewObjectDetail.vue'
@@ -29,15 +35,17 @@ import TerrainOverview from '@/components/dashboard/TerrainOverview.vue'
 import type { RiskCell } from '@/components/dashboard/RiskWall.vue'
 import PageHero from '@/components/PageHero.vue'
 import { useOverview } from '@/composables/useOverview'
-import { operatingClock } from '@/utils/clock'
+import { formatOperatingTime, operatingClock } from '@/utils/clock'
 
+const ReportForm = defineAsyncComponent(() => import('@/components/reports/ReportForm.vue'))
 const MonitorView = defineAsyncComponent(() => import('@/views/MonitorView.vue').then((module) => module.default))
 const MapView = defineAsyncComponent(() => import('@/views/MapView.vue').then((module) => module.default))
 const PANELS = [{ id: 'region', label: '风险' }, { id: 'station', label: '站点' }, { id: 'warning', label: '预警' }] as const
 
 const route = useRoute()
 const router = useRouter()
-const rememberedNavigation = lastOverviewNavigation?.path === route.fullPath ? lastOverviewNavigation : undefined
+const identity = computed(() => accessRevision.value + '/' + account.value)
+const rememberedNavigation = lastOverviewNavigation?.path === route.fullPath && lastOverviewNavigation.identity === identity.value ? lastOverviewNavigation : undefined
 const selection = computed(() => overviewSelection(route.query))
 const scope = computed<OverviewScopeQuery>(() => {
   const region = selection.value?.regionCode
@@ -49,6 +57,39 @@ const scope = computed<OverviewScopeQuery>(() => {
   }
 })
 const { snapshot, globalSnapshot, refreshing, requestFailed, online, refresh } = useOverview(scope, rememberedNavigation?.globalSnapshot)
+const directory = ref<RegionDirectory>()
+const directoryFailed = ref(false)
+let catalogRequest: AbortController | undefined
+async function loadDirectory() {
+  catalogRequest?.abort()
+  const request = new AbortController()
+  catalogRequest = request
+  directoryFailed.value = false
+  try {
+    const result = await fetchRegions(request.signal)
+    if (!request.signal.aborted) directory.value = result
+  } catch {
+    if (!request.signal.aborted) directoryFailed.value = true
+  }
+}
+const reportOpen = ref(false)
+const reportCode = ref('')
+function dismissOpeningReport(event: KeyboardEvent) {
+  // During modal entry the trigger can still hold focus. Escape should only close the report.
+  if (!reportOpen.value || event.isComposing) return
+  event.stopPropagation()
+  event.preventDefault()
+  reportOpen.value = false
+}
+function openReport() {
+  const current = selection.value
+  const verified = current?.kind === 'region'
+    || (current?.kind === 'station' && selectedStatus.value === 'selected' && selectedStation.value?.region_code === current.regionCode)
+    || (current?.kind === 'warning' && selectedWarning.value?.source_scope === 'field'
+      && selectedWarning.value.region_codes.includes(current.regionCode))
+  reportCode.value = verified && county.value && !county.value.code_conflict ? county.value.code : ''
+  reportOpen.value = true
+}
 const panel = ref<NonNullable<OverviewSelection>['kind']>(rememberedNavigation?.panel ?? 'region')
 const desktop = useMediaQuery('(min-width: 900px)')
 const dashboard = ref<HTMLElement | null>(null)
@@ -103,6 +144,16 @@ async function openInteractiveMap(): Promise<void> {
 }
 
 const alerts = computed(() => (snapshot.value ?? globalSnapshot.value)?.alerts)
+const assigned = computed(() => {
+  const group = (snapshot.value ?? globalSnapshot.value)?.assignments
+  return account.value && (!group?.data || group.data.operator_id === account.value) ? group : undefined
+})
+watch(identity, () => {
+  inboxOpened.value = null
+  reportOpen.value = false
+  reportCode.value = ''
+  lastOverviewNavigation = undefined
+})
 const workflows = computed(() => (snapshot.value ?? globalSnapshot.value)?.workflows)
 const navigation = computed(() => globalSnapshot.value ?? snapshot.value)
 const risk = computed(() => mapSnapshot.value?.risk)
@@ -119,12 +170,22 @@ const mapSnapshot = computed(() => {
   const base = navigation.value
   const detail = snapshot.value
   if (!base || !detail || base === detail) return base
+  // A successful county read replaces rows for that county, including any that have disappeared.
+  const code = detail.scope.region_code
+  const updated = new Set(detail.map?.data?.features.map(point => [point.kind, point.id, point.region_code].join(':')))
+  const remaining = base.map?.data?.features.filter(point => {
+    if (updated.has([point.kind, point.id, point.region_code].join(':'))) return false
+    if (!code || point.region_code !== code) return true
+    if (point.kind === 'station') return !detail.monitor.data
+    if (point.kind === 'warning') return !detail.warnings.data
+    return !detail.risk.data
+  }) ?? []
   const map = base.map?.data && detail.map?.data
     ? { ...detail.map, data: {
       ...detail.map.data,
-      features: mergeRows(detail.map.data.features, base.map.data.features,
-        (point) => `${point.kind}:${point.id}@${point.region_code ?? ''}`).slice(0, detail.map.data.feature_limit),
-      truncated: detail.map.data.truncated || base.map.data.truncated,
+      features: [...detail.map.data.features, ...remaining].slice(0, detail.map.data.feature_limit),
+      truncated: detail.map.data.truncated || base.map.data.truncated ||
+        detail.map.data.features.length + remaining.length > detail.map.data.feature_limit,
     } }
     : detail.map?.data ? detail.map : base.map
   return {
@@ -132,12 +193,17 @@ const mapSnapshot = computed(() => {
     map,
     monitor: base.monitor.data && detail.monitor.data ? { ...detail.monitor, data: {
       ...base.monitor.data,
-      stations: mergeRows(base.monitor.data.stations, detail.monitor.data.stations, (station) => station.station_id),
-      readings: mergeRows(base.monitor.data.readings, detail.monitor.data.readings, (reading) => reading.station_id),
+      stations: mergeRows(base.monitor.data.stations.filter(row => !code || row.region_code !== code), detail.monitor.data.stations, (station) => station.station_id),
+      readings: mergeRows(base.monitor.data.readings.filter(row => {
+        if (detail.scope.station_id) return row.station_id !== detail.scope.station_id
+        return !code || row.region_code !== code
+      }), detail.monitor.data.readings, (reading) => reading.station_id),
     } } : detail.monitor.data ? detail.monitor : { ...base.monitor, status: detail.monitor.status },
     warnings: base.warnings.data && detail.warnings.data ? { ...detail.warnings, data: {
       ...detail.warnings.data,
-      items: mergeRows(base.warnings.data.items, detail.warnings.data.items, (warning) => warning.warning_id),
+      items: mergeRows(base.warnings.data.items.filter(row => !code || !row.region_codes.includes(code)),
+        detail.warnings.data.items, (warning) => warning.warning_id),
+      truncated: detail.warnings.data.truncated || base.warnings.data.truncated,
     } } : detail.warnings.data ? detail.warnings : { ...base.warnings, status: detail.warnings.status },
     risk: base.risk.data && detail.risk.data ? { ...detail.risk, data: {
       ...base.risk.data,
@@ -147,9 +213,15 @@ const mapSnapshot = computed(() => {
   }
 })
 const regions = computed(() =>
-  (risk.value?.data?.items ?? []).filter((row) => row.risk_level < 5)
+  (risk.value?.data?.items ?? []).filter((row) => !row.is_mock && row.risk_level < 5)
     .slice().sort((left, right) => left.risk_level - right.risk_level || right.confidence - left.confidence),
 )
+const county = computed(() => directory.value?.counties.find(row => row.code === selection.value?.regionCode))
+const names = computed(() => {
+  const result = new Map((directory.value?.counties ?? []).map(row => [row.code, row.name]))
+  for (const row of regions.value) result.set(row.region_code, row.region_name || result.get(row.region_code) || row.region_code)
+  return result
+})
 const terrainRegions = computed<RiskCell[]>(() => regions.value.map((row) => ({
   region: row.region_code,
   hazard: HAZARD_LABELS[row.hazard_type],
@@ -175,8 +247,8 @@ const warningRows = computed(() => (warnings.value?.data?.items ?? [])
 const selectionTitle = computed(() => {
   const current = selection.value
   if (current?.kind === 'station') return selectedStation.value?.name_zh || current.stationId
-  if (current?.kind === 'warning') return mapSnapshot.value?.warnings.data?.items.find((warning) => warning.warning_id === current.warningId)?.title_zh || current.warningId
-  return regions.value.find((region) => region.region_code === current?.regionCode)?.region_name || current?.regionCode
+  if (current?.kind === 'warning') return selectedWarning.value?.title_zh || current.warningId
+  return current ? names.value.get(current.regionCode) || current.regionCode : ''
 })
 const selectedReading = computed(() => {
   const current = selection.value
@@ -195,12 +267,17 @@ const selectedStationUnlocated = computed(() => {
   const { lon, lat, geom } = station
   return !geom && (typeof lon !== 'number' || typeof lat !== 'number' || (lon === 0 && lat === 0))
 })
-const selectedRisk = computed(() => snapshot.value?.risk.data?.selected
-  ?? mapSnapshot.value?.risk.data?.items.find(region => region.region_code === selection.value?.regionCode))
+const selectedRisk = computed(() => {
+  const current = selection.value
+  if (current?.kind !== 'region') return
+  return regionRisk(snapshot.value ?? globalSnapshot.value, current.regionCode)
+})
 const selectedWarning = computed(() => {
   const current = selection.value
-  return current?.kind === 'warning' && snapshot.value?.warnings.data?.selected_status !== 'not_found'
-    ? mapSnapshot.value?.warnings.data?.items.find(row => row.warning_id === current.warningId) : undefined
+  if (current?.kind !== 'warning') return
+  const list = snapshot.value?.warnings.data ?? mapSnapshot.value?.warnings.data
+  if (list?.selected_status === 'not_found' || list?.selected_status === 'outside_scope') return
+  return list?.items.find(row => row.warning_id === current.warningId)
 })
 const selectedSection = computed(() => selection.value?.kind === 'station' ? snapshot.value?.monitor
   : selection.value?.kind === 'warning' ? snapshot.value?.warnings : snapshot.value?.risk)
@@ -225,7 +302,7 @@ const stationCount = computed(() => monitor.value?.data
 const headingStatus = computed(() => {
   if (!online.value) return { tone: 'warn' as const, text: '网络已断开' }
   if (requestFailed.value) return { tone: 'warn' as const, text: snapshot.value ? '更新暂停' : '暂不可用' }
-  if ([alerts.value, workflows.value, risk.value, monitor.value, warnings.value].some(item => item?.status === 'unavailable')) {
+  if ([alerts.value, workflows.value, assigned.value, risk.value, monitor.value, warnings.value].some(item => item?.status === 'unavailable')) {
     return { tone: 'warn' as const, text: '部分更新暂停' }
   }
   return snapshot.value
@@ -239,34 +316,34 @@ const headingCaption = computed(() => {
   return `更新暂停，保留 ${operatingClock(previous.generated_at)}（北京时间）的数据。${online.value ? '' : '联网后将自动更新。'}`
 })
 
-function readingText(reading: OverviewReading | undefined): string {
-  if (!reading || reading.quality_flag === 'missing' || reading.value === null || !Number.isFinite(reading.value)) return '缺测'
-  return [Number(reading.value.toFixed(2)), reading.unit].filter((part) => part !== '').join(' ')
-}
-
 function statusText(section: { status: string; as_of: string | null } | undefined): string {
   if (!section) return requestFailed.value || !online.value ? '暂不可用' : '等待数据'
   if (section.status === 'unavailable' || requestFailed.value || !online.value) {
     return section.as_of ? `更新暂停 · ${operatingClock(section.as_of)}` : '暂不可用'
   }
-  return section.as_of ? operatingClock(section.as_of) : '暂无记录'
+  return section.as_of ? formatOperatingTime(section.as_of).slice(0, 16) : '暂无记录'
 }
 
 let returnFocus: HTMLElement | null = null
 function setSelection(next: OverviewSelection): void {
-  if (next && document.activeElement instanceof HTMLElement) returnFocus = document.activeElement
+  if (next && !selection.value && document.activeElement instanceof HTMLElement) returnFocus = document.activeElement
   void router.push({ name: 'dashboard', hash: route.hash === '#monitor' && next ? '' : route.hash, query: { ...route.query, ...selectionQuery(next) } }).then(async failure => {
-    if (failure) return
+    if (failure && (!next || JSON.stringify(selection.value) !== JSON.stringify(next))) return
     await nextTick()
     if (!next) {
-      const target = returnFocus?.isConnected ? returnFocus : monitorPanel.value
+      const target = returnFocus?.isConnected && returnFocus !== document.body ? returnFocus :
+        dashboard.value?.querySelector<HTMLElement>('.watch') ?? monitorPanel.value
+      returnFocus = null
       target?.focus({ preventScroll: true })
       if (!desktop.value) target?.scrollIntoView?.({ block: 'nearest' })
       return
     }
     const detail = dashboard.value?.querySelector<HTMLElement>('[data-testid="overview-selection"]')
     detail?.focus({ preventScroll: true })
-    detail?.scrollIntoView?.({ block: 'nearest' })
+    if (!desktop.value) detail?.scrollIntoView?.({ block: 'start' })
+    else if (detail && detail.getBoundingClientRect().top > window.innerHeight - 230) {
+      mapPanel.value?.scrollIntoView?.({ block: 'start' })
+    }
   })
 }
 
@@ -281,6 +358,7 @@ function selectMonitorRegion(regionCode: string): void {
 
 function refreshDashboard(): void {
   manualRefresh.value++
+  if (directoryFailed.value) void loadDirectory()
   if (online.value) incompatibleMap.value = false
   void refresh()
 }
@@ -290,6 +368,7 @@ function rememberScroll(): void {
   if (!main) return
   const focused = document.activeElement
   lastOverviewNavigation = {
+    identity: identity.value,
     path: route.fullPath,
     scrollTop: main.scrollTop,
     mapOpen: mapOpened.value,
@@ -382,6 +461,7 @@ async function followAnchor(hash: string): Promise<void> {
 
 watch(() => route.hash, (hash) => { void followAnchor(hash) }, { flush: 'post' })
 onMounted(() => {
+  void loadDirectory()
   if (!observesMap.value) mapVisible.value = true
   if (rememberedNavigation) {
     if (route.hash === '#risk-map') mapOpened.value = true
@@ -390,6 +470,7 @@ onMounted(() => {
   } else if (route.hash) void followAnchor(route.hash)
 })
 onBeforeUnmount(() => {
+  catalogRequest?.abort()
   if (mapTimeout !== undefined) clearTimeout(mapTimeout)
   if (viewportFrame !== undefined) window.cancelAnimationFrame(viewportFrame)
   if (savedScrollFrame !== undefined) window.cancelAnimationFrame(savedScrollFrame)
@@ -399,16 +480,19 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div ref="dashboard" class="overview">
+  <div ref="dashboard" class="overview" @keydown.esc.capture="dismissOpeningReport">
     <PageHero class="overview-heading" title="态势总览" :status="headingStatus" :caption="headingCaption" hide-ridge>
       <template #actions>
+        <button type="button" class="overview-action report" data-testid="duty-report" aria-label="人工上报" @click="openReport">
+          <FormOutlined aria-hidden="true" /><span>人工</span>上报
+        </button>
         <button type="button" class="overview-action" :aria-busy="refreshing" data-testid="dashboard-refresh" @click="refreshDashboard">
           <ReloadOutlined aria-hidden="true" /> {{ requestFailed ? '重试' : '刷新' }}
         </button>
       </template>
     </PageHero>
 
-    <OverviewInbox v-model="inboxOpened" :alerts="alerts" :workflows="workflows" :drill-risks="risk?.data?.drill_items"
+    <OverviewInbox v-model="inboxOpened" :alerts="alerts" :workflows="workflows" :assignments="assigned" :drill-risks="navigation?.risk.data?.drill_items" @refresh="refreshDashboard"
       :online="online" :request-failed="requestFailed" :refresh-key="manualRefresh" />
 
     <div class="overview-summary">
@@ -419,11 +503,14 @@ onBeforeUnmount(() => {
             <p v-if="riskUnavailable" role="status" data-testid="dashboard-error">{{ riskMessage }}</p>
             <p v-else>{{ riskMessage }}<template v-if="regions.length"> {{ regions.length }} 个</template></p>
           </div>
-          <RouterLink class="overview-action" :to="mapLink"><ExpandOutlined aria-hidden="true" /> 全屏查看</RouterLink>
+          <button v-if="!desktop && !mapMounted" type="button" class="overview-action overview-map__open" @click="openInteractiveMap">
+            <EnvironmentOutlined aria-hidden="true" /> {{ incompatibleMap ? '重试交互地图' : '打开交互地图' }}
+          </button>
+          <RouterLink v-else class="overview-action" :to="mapLink"><ExpandOutlined aria-hidden="true" /> 全屏查看</RouterLink>
         </header>
         <div ref="mapViewport" class="overview-map__viewport" :class="{ 'is-active': mapMounted, 'has-debug-tools': 'mapDebug' in route.query }">
           <Suspense v-if="mapMounted">
-            <MapView embedded :snapshot="mapSnapshot" :selection="selection"
+            <MapView embedded :snapshot="mapSnapshot" :selection="selection" :county="county"
               @select="setSelection" @unlocated="locationMissing = $event" @ready="mapReady = true" @unavailable="incompatibleMap = true" @refresh="refreshDashboard" />
           </Suspense>
           <div v-if="!mapReady" class="overview-map__preview">
@@ -431,10 +518,10 @@ onBeforeUnmount(() => {
               :status-label="riskMessage" :selected-id="selection?.regionCode || null"
               @select="selectMapObject({ kind: 'region', regionCode: $event })">
               <template #action>
-                <button v-if="!mapMounted" type="button" class="overview-action overview-map__open" @click="openInteractiveMap">
+                <button v-if="desktop && !mapMounted" type="button" class="overview-action overview-map__open" @click="openInteractiveMap">
                   <EnvironmentOutlined aria-hidden="true" /> {{ incompatibleMap ? '重试交互地图' : '打开交互地图' }}
                 </button>
-                <span v-else class="overview-map__loading" role="status">正在加载底图</span>
+                <span v-else-if="mapMounted" class="overview-map__loading" role="status">正在加载底图</span>
               </template>
             </TerrainOverview>
           </div>
@@ -462,7 +549,7 @@ onBeforeUnmount(() => {
             <li v-for="row in regions" :key="row.region_code">
               <button type="button" :aria-pressed="selection?.kind === 'region' && selection.regionCode === row.region_code"
                 @click="selectMapObject({ kind: 'region', regionCode: row.region_code })">
-                <span><strong>{{ row.region_name || row.region_code }}</strong><small>{{ HAZARD_LABELS[row.hazard_type] }}</small></span>
+                <span><strong>{{ names.get(row.region_code) || row.region_code }}</strong><small>{{ HAZARD_LABELS[row.hazard_type] }}</small></span>
                 <b :style="{ color: 'var(--aeg-risk-text-' + row.risk_level + ')' }">{{ RISK_LABELS[row.risk_level] }}</b>
               </button>
             </li>
@@ -499,6 +586,9 @@ onBeforeUnmount(() => {
         </details>
       </section>
 
+      <RegionWatch class="overview-card" :snapshot="mapSnapshot" :current="selection" :names="names" :directory="directory"
+        :failed="directoryFailed" :paused="riskUnavailable || warnings?.status === 'unavailable'" @select="setSelection" @retry="loadDirectory" />
+
       <section v-show="!desktop || !selection || route.hash === '#monitor'" id="monitor" ref="monitorPanel"
         class="overview-card overview-monitor" aria-labelledby="overview-monitor-title" tabindex="-1">
         <header v-if="!monitorOpened" class="overview-card__head">
@@ -526,7 +616,7 @@ onBeforeUnmount(() => {
           <li v-for="{ reading, name } in latestReadings" :key="reading.station_id">
             <button type="button" :aria-pressed="selection?.kind === 'station' && selection.stationId === reading.station_id"
               @click="setSelection({ kind: 'station', stationId: reading.station_id, regionCode: reading.region_code })">
-              <span><strong>{{ name }}</strong><small>{{ operatingClock(reading.observed_at) }}</small></span>
+              <span><strong>{{ name }}</strong><small>{{ metricLabels[reading.metric] || reading.metric }} · {{ observationLabel(reading, snapshot?.generated_at) }}</small></span>
               <b>{{ readingText(reading) }}</b>
             </button>
           </li>
@@ -549,9 +639,23 @@ onBeforeUnmount(() => {
 
       <OverviewObjectDetail v-if="selection && (!desktop || route.hash !== '#monitor')" class="overview-selection"
         :selection="selection" :title="selectionTitle || selection.regionCode" :reading="selectedReading"
-        :risk="selectedRisk" :warning="selectedWarning" :status="selectedStatus" :unlocated="unlocated"
+        :county="county" :risk="selectedRisk" :warning="selectedWarning" :status="selectedStatus" :unlocated="unlocated"
         :pending="refreshing" :unavailable="!online || requestFailed || selectedSection?.status === 'unavailable'"
-        @clear="setSelection(null)" />
+        @clear="setSelection(null)">
+        <template v-if="selection.kind === 'region'">
+          <nav class="region-actions" aria-label="区域操作">
+            <button type="button" class="overview-action" @click="openReport"><FormOutlined aria-hidden="true" /> 人工上报</button>
+            <RouterLink v-if="/^\d{6}$/.test(selection.regionCode) && !county?.code_conflict" class="overview-action"
+              :to="{ path: '/assistant', query: { region: selection.regionCode } }">查历史灾情 <ArrowRightOutlined aria-hidden="true" /></RouterLink>
+          </nav>
+          <RegionEvidence :code="selection.regionCode" :county="county" :snapshot="snapshot" :pending="refreshing"
+            :paused="!online || requestFailed" :archive-available="directory?.archive_available" @select="setSelection" />
+        </template>
+        <button v-else-if="selection.regionCode && selectedStatus !== 'outside_scope' && selectedStatus !== 'not_found'"
+          class="overview-action" type="button" @click="setSelection({ kind: 'region', regionCode: selection.regionCode })">
+          查看区域研判 <ArrowRightOutlined aria-hidden="true" />
+        </button>
+      </OverviewObjectDetail>
       <AgentBoard class="overview-card overview-agents" :online="online" :expanded-by-default="false" :refresh-key="manualRefresh" />
       <nav class="overview-card overview-cases" aria-label="历史灾害案例">
         <h2><ClockCircleOutlined aria-hidden="true" /> 历史案例</h2>
@@ -571,6 +675,9 @@ onBeforeUnmount(() => {
         </RouterLink>
       </nav>
     </div>
+    <AModal v-model:open="reportOpen" title="人工上报" wrap-class-name="overview-report" :footer="null" width="720px" destroy-on-close>
+      <ReportForm v-if="reportOpen" :initial-region-code="reportCode" :initial-reporter="accessProfile?.operator_id || account" @submitted="refreshDashboard" />
+    </AModal>
   </div>
 </template>
 
@@ -628,8 +735,8 @@ html[data-theme='dark'] .overview {
 .overview-summary {
   display: grid; align-items: start; gap: 12px 14px;
   grid-template-columns: minmax(0, 2fr) minmax(280px, 1fr);
-  grid-template-rows: auto auto 1fr;
-  grid-template-areas: 'map summary' 'map agents' 'map cases';
+  grid-template-rows: auto auto auto 1fr;
+  grid-template-areas: 'map watch' 'map summary' 'map agents' 'map cases';
 }
 .overview-card {
   background-color: var(--overview-face); background-image: var(--overview-surface);
@@ -680,11 +787,11 @@ html[data-theme='dark'] .overview {
 .overview-map__viewport :deep(.map-shell) { min-height: 0; }
 .overview-map__preview { position: absolute; inset: 0; z-index: 1; background: var(--aeg-color-terrain-bg); }
 .overview-map__preview :deep(.terrain-preview) { height: 100%; min-height: 0; }
-.overview-map__loading, .overview-map__open {
+.overview-map__loading, .overview-map__preview .overview-map__open {
   position: absolute; bottom: 12px; left: 50%; transform: translateX(-50%);
   border-color: var(--overview-accent); white-space: nowrap;
 }
-.overview-map__open, .overview-map__open:hover {
+.overview-map .overview-map__open, .overview-map .overview-map__open:hover {
   color: var(--aeg-color-command-deep); background: var(--overview-highlight); font-weight: 650;
   box-shadow: inset 0 1px var(--aeg-color-glass-border), 0 0 19px var(--overview-gleam);
 }
@@ -720,9 +827,7 @@ html[data-theme='dark'] .overview {
 .overview-cases { grid-area: cases; padding: 0 16px 5px; }
 @media (min-width: 900px) {
   .overview-summary:has(#overview-monitor-details) .overview-map { position: sticky; top: 0; }
-  .overview-summary:not(:has(.overview-objects[open], #overview-monitor-details, .agent-board)) .overview-cases {
-    align-self: stretch; display: grid; grid-template-rows: auto 1fr 1fr;
-  }
+
 }
 .overview-cases h2 { min-height: 55px; }
 .overview-cases a {
@@ -747,10 +852,10 @@ html[data-theme='dark'] .overview {
 }
 @media (max-width: 899px) {
   .overview { gap: 10px; --overview-radius: 12px; }
-  .overview-summary { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto; grid-template-areas: 'summary' 'map' 'detail' 'agents' 'cases'; gap: 10px; }
+  .overview-summary { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto; grid-template-areas: 'summary' 'watch' 'detail' 'map' 'agents' 'cases'; gap: 10px; }
   .overview-map { position: static; }
   .overview-selection { grid-area: detail; }
-  .overview-summary:not(:has(.overview-selection)) { grid-template-areas: 'summary' 'map' 'agents' 'cases'; }
+  .overview-summary:not(:has(.overview-selection)) { grid-template-areas: 'summary' 'watch' 'map' 'agents' 'cases'; }
   .overview-map__title { display: block; }
   .overview-map__title p { border: 0; padding: 0; margin-top: 3px; }
   .overview-monitor__compact { display: block; }
@@ -779,6 +884,64 @@ html[data-theme='dark'] .overview {
   .overview, .overview-summary { gap: 7px; }
   .overview-card__head { min-height: 52px; padding-block: 5px; }
   .overview-map__viewport:not(.is-active) { height: 155px; }
-  .overview-map__open { bottom: 6px; }
+
+}
+.region-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.region-actions .overview-action:first-child { color: var(--overview-accent); background: var(--overview-wash); border-color: var(--overview-gleam); }
+.overview-heading .report { color: var(--overview-accent); gap: 0; padding-inline: 14px; }
+.overview-heading .report .anticon { margin-right: 6px; }
+.overview-selection { scroll-margin-block: 12px 98px; }
+.overview-selection > .overview-action { margin-top: 10px; }
+.overview-summary .watch:has(.picker input[aria-expanded=true]) { z-index: 3; }
+@media (min-width: 900px) {
+  .overview-card__head { min-height: 54px; padding-block: 7px; }
+  .overview-empty { padding-block: 8px 14px; }
+  .overview-empty svg { width: 145px; margin-bottom: 0; }
+  .overview-cases h2 { min-height: 42px; }
+  .overview-summary .overview-cases {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); grid-template-rows: auto 1fr;
+    align-self: stretch; align-content: start; padding: 0 14px 6px;
+  }
+  .overview-cases h2 { grid-column: 1/-1; }
+  .overview-cases a { font-size: 14px; }
+  .overview-cases a .anticon, .overview-cases a small { display: none; }
+  .overview-cases a + a { padding-left: 10px; }
+  .overview-summary:has(.overview-selection) .overview-map { position: sticky; top: 4px; }
+  .overview-summary:has(:is(.overview-selection, .overview-objects[open], #overview-monitor-details, .agent-board)) .overview-cases { align-self: start; }
+  .overview-cases a { min-height: 58px; gap: 10px; }
+  .overview-cases a > svg { max-width: 51px; }
+  .overview-map__viewport { height: clamp(401px, calc(100svh - 450px), 640px); }
+}
+@media (min-width: 900px) and (max-width: 1120px) {
+  .overview-cases a > svg { display: none; }
+  .overview-cases a { color: var(--overview-accent); }
+}
+@media (max-width: 520px) {
+  .overview-heading .report { padding-inline: 8px; }
+  .overview-map__viewport:not(.is-active) { height: clamp(163px, calc(100svh - 632px), 220px); }
+  .overview-map__preview :deep(.terrain-preview__image) { height: 100%; }
+  .overview-map__open { padding-inline: 9px; }
+  .overview-map__title p { font-size: 12px; }
+  .overview-heading .report span:not(.anticon) { display: none; }
+  .overview-heading :deep(.page-head__actions) { gap: 4px; }
+}
+@media (max-width: 370px) {
+  .overview-heading :deep(.page-head__title) { font-size: 18px; }
+  .overview-heading .overview-action .anticon { display: none; }
+  .overview-map .overview-map__open { padding-inline: 6px; gap: 3px; }
+  .overview-card__head { gap: 3px; padding-inline: 8px; }
+  .overview-card__head h2 { font-size: 14px; gap: 5px; }
+  .overview-summary { gap: 6px; }
+  .overview-summary .overview-card__head { padding-block: 3px; }
+  .overview .overview-heading :deep(.page-head__row) { min-height: 44px; }
+}
+@media (max-width: 370px) and (max-height: 700px) {
+  :global(.overview-report .ant-modal) { top: 10px; padding-bottom: 12px; }
+  :global(.overview-report .ant-modal-content) { padding: 14px 12px; }
+  :global(.overview-report .report-form .report-grid), :global(.overview-report .report-form .extras) {
+    grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px;
+  }
+  :global(.overview-report .report-form label) { font-size: 13px; }
+  :global(.overview-report .report-form .report-actions) { gap: 6px; }
 }
 </style>

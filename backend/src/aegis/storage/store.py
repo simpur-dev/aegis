@@ -680,6 +680,19 @@ class HandlingTaskStore:
             )
         return summaries
 
+    def assigned_warnings(self, operator: str) -> list[tuple[str, int, datetime]]:
+        groups: dict[str, tuple[int, datetime]] = {}
+        for task in self._rows.values():
+            if task["assignee"] != operator or task["status"] not in {"pending", "claimed", "in_progress"}:
+                continue
+            space = self._spaces.get(task["space_id"])
+            if not space or space["status"] != "open":
+                continue
+            key = space["warning_id"]
+            count, updated = groups.get(key, (0, task["updated_at"]))
+            groups[key] = count + 1, max(updated, task["updated_at"])
+        return sorted(((key, n, dt) for key, (n, dt) in groups.items()), key=lambda row: (row[2], row[0]), reverse=True)
+
     async def ensure_task(self, *, space_id: str, stu_id: str) -> tuple[dict[str, Any], bool]:
         key = (space_id, stu_id)
         existing = self._by_stu.get(key)
@@ -1228,6 +1241,27 @@ class PlatformStore:
         if result.warning is not None:
             await self.warnings.put(result.warning)
 
+    async def overview_assignments(self, operator: str, limit: int) -> list[dict[str, Any]]:
+        totals = dict.fromkeys(OVERVIEW_SOURCES, 0)
+        rows: list[dict[str, Any]] = []
+        seen = dict.fromkeys(OVERVIEW_SOURCES, 0)
+        for key, count, updated in self.handling_tasks.assigned_warnings(operator):
+            warning = self.warnings.get(key)
+            source = self._alert_source(self.alerts.is_drill(key), warning)
+            totals[source] += count
+            if seen[source] < limit:
+                rows.append(
+                    {
+                        "warning_id": key,
+                        "scope": source,
+                        "amount": count,
+                        "updated_at": updated,
+                        "title": warning.title_zh if warning else None,
+                    }
+                )
+                seen[source] += 1
+        return [dict(row, total=totals[row["scope"]]) for row in rows]
+
     async def overview_warnings(self, region_code: str | None, limit: int) -> list[WarningRecord]:
         def priority(record: WarningRecord) -> tuple[bool, datetime, str]:
             source = self._alert_source(self.alerts.is_drill(record.warning_id), record)
@@ -1481,6 +1515,8 @@ class StoreProtocol(Protocol):
         since: datetime | None = None,
         until: datetime | None = None,
     ) -> list[dict[str, Any]]: ...
+
+    async def overview_assignments(self, operator: str, limit: int) -> list[dict[str, Any]]: ...
 
     async def overview_warnings(self, region_code: str | None, limit: int) -> list[WarningRecord]: ...
 

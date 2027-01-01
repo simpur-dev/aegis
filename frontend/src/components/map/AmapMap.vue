@@ -22,6 +22,7 @@ import { mapScaleForSpan, type MapScale } from './terrain'
 import type { TerrainProfilePoint } from './viewer'
 
 const props = defineProps<{
+  countyReference?: { label: string; lonlat: LngLat } | null
   plan: RenderPlan
   selectedId?: string | null
   visibility: LayerVisibility
@@ -281,6 +282,15 @@ function draw(): void {
     const marker = new amap.Marker({ position: [lon, lat], content: label, anchor: labelsBelow ? 'top-center' : 'bottom-center' })
     overlays.push(marker)
   }
+  if (props.countyReference) {
+    const { lon, lat } = wgs84ToGcj02(props.countyReference.lonlat)
+    const label = document.createElement('span')
+    label.className = 'amap-history-marker'
+    label.style.setProperty('--marker-accent', historyColor)
+    label.style.pointerEvents = 'none'
+    label.textContent = props.countyReference.label
+    overlays.push(new amap.Marker({ position: [lon, lat], content: label, anchor: 'bottom-center' }))
+  }
   if (overlays.length) map.add(overlays)
 }
 
@@ -375,7 +385,7 @@ async function render(pose?: CameraPose): Promise<void> {
   if (await ensureMap(pose)) { draw(); drawWeather(); drawProfile() }
 }
 
-watch([() => props.plan, () => props.historicalSites, () => props.visibility, () => props.selectedId, () => props.compact], () => {
+watch([() => props.plan, () => props.historicalSites, () => props.visibility, () => props.selectedId, () => props.compact, () => props.countyReference], () => {
   if (map) draw()
 })
 watch(() => props.weather?.points.map(({ id }) => id).join(), draw)

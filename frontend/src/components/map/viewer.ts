@@ -101,13 +101,14 @@ interface MappedDetail {
 }
 
 export interface MapSceneOptions {
+  onRenderFailure?: () => void
   terrainUrl?: string
   basemap?: Partial<BasemapConfig>
   worldReliefUrl?: string
   embedded?: boolean
   initialRectangle?: BBox
   historicalSites?: readonly HistoricalSite[]
-  regionalLandmarks?: readonly { id: string; label: string; lonlat: LngLat }[]
+  regionalLandmarks?: readonly { id: string; label: string; lonlat: LngLat; labelSide?: 'left' | 'right' }[]
   historicalRelief?: ReliefImage & { surroundings?: ReliefImage; closeups?: readonly CloseupImage[] }
   historicalGeography?: {
     waterways: readonly ReferenceLine[]
@@ -151,6 +152,7 @@ export interface TerrainProfilePoint {
 }
 
 export interface MapScene {
+  setCountyReference?(reference: { label: string; lonlat: LngLat } | null): void
   /** 幂等：要素 id 集合不变时跳过重建（相机每挪一点就重画会掉帧）。 */
   render(data: RenderData): void
   setActive(active: boolean): void
@@ -490,6 +492,7 @@ export async function createMapScene(el: HTMLElement, options: MapSceneOptions =
   ])
 
   const viewer: CesiumViewer = new cesium.Viewer(el, {
+    showRenderLoopErrors: !options.onRenderFailure,
     baseLayer: worldLayer ?? basemapSetup.layer,
     baseLayerPicker: false,
     geocoder: false,
@@ -511,6 +514,7 @@ export async function createMapScene(el: HTMLElement, options: MapSceneOptions =
     msaaSamples: options.embedded ? 1 : 2,
     terrainProvider: terrainSetup.provider as TerrainProvider,
   })
+  if (options.onRenderFailure) viewer.scene.renderError.addEventListener(options.onRenderFailure)
   if (worldLayer && basemapSetup.layer) viewer.imageryLayers.add(basemapSetup.layer)
 
   let palette = mapPalette(options.themeMode ?? 'light')
@@ -973,12 +977,17 @@ export async function createMapScene(el: HTMLElement, options: MapSceneOptions =
   }
   drawHistory()
 
+  let countyReference: { label: string; lonlat: LngLat } | null = null
   function drawLandmarks(): void {
     if (!landmarks || !options.regionalLandmarks) return
     landmarks.entities.removeAll()
     const ground = cesium.HeightReference.CLAMP_TO_GROUND
     const background = cesium.Color.fromCssColorString(palette.labelBackground)
-    for (const point of options.regionalLandmarks) {
+    const points: NonNullable<MapSceneOptions['regionalLandmarks']> =
+      countyReference ? [{ id: 'county-reference', ...countyReference }] : options.regionalLandmarks
+    for (const point of points) {
+      const origin = point.labelSide === 'left' ? cesium.HorizontalOrigin.RIGHT
+        : point.labelSide === 'right' ? cesium.HorizontalOrigin.LEFT : cesium.HorizontalOrigin.CENTER
       landmarks.entities.add({
         id: point.id,
         position: cesium.Cartesian3.fromDegrees(point.lonlat.lon, point.lonlat.lat),
@@ -993,11 +1002,11 @@ export async function createMapScene(el: HTMLElement, options: MapSceneOptions =
         label: {
           text: point.label,
           font: '600 14px "Microsoft YaHei", sans-serif',
-          pixelOffset: new cesium.Cartesian2(0, -16),
+          pixelOffset: new cesium.Cartesian2(point.labelSide === 'left' ? -4 : point.labelSide === 'right' ? 4 : 0, -14),
           fillColor: cesium.Color.fromCssColorString(palette.labelText),
           showBackground: true,
           backgroundColor: background.withAlpha(0.93),
-          horizontalOrigin: cesium.HorizontalOrigin.CENTER,
+          horizontalOrigin: origin,
           verticalOrigin: cesium.VerticalOrigin.BOTTOM,
           heightReference: ground,
           disableDepthTestDistance: Number.POSITIVE_INFINITY,
@@ -1236,6 +1245,11 @@ export async function createMapScene(el: HTMLElement, options: MapSceneOptions =
 
   return {
     render,
+    setCountyReference: reference => {
+      countyReference = reference
+      drawLandmarks()
+      viewer.scene.requestRender()
+    },
     setActive: (active) => {
       if (viewer.useDefaultRenderLoop === active) return
       viewer.useDefaultRenderLoop = active

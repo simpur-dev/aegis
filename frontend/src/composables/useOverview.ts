@@ -2,6 +2,7 @@ import { onBeforeUnmount, onMounted, ref, shallowRef, watch, type Ref } from 'vu
 
 import { fetchOverview, type OverviewScopeQuery, type OverviewSection, type OverviewSnapshot } from '@/api/overview'
 import { useEventStream } from '@/composables/useEventStream'
+import { account, accessRevision } from '@/api/access'
 
 const POLL_MS = 15_000
 const EVENT_WINDOW_MS = 500
@@ -56,7 +57,7 @@ export function useOverview(scope: Readonly<Ref<OverviewScopeQuery>>, previousGl
     const requestScope = scope.value
     const scoped = !!(requestScope.region_code || requestScope.station_id || requestScope.warning_id || requestScope.metric)
     // 选中后只先读取目标。后续轮询同时更新仍在地图上的其它区划，共用取消信号。
-    const updateContext = scoped && !!globalSnapshot.value && !!snapshot.value
+    const updateContext = scoped && !!snapshot.value
     controller = attempt
     refreshing.value = true
     try {
@@ -68,7 +69,7 @@ export function useOverview(scope: Readonly<Ref<OverviewScopeQuery>>, previousGl
       const previous = snapshot.value
       snapshot.value = mergeOverview(previous, next)
       if (context) globalSnapshot.value = mergeOverview(globalSnapshot.value, {
-        ...context, alerts: snapshot.value.alerts, workflows: snapshot.value.workflows,
+        ...context, alerts: snapshot.value.alerts, workflows: snapshot.value.workflows, assignments: snapshot.value.assignments,
       })
       if (!scoped) globalSnapshot.value = snapshot.value
       else if (!previous && globalSnapshot.value) {
@@ -107,7 +108,8 @@ export function useOverview(scope: Readonly<Ref<OverviewScopeQuery>>, previousGl
     if (visible()) schedule()
   }
 
-  watch(() => JSON.stringify(scope.value), () => {
+  watch([() => JSON.stringify(scope.value), account, accessRevision], ([, seat, revision], [, oldSeat, oldRevision]) => {
+    if (oldSeat !== seat || revision !== oldRevision) globalSnapshot.value = null
     const previous = controller
     controller = undefined
     previous?.abort()

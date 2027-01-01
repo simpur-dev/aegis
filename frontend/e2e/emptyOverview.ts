@@ -4,6 +4,10 @@ import type { OverviewWire } from '../src/api/overview'
 
 /** 在 HTTP 边界使用服务端形状，覆盖客户端将 inbox、monitoring、map 解包的过程。 */
 export async function stubOverview(page: Page, drills = 0) {
+  await page.route('**/api/v1/access/me', route => route.fulfill({ json: { enforced: false, projects: [] } }))
+  await page.route('**/api/v1/overview/regions', route => route.fulfill({
+    json: { counties: [], source: 'test', archive_available: false, as_of: '2026-11-30' },
+  }))
   const asOf = '2026-11-30T10:00:00Z'
   const empty = <T>(data: T) => ({ status: 'empty' as const, as_of: asOf, data })
   const inboxSection = <T>(data: T) => ({ status: drills ? 'ready' as const : 'empty' as const, as_of: asOf, data })

@@ -35,6 +35,7 @@ from aegis.domain.messages import (
     now_iso,
     utc_now,
 )
+from aegis.domain.operator import Operator, OperatorRole
 from aegis.domain.provenance import DataProvenance
 from aegis.domain.site import SiteAttribute, SiteProfile
 from aegis.persistence.errors import ConnectionFailedError, QueryFailedError, VectorEmbeddingError
@@ -190,6 +191,8 @@ async def test_overview_sources_and_counts_match_with_and_without_cached_chains(
     from aegis.storage.store import PlatformStore
 
     memory = PlatformStore()
+    seat = Operator(operator_id="duty-01", display_name="甲席", role=OperatorRole.DUTY)
+    await store.upsert_operator(seat)
     cases = [
         (DataProvenance(data_kind="observed"), {}, False, "field"),
         (DataProvenance(data_kind="derived"), {}, False, "field"),
@@ -223,6 +226,9 @@ async def test_overview_sources_and_counts_match_with_and_without_cached_chains(
         for db in (memory, store):
             await db.record_chain(result)
             await db.raise_alert(alert_id=f"alert_test_{index:04d}", warning_id=w.warning_id, level=2, region_code="540102", drill=drill)
+            await db.ensure_space(space_id=w.warning_id, warning_id=w.warning_id)
+            task, _ = await db.ensure_task(space_id=w.warning_id, stu_id=f"stu_{index:016x}")
+            await db.claim_task(task["task_id"], seat.operator_id, task["version"])
     await store.flush()
     waiting[WaitingRef("missing", "", False, False)] = 1
     waiting[WaitingRef("missing", "", True, True)] = 1
@@ -234,6 +240,11 @@ async def test_overview_sources_and_counts_match_with_and_without_cached_chains(
         for db in (memory, store, fresh):
             counts = await db.urgent_inbox(utc_now())
             assert counts.counts == {"field": 2, "drill": 3, "replay": 2, "unverified": 1}
+            assigned = await db.overview_assignments(seat.operator_id, 1)
+            assert len(assigned) == 4
+            assert {row["scope"]: row["total"] for row in assigned} == counts.counts
+            assert all(expected[row["warning_id"]] == row["scope"] for row in assigned)
+            assert not await db.overview_assignments("duty-02", 5)
             assert not counts.items and counts.field_level == 2
             assert await db.waiting_counts(waiting) == {"field": 4, "drill": 6, "replay": 5, "unverified": 3}
             detail = await db.urgent_inbox(utc_now(), source="drill", limit=2)
@@ -350,6 +361,7 @@ class TestMigrations:
             "021_research_access.sql",
             "022_assistant_decisions.sql",
             "023_assistant_reconciliation.sql",
+            "024_overview_assignments.sql",
         ]
         assert {r["name"]: r["checksum"] for r in ledger} == {
             path.name: checksum(path.read_text(encoding="utf-8")) for path in migration_files()

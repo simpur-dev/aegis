@@ -4,13 +4,15 @@ import { createMemoryHistory, createRouter, RouterView } from 'vue-router'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { api } from '@/api/client'
-import { fetchOverview, fetchOverviewInbox, type OverviewRisk, type OverviewSnapshot } from '@/api/overview'
+import { fetchOverview, fetchOverviewInbox, fetchRegions, type OverviewRisk, type OverviewSnapshot, type RegionDirectory } from '@/api/overview'
+import { operatorSeat } from '@/api/operatorSeat'
 import type { StreamEvent } from '@/composables/useEventStream'
 import DashboardView from '@/views/DashboardView.vue'
 
 vi.mock('@/api/overview', async (importOriginal) => ({
   ...await importOriginal<typeof import('@/api/overview')>(),
   fetchOverview: vi.fn(),
+  fetchRegions: vi.fn(),
   fetchOverviewInbox: vi.fn(),
 }))
 vi.mock('@/api/client', () => ({ api: { agents: vi.fn() } }))
@@ -72,6 +74,7 @@ async function render(path = '/dashboard') {
 }
 
 beforeEach(() => {
+  vi.mocked(fetchRegions).mockReset().mockResolvedValue({ as_of: STAMP, source: 'test', counties: [], archive_available: true })
   vi.mocked(fetchOverview).mockReset().mockResolvedValue(snapshot())
   vi.mocked(api.agents).mockReset().mockResolvedValue({ online: 0, items: [], gateway_counters: {} })
   vi.mocked(fetchOverviewInbox).mockReset().mockResolvedValue({ status: 'empty', as_of: STAMP, data: { total: 0, items: [] } })
@@ -82,6 +85,99 @@ beforeEach(() => {
 afterEach(() => { vi.useRealTimers() })
 
 describe('态势总览', () => {
+  it('目录尚在加载时输入区名并回车，唯一结果就绪后选中，原始月降水零值和缺测分开显示', async () => {
+    let finish!: (directory: RegionDirectory) => void
+    vi.mocked(fetchRegions).mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    const sample = snapshot()
+    sample.scope.region_code = '540402'
+    sample.risk.data!.items = []
+    sample.risk.data!.selected = { ...PRIORITY, region_code: '540424', rationale: '另一区域的旧结论' }
+    vi.mocked(fetchOverview).mockResolvedValue(sample)
+    const { wrapper, router } = await render()
+    const input = wrapper.get('[aria-label="查询区域"]')
+    await input.setValue('巴宜')
+    await input.trigger('keydown', { key: 'Enter' })
+    finish({ as_of: STAMP, source: 'test', archive_available: true, counties: [{
+      name: '巴宜区', code: '540402', prefecture: '林芝市', latitude: 29.65, longitude: 94.36, code_conflict: false,
+      archive: {
+        station_id: 'PR-540121-01', source: 'CHM_PRE', dataset: 'precip-daily', latitude: 29.638, longitude: 94.368,
+        months: [{ month: '2022-01', days: 31, expected: 31, mm: 0 }, { month: '2022-02', days: 26, expected: 28, mm: null }],
+      },
+    }] })
+    await flushPromises()
+    expect(router.currentRoute.value.query).toEqual({ region: '540402' })
+    const detail = wrapper.get('[aria-label="选中对象"]')
+    expect(detail.text()).not.toContain('另一区域的旧结论')
+    expect(detail.text()).toContain('0.00 mm')
+    await detail.get('[aria-label="2月，缺测"]').trigger('click')
+    expect(detail.text()).toContain('2 月 · 缺测')
+    expect(detail.get('[href*="/assistant"]').attributes('href')).toBe('/assistant?region=540402')
+    expect(detail.find('[href*="dataset=precip-daily"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="map-target"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('个人任务按来源展开并直达预警，切换席位立即清空旧明细', async () => {
+    const sample = snapshot()
+    const seat = 'duty-01'
+    operatorSeat.value = seat
+    sample.assignments = { status: 'ready', as_of: STAMP, data: {
+      operator_id: seat, source_counts: { field: 0, replay: 0, unverified: 0, drill: 2 },
+      items: [{ source: 'drill', warning_id: 'wrn_alpha', updated_at: STAMP, amount: 2, title: '甲席专属' }],
+    } }
+    vi.mocked(fetchOverview).mockResolvedValue(sample)
+    const { wrapper } = await render()
+    try {
+      await wrapper.get('[data-testid="inbox-assignments-drill"]').trigger('click')
+      expect(wrapper.get('#overview-inbox-details').text()).toContain('甲席专属')
+      expect(wrapper.get('.inbox-rows a').attributes('href')).toBe('/warnings?warning=wrn_alpha#handling')
+      expect(fetchOverviewInbox).not.toHaveBeenCalled()
+      operatorSeat.value = 'duty-02'
+      await flushPromises()
+      expect(wrapper.text()).not.toContain('甲席专属')
+      expect(wrapper.find('#overview-inbox-details').exists()).toBe(false)
+    } finally {
+      wrapper.unmount()
+      operatorSeat.value = ''
+    }
+  })
+
+  it('上报窗口入场时立即按 Escape 仅关闭窗口，保留当前区域', async () => {
+    const { wrapper, router } = await render('/dashboard?region=540424')
+    const action = wrapper.get('[aria-label="区域操作"] button')
+    await action.trigger('click')
+    await action.trigger('keydown', { key: 'Escape' })
+    await flushPromises()
+    expect(router.currentRoute.value.query).toEqual({ region: '540424' })
+    expect(wrapper.find('[data-testid="overview-selection"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('现场关注按等级合并相同区划，过滤演练、撤回和无来源记录', async () => {
+    const sample = snapshot()
+    sample.risk.data!.items = [PRIORITY, { ...PRIORITY, region_code: '555555', is_mock: true }]
+    const warning = {
+      warning_id: 'wrn_active', event_id: 'evt', trace_id: 'trc', title_zh: '现场测试', hazard_type: PRIORITY.hazard_type,
+      risk_level: PRIORITY.risk_level, body_zh: '', released_at: STAMP, region_codes: ['540121', '540424'], generated_at: STAMP,
+      deliveries: [], audiences: [], channels: [], translation_pending: false, source_scope: 'field' as const,
+    }
+    sample.warnings = { status: 'ready', as_of: STAMP, data: { items: [
+      { ...warning, warning_id: 'wrn_drill', region_codes: ['111111'], source_scope: 'drill' },
+      { ...warning, warning_id: 'wrn_old', region_codes: ['222222'], revoked_at: STAMP },
+      { ...warning, warning_id: 'wrn_unknown', region_codes: ['333333'], source_scope: 'unverified' },
+      warning,
+    ] } }
+    vi.mocked(fetchOverview).mockResolvedValue(sample)
+    const { wrapper, router } = await render()
+    const rows = wrapper.findAll('[aria-label="现场优先关注区域"] button')
+    expect(rows).toHaveLength(2)
+    expect(rows[1]!.text()).toContain('540424')
+    await rows[1]!.trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.query).toEqual({ warning: 'wrn_active', region: '540424' })
+    wrapper.unmount()
+  })
+
   it('首屏从单个快照读到风险和待办，手机上按需挂载地图与监测', async () => {
     const { wrapper } = await render()
     expect(fetchOverview).toHaveBeenCalledTimes(1)

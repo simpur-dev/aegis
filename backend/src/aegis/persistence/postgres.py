@@ -1010,6 +1010,33 @@ class PostgresStore:
             counts[row["scope"]] += row["total"]
         return counts
 
+    async def overview_assignments(self, operator: str, limit: int) -> list[dict[str, Any]]:
+        # Count tasks before the preview limit, not alerts. One destination per warning.
+        async with self.acquire() as conn:
+            rows = await conn.fetch(
+                f"""
+                WITH assigned AS (
+                    SELECT s.warning_id, count(*) AS amount, max(t.updated_at) AS updated_at
+                    FROM handling_tasks t JOIN handling_spaces s USING (space_id)
+                    WHERE s.status = 'open' AND t.assignee = $1 AND t.status IN ('pending', 'claimed', 'in_progress')
+                    GROUP BY s.warning_id
+                ), classified AS (
+                    SELECT g.*, w.title_zh AS title, ({alerts.SOURCE_SQL}) AS scope
+                    FROM assigned g LEFT JOIN warnings w USING (warning_id)
+                    LEFT JOIN assistant_alerts a ON a.warning_id = g.warning_id
+                    LEFT JOIN chain_runs c ON c.trace_id = w.trace_id AND c.event_id = w.event_id
+                ), ranked AS (
+                    SELECT *, sum(amount) OVER (PARTITION BY scope)::bigint AS total,
+                           row_number() OVER (PARTITION BY scope ORDER BY updated_at DESC, warning_id DESC) AS rn
+                    FROM classified
+                )
+                SELECT * FROM ranked WHERE rn <= $2 ORDER BY updated_at DESC, warning_id DESC
+                """,
+                operator,
+                limit,
+            )
+        return [dict(row) for row in rows]
+
     async def overview_chains(self, traces: list[str]) -> dict[tuple[str, str], dict[str, Any]]:
         if not traces:
             return {}

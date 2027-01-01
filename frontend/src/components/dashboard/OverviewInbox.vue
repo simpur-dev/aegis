@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ArrowRightOutlined, BellOutlined, CloseOutlined, DownOutlined, FileDoneOutlined, PlayCircleOutlined } from '@ant-design/icons-vue'
+import { ArrowRightOutlined, BellOutlined, CloseOutlined, DownOutlined, FileDoneOutlined, PlayCircleOutlined, UserOutlined } from '@ant-design/icons-vue'
 import { computed, nextTick, ref, shallowRef, watch } from 'vue'
 
 import {
@@ -13,14 +13,16 @@ import { formatOperatingTime, operatingClock } from '@/utils/clock'
 const props = defineProps<{
   alerts?: OverviewSnapshot['alerts']
   workflows?: OverviewSnapshot['workflows']
+  assignments?: OverviewSnapshot['assignments']
   drillRisks?: OverviewRisk[]
   online: boolean
   requestFailed: boolean
   refreshKey: number
 }>()
+const emit = defineEmits<{ refresh: [] }>()
 const selected = defineModel<OverviewInboxSelection | null>({ required: true })
 const sources: OverviewSource[] = ['field', 'drill', 'unverified', 'replay']
-const labels = { alerts: '红橙告警待确认', workflows: '待核签工单' }
+const labels = { assignments: '我负责的任务', alerts: '红橙告警待确认', workflows: '待核签工单' }
 const statusLabels: Record<string, string> = {
   raised: '待确认', delivered: '待确认', escalated: '已升级，待确认', waiting: '待核签',
 }
@@ -46,31 +48,54 @@ const cards = computed<Card[]>(() => {
   const workflowCounts = w?.data?.source_counts ?? (w?.data ? {
     field: 0, drill: 0, unverified: w.data.waiting_count, replay: 0,
   } : null)
-  return [
+  const seat = props.assignments
+  const rows: Card[] = [
     { kind: 'alerts', title: labels.alerts, counts: alertCounts, status: a?.status ?? '', asOf: a?.as_of ?? null },
     { kind: 'workflows', title: labels.workflows, counts: workflowCounts, status: w?.status ?? '', asOf: w?.as_of ?? null },
   ]
+  if (seat) rows.push({
+    kind: 'assignments', title: labels.assignments, counts: seat.data?.source_counts ?? null, status: seat.status, asOf: seat.as_of,
+  })
+  return rows
 })
 const selectedCard = computed(() => cards.value.find(card => card.kind === selected.value?.kind))
 const groupKey = computed(() => selected.value ? `${selected.value.kind}:${selected.value.source}` : '')
 const selectedAsOf = computed(() => selectedCard.value?.asOf)
-const previewUnavailable = computed(() => !props.online || failed.value || preview.value?.status === 'unavailable')
+const previewUnavailable = computed(() => !props.online || failed.value || preview.value?.status === 'unavailable'
+  || (props.requestFailed && selected.value?.kind === 'assignments'))
 const groupName = computed(() => selected.value
-  ? `${OVERVIEW_SOURCE_LABELS[selected.value.source]} · ${selected.value.kind === 'alerts' ? '待确认告警' : '待核签工单'}` : '')
+  ? `${OVERVIEW_SOURCE_LABELS[selected.value.source]} · ${selected.value.kind === 'alerts' ? '待确认告警' : labels[selected.value.kind]}` : '')
 
 watch(groupKey, () => {
   preview.value = null
   failed.value = false
 }, { flush: 'sync' })
 
-watch([groupKey, selectedAsOf, () => props.online, () => props.refreshKey, retry], async (_, __, onCleanup) => {
+const personal = computed(() => selected.value?.kind === 'assignments' ? props.assignments : undefined)
+watch([groupKey, selectedAsOf, personal, () => props.online, () => props.refreshKey, retry], async (_, __, onCleanup) => {
   const group = selected.value
+  if (group?.kind === 'assignments') {
+    loading.value = false
+    const seat = props.assignments
+    preview.value = seat?.data ? {
+      ...seat,
+      data: {
+        total: seat.data.source_counts[group.source],
+        items: seat.data.items.filter(row => row.source === group.source).map(row => ({
+          id: row.warning_id, title: row.title, source: row.source, created_at: row.updated_at,
+          status: row.amount + ' 项待办', region_code: null, level: null, workflow_id: null,
+        })),
+      },
+    } : null
+    failed.value = !seat?.data
+    return
+  }
   loading.value = !!group && props.online
   if (!group || !props.online) return
   const request = new AbortController()
   onCleanup(() => request.abort())
   try {
-    const result = await fetchOverviewInbox(group, request.signal)
+    const result = await fetchOverviewInbox({ kind: group.kind, source: group.source }, request.signal)
     if (request.signal.aborted) return
     failed.value = result.status === 'unavailable'
     if (!failed.value || !preview.value?.data) preview.value = result
@@ -102,11 +127,12 @@ function cardStatus(card: Card): string {
 </script>
 
 <template>
-  <div ref="root" class="inbox" aria-label="值班待办" role="group" @keydown.esc="selected && close()">
-    <section v-for="card in cards" :key="card.kind" class="inbox-card" :class="{ 'is-workflow': card.kind === 'workflows' }">
+  <div ref="root" class="inbox" :class="{ 'has-seat': !!assignments }" aria-label="值班待办" role="group" @keydown.esc="selected && close()">
+    <section v-for="card in cards" :key="card.kind" class="inbox-card" :class="{ 'is-workflow': card.kind === 'workflows', 'is-mine': card.kind === 'assignments' }">
       <h2>
         <span class="inbox-card__icon" aria-hidden="true">
           <BellOutlined v-if="card.kind === 'alerts'" />
+          <UserOutlined v-else-if="card.kind === 'assignments'" />
           <FileDoneOutlined v-else />
         </span>
         {{ card.title }}
@@ -121,7 +147,7 @@ function cardStatus(card: Card): string {
             }"
             :style="{ '--alert-color': 'var(--aeg-risk-text-' + (alerts?.data?.field_level ?? 1) + ')' }"
             :aria-label="`${OVERVIEW_SOURCE_LABELS[source]} · ${card.title}，${card.counts ? card.counts[source] + ' 条' : cardStatus(card)}`"
-            :data-inbox-key="`${card.kind}:${source}`" :data-testid="source === 'field' ? (card.kind === 'alerts' ? 'alert-banner' : 'dashboard-todos') : `inbox-${card.kind}-${source}`"
+            :data-inbox-key="`${card.kind}:${source}`" :data-testid="source === 'field' ? (card.kind === 'alerts' ? 'alert-banner' : card.kind === 'workflows' ? 'dashboard-todos' : 'inbox-assignments-field') : `inbox-${card.kind}-${source}`"
             :aria-expanded="groupKey === `${card.kind}:${source}`" aria-controls="overview-inbox-details"
             @click="toggle(card.kind, source)">
             <span>{{ OVERVIEW_SOURCE_LABELS[source] }}</span>
@@ -137,22 +163,22 @@ function cardStatus(card: Card): string {
       :aria-busy="loading" @keydown.esc.stop="close">
       <header class="inbox-detail__header">
         <div>
-          <h2 id="overview-inbox-title">{{ groupName }}<span v-if="preview?.data">共 {{ preview.data.total }} 条</span></h2>
+          <h2 id="overview-inbox-title">{{ groupName }}<span v-if="preview?.data">共 {{ preview.data.total }} {{ selected.kind === 'assignments' ? '项' : '条' }}</span></h2>
           <small v-if="preview?.as_of" class="inbox-status">读取于 {{ operatingClock(preview.as_of) }}（北京时间）</small>
         </div>
         <button class="inbox-action" type="button" aria-label="收起待办明细" @click="close"><CloseOutlined aria-hidden="true" /></button>
       </header>
       <div v-if="previewUnavailable" class="inbox-message" role="status">
         <span>{{ preview?.data ? '更新暂停，显示上次读取的明细。' : '明细暂不可用。' }}</span>
-        <button v-if="online" type="button" class="inbox-action" @click="retry++">重试</button>
+        <button v-if="online" type="button" class="inbox-action" @click="selected.kind === 'assignments' ? emit('refresh') : retry++">重试</button>
       </div>
       <p v-else-if="loading && !preview?.data" class="inbox-message" role="status">正在读取明细…</p>
       <p v-else-if="!preview?.data?.items.length" class="inbox-message" role="status">
-        {{ selected.kind === 'alerts' ? '该组暂无待确认告警。' : '该组暂无待核签工单。' }}
+        {{ selected.kind === 'alerts' ? '该组暂无待确认告警。' : selected.kind === 'assignments' ? '当前席位没有该来源的待办任务。' : '该组暂无待核签工单。' }}
       </p>
       <ul v-if="preview?.data?.items.length" class="inbox-rows" :aria-label="groupName">
         <li v-for="item in preview.data.items" :key="item.id">
-          <RouterLink class="inbox-row" :to="selected.kind === 'alerts'
+          <RouterLink class="inbox-row" :to="selected.kind !== 'workflows'
             ? { path: '/warnings', hash: '#handling', query: { warning: item.id } }
             : { path: '/workflow', query: { instance: item.id, workflow: item.workflow_id } }">
             <span class="inbox-row__record">
@@ -175,13 +201,14 @@ function cardStatus(card: Card): string {
         </RouterLink>
       </details>
       <footer class="inbox-detail__footer">
-        <small v-if="preview?.data && preview.data.total > preview.data.items.length" class="inbox-status">仅显示最近 {{ preview.data.items.length }} 条</small>
+        <small v-if="selected.kind === 'assignments'" class="inbox-status">按预警合并，最多显示最近 5 条，已回执任务不计入。</small>
+        <small v-else-if="preview?.data && preview.data.total > preview.data.items.length" class="inbox-status">仅显示最近 {{ preview.data.items.length }} 条</small>
         <RouterLink v-if="selected.source === 'drill' && selected.kind === 'alerts'" class="inbox-action"
           to="/monitor#drill" data-testid="dashboard-drill"><PlayCircleOutlined aria-hidden="true" /> 处置演练</RouterLink>
-        <RouterLink class="inbox-action" :to="selected.kind === 'alerts'
-          ? { path: '/warnings', hash: '#handling', query: { source: selected.source, queue: 'urgent' } }
+        <RouterLink class="inbox-action" :to="selected.kind === 'assignments' ? { path: '/warnings', hash: '#handling', query: { source: selected.source } }
+          : selected.kind === 'alerts' ? { path: '/warnings', hash: '#handling', query: { source: selected.source, queue: 'urgent' } }
           : '/workflow'">
-          {{ selected.kind === 'alerts' ? '查看告警处置' : '前往流程编排' }} <ArrowRightOutlined aria-hidden="true" />
+          {{ selected.kind === 'alerts' ? '查看告警处置' : selected.kind === 'assignments' ? '打开处置台' : '前往流程编排' }} <ArrowRightOutlined aria-hidden="true" />
         </RouterLink>
       </footer>
     </section>
@@ -309,5 +336,37 @@ function cardStatus(card: Card): string {
   .inbox-counter.is-drill:not([aria-expanded=true]) { background: transparent; border-color: var(--overview-border) transparent transparent; border-radius: 0; }
   .inbox-counter strong { font-size: 17px; }
   .inbox-card { padding-block: 10px 2px; }
+}
+
+.inbox-card.is-mine { --inbox-hue: var(--aeg-color-status-success); }
+@media (min-width: 900px) {
+  .has-seat { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .has-seat .inbox-card { padding: 11px 14px; gap: 6px; }
+  .has-seat .inbox-card h2 { gap: 9px; }
+  .has-seat .inbox-counter { padding-inline: 7px; gap: 4px; }
+  .has-seat .inbox-card__counts { gap: 4px; }
+}
+@media (min-width: 900px) and (max-width: 1240px) {
+  .has-seat .inbox-card h2 { width: 100%; font-size: 15px; }
+  .has-seat .inbox-card__icon { width: 24px; height: 24px; font-size: 15px; }
+  .has-seat .inbox-card__counts { width: 100%; justify-content: space-between; }
+}
+@media (max-width: 899px) {
+  .inbox-card.is-mine { grid-column: 1 / -1; align-items: center; gap: 4px; padding-block: 2px; }
+  .is-mine h2 { width: auto; }
+  .is-mine .inbox-card__counts { display: flex; width: auto; gap: 4px; }
+  .is-mine .inbox-counter { width: auto; font-size: 13px; }
+  .is-mine .inbox-counter strong { font-size: 16px; }
+  .is-mine .inbox-counter.is-drill { border: 0; }
+}
+@media (max-width: 370px) {
+  .is-mine .inbox-counter { padding-inline: 2px; gap: 2px; }
+  .is-mine .inbox-card__icon { display: none; }
+}
+@media (max-width: 370px) and (max-height: 700px) {
+  .inbox-card:not(.is-mine) { gap: 0; padding: 4px 8px 0; }
+  .inbox-card h2 { line-height: 18px; }
+  .inbox-card.is-mine { padding-block: 0; }
+  .inbox { gap: 5px 8px; }
 }
 </style>

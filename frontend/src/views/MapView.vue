@@ -21,7 +21,7 @@ import { useRoute, useRouter, type LocationQueryRaw } from 'vue-router'
 import mapApi, { isMissingResource, MAP_ASSET_PATHS } from '@/api/map'
 import { useMapGeography } from '@/composables/useMapGeography'
 import type { StationDto } from '@/api/map'
-import { overviewSelection, selectionQuery, type OverviewSelection, type OverviewSnapshot } from '@/api/overview'
+import { overviewSelection, selectionQuery, fetchRegions, type OverviewCounty, type OverviewSelection, type OverviewSnapshot } from '@/api/overview'
 import type { ChainSummary, RiskLevel, TelemetryReading, WarningRecord } from '@/api/types'
 import type { BBox, LayerVisibility, MapLayers, PlanLayer, RegionRisk } from '@/components/map/entities'
 import PageHero from '@/components/PageHero.vue'
@@ -88,7 +88,7 @@ const amapPanel = ref<InstanceType<typeof AmapMap> | null>(null)
 let sceneSeq = 0
 /** 画布内部读不到 CSS 变量，所以主题要显式喂给场景（见 `@/theme/map`）。 */
 const { resolved: themeMode } = useTheme()
-const props = defineProps<{ embedded?: boolean; snapshot?: OverviewSnapshot | null; selection?: OverviewSelection }>()
+const props = defineProps<{ county?: OverviewCounty; embedded?: boolean; snapshot?: OverviewSnapshot | null; selection?: OverviewSelection }>()
 const emit = defineEmits<{ select: [selection: OverviewSelection]; ready: []; unavailable: []; refresh: []; unlocated: [value: boolean] }>()
 const route = useRoute()
 const router = useRouter()
@@ -100,6 +100,16 @@ const routePreset = (view: unknown): MapPreset =>
 const preset = ref<MapPreset>(routePreset(route.query.view))
 const wideWorkspace = computed(() => standaloneMap.value && preset.value === 'tibet')
 const businessSelection = computed(() => overviewEmbedded.value ? props.selection ?? null : overviewSelection(route.query))
+const lookup = shallowRef<OverviewCounty[]>([])
+watch(() => !overviewEmbedded.value && preset.value === 'tibet' && businessSelection.value?.kind === 'region', async (needed, _, cleanup) => {
+  if (!needed || lookup.value.length) return
+  const request = new AbortController()
+  cleanup(() => request.abort())
+  try {
+    const result = await fetchRegions(request.signal)
+    if (!request.signal.aborted) lookup.value = result.counties
+  } catch { /* Registered anchors and stations still work without the optional directory. */ }
+}, { immediate: true })
 const hasAmap = amapConfigured()
 const resolveBasemap = () => preferredBasemapMode(
   hasAmap && globalThis.navigator?.onLine !== false,
@@ -653,14 +663,19 @@ async function initScene(): Promise<void> {
     if (seq !== sceneSeq || target !== host.value) return
     const initialRectangle = cameraBounds.value
     const created = await createMapScene(target, {
+      onRenderFailure: overviewEmbedded.value ? () => { if (seq === sceneSeq) emit('unavailable') } : undefined,
       terrainUrl: MAP_ASSET_PATHS.terrainReal,
       worldReliefUrl: MAP_ASSET_PATHS.worldRelief,
       embedded: props.embedded,
       initialRectangle,
       historicalSites: GYIRONG_CASE.sites,
       regionalLandmarks: [
-        { id: 'atlas-gyirong', label: '吉隆口岸', lonlat: port.lonlat },
-        ...tibetChapters.flatMap((item, index) => item.view ? [{ id: `atlas-${index}`, label: item.title, lonlat: item.view.target }] : []),
+        // Leave room between the two neighbouring western labels and keep the eastern one clear of the controls.
+        { id: 'atlas-gyirong', label: '吉隆口岸', lonlat: port.lonlat, labelSide: 'left' },
+        ...tibetChapters.flatMap((item, index) => item.view ? [{
+          id: `atlas-${index}`, label: item.title, lonlat: item.view.target,
+          labelSide: index === 1 ? 'right' as const : 'left' as const,
+        }] : []),
       ],
       historicalRelief: {
         ...gyirongRelief,
@@ -862,19 +877,28 @@ const selectionTarget = computed(() => {
   const regionPoints = !exactPoint && selectionRegion
     ? layers.value.stations.filter((station) => station.regionCode === selectionRegion).map((station) => station.lonlat)
     : []
-  const point = exactPoint ?? (selection.kind === 'region' ? regionAnchor : null)
+  // Administrative centres are for framing only. They never become incident or sensor markers.
+  const county = selection.kind === 'region' && !isCase.value
+    ? (props.county?.code === selectionRegion ? props.county : lookup.value.find(row => row.code === selectionRegion)) : undefined
+  const center = county && !regionAnchor && !regionPoints.length ? { lon: county.longitude, lat: county.latitude } : null
+  const point = exactPoint ?? (selection.kind === 'region' ? regionAnchor ?? center : null)
   const extent = point ? bboxOfPoints([point]) : bboxOfPoints(regionPoints)
   return {
     featureId,
     selectionRegion,
     extent,
+    reference: center && county ? { label: county.name + ' · 行政中心', lonlat: center } : null,
     note: !extent ? '当前对象暂无可核验的地图坐标。'
       : !point && selection.kind !== 'region' ? '当前对象暂无精确坐标，地图定位到该区划已登记的站点。' : '',
   }
 })
 
+watch([scene, () => selectionTarget.value?.reference], ([viewer, reference]) => {
+  viewer?.setCountyReference?.(reference ?? null)
+}, { immediate: true })
+
 // Compare the target, rather than the snapshot identity, so refreshes never steal the user's camera.
-watch(() => JSON.stringify(selectionTarget.value), () => {
+watch(() => JSON.stringify([selectionTarget.value, basemapMode.value]), () => {
   const target = selectionTarget.value
   selectedId.value = target?.featureId ?? null
   if (overviewEmbedded.value) regionCode.value = target?.selectionRegion ?? ''
@@ -882,7 +906,8 @@ watch(() => JSON.stringify(selectionTarget.value), () => {
   focusNote.value = target?.note ?? ''
   if (!target?.extent) return
   const { west, south, east, north } = target.extent
-  const margin = overviewEmbedded.value ? 0.10 : 0.045
+  // Keep local terrain within the usable resolution of the regional relief tiles.
+  const margin = basemapMode.value === 'offline' && !localSatellite.value && !isCase.value ? 1.75 : overviewEmbedded.value ? 0.10 : 0.045
   stopTour()
   moveCamera({ west: west - margin, south: south - margin, east: east + margin, north: north + margin }, true, true)
 }, { immediate: true, flush: 'post' })
@@ -1328,7 +1353,8 @@ watch(visibility, (value) => {
       <h1 v-else-if="wideWorkspace" class="map-atlas-title">区域风险地图</h1>
       <span v-else class="map-basemap-badge">
         <span aria-hidden="true" />{{ basemapSummary }}
-        <small v-if="geoHint" data-testid="map-geo-hint">{{ geoHint }}</small>
+        <small v-if="summaryTools && basemapWarning" :title="basemapWarning" role="status">高德暂不可用 · 本地底图</small>
+        <small v-if="geoHint && !summaryTools" data-testid="map-geo-hint">{{ geoHint }}</small>
       </span>
       <a-button
         class="map-settings-toggle"
@@ -1427,9 +1453,9 @@ watch(visibility, (value) => {
     </div>
 
     <!-- 提示：加载告警与"定位退不回全局"的原因，压在工具条下方 -->
-    <div v-if="focusNote || basemapWarning || refreshErrors.length" class="map-floatnotes">
+    <div v-if="focusNote || (basemapWarning && !summaryTools) || refreshErrors.length" class="map-floatnotes">
       <a-alert v-if="refreshErrors.length" type="warning" show-icon :message="refreshErrors.join(' ')" data-testid="map-stale" />
-      <a-alert v-if="basemapWarning" type="warning" show-icon :message="basemapWarning" />
+      <a-alert v-if="basemapWarning && !summaryTools" type="warning" show-icon :message="basemapWarning" />
       <!-- 定位这颗按钮先前点了没反应也不解释；现在把"退不回全局视野的原因"说一句 -->
       <p v-if="focusNote" class="muted" data-testid="focus-note">{{ focusNote }}</p>
     </div>
@@ -1446,6 +1472,7 @@ watch(visibility, (value) => {
         :selected-id="selectedId"
         :visibility="visibility"
         :camera="amapCamera"
+        :county-reference="selectionTarget?.reference"
         :basemap-style="amapStyle"
         :compact="compact"
         :historical-sites="isCase ? GYIRONG_CASE.sites : undefined"
@@ -2920,6 +2947,13 @@ watch(visibility, (value) => {
   .map-shell.is-compact.is-gyirong:not(.is-embedded) .map-case.is-profile-only {
     inset-inline-end: calc(var(--gyirong-map-inset) + 100px);
   }
+}
+@media (max-width: 370px) {
+  .map-shell.is-overview-map.is-compact .map-camera-controls {
+    bottom: 27px; grid-template-columns: repeat(4, auto);
+  }
+  .is-overview-map .map-basemap-badge { flex-wrap: wrap; max-width: 180px; }
+  .is-overview-map .map-basemap-badge small { width: 100%; padding-inline-start: 0; border: 0; }
 }
 </style>
 

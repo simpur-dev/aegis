@@ -12,15 +12,18 @@ from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Generic, Literal, TypeVar
 
-from fastapi import APIRouter, Depends, Query, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, Field
 
 from aegis.api.deps import get_container
+from aegis.api.routers.operators import OperatorHeader, require_operator
 from aegis.container import PlatformContainer
 from aegis.domain.enums import HazardType, RiskLevel
 from aegis.domain.messages import DELIVERED_STATUSES, DeliveryAttempt, TelemetryReading, WarningRecord, parse_iso, utc_now
+from aegis.domain.operator import OperatorRole
 from aegis.domain.overview_source import OVERVIEW_SOURCES, OverviewSource, WaitingRef, chain_source
 from aegis.services.alerting.service import AlertUnavailableError
+from aegis.services.overview_regions import RegionDirectory, region_directory
 
 _RISK_WINDOW = 20
 _STATION_LIMIT = 20
@@ -77,9 +80,24 @@ class InboxPreview(BaseModel):
     items: list[InboxItem]
 
 
+class Assignment(BaseModel):
+    warning_id: str
+    title: str
+    source: OverviewSource
+    amount: int
+    updated_at: datetime
+
+
+class AssignmentSummary(BaseModel):
+    operator_id: str
+    source_counts: dict[OverviewSource, int]
+    items: list[Assignment]
+
+
 class InboxSummary(BaseModel):
     alerts: Section[AlertSummary]
     workflows: Section[WorkflowSummary]
+    assignments: Section[AssignmentSummary] | None = None
 
 
 class RegionRisk(BaseModel):
@@ -343,22 +361,51 @@ async def _workflows(ctn: PlatformContainer) -> tuple[WorkflowSummary, bool]:
     return WorkflowSummary(waiting_count=count, source_counts=counts), count > 0
 
 
-async def _inbox(ctn: PlatformContainer, as_of: datetime, include: bool) -> Section[InboxSummary] | None:
+async def _assigned(ctn: PlatformContainer, as_of: datetime, seat: str | None) -> Section[AssignmentSummary] | None:
+    if not seat:
+        return None
+
+    async def read() -> tuple[AssignmentSummary, bool]:
+        if not ctn.operators or not ctn.operators.available:
+            raise RuntimeError("席位台账不可用")
+        operator = await require_operator(ctn.operators, seat, role=OperatorRole.DUTY)
+        rows = await ctn.store.overview_assignments(operator.operator_id, _INBOX_PREVIEW_LIMIT)
+        counts = _source_counts()
+        items = []
+        for row in rows:
+            source = row["scope"]
+            counts[source] = row["total"]
+            items.append(
+                Assignment(
+                    warning_id=row["warning_id"],
+                    source=source,
+                    amount=row["amount"],
+                    updated_at=row["updated_at"],
+                    title=_text(row["title"] or row["warning_id"], 128),
+                )
+            )
+        return AssignmentSummary(operator_id=operator.operator_id, source_counts=counts, items=items), bool(items)
+
+    return await _section("assignments", as_of, read)
+
+
+async def _inbox(ctn: PlatformContainer, as_of: datetime, include: bool, seat: str | None = None) -> Section[InboxSummary] | None:
     if not include:
         return None
-    alerts, workflows = await asyncio.gather(
+    alerts, workflows, assigned = await asyncio.gather(
         _section("alerts", as_of, lambda: _alerts(ctn, as_of)),
         _section("workflows", as_of, lambda: _workflows(ctn)),
+        _assigned(ctn, as_of, seat),
     )
     status: Literal["ready", "empty", "unavailable"] = "empty"
-    if alerts.status == "ready" or workflows.status == "ready":
+    if alerts.status == "ready" or workflows.status == "ready" or (assigned and assigned.status == "ready"):
         status = "ready"
-    if alerts.status == "unavailable" and workflows.status == "unavailable":
+    if alerts.status == "unavailable" and workflows.status == "unavailable" and (not assigned or assigned.status == "unavailable"):
         status = "unavailable"
     return Section[InboxSummary](
         status=status,
         as_of=as_of if status != "unavailable" else None,
-        data=InboxSummary(alerts=alerts, workflows=workflows),
+        data=InboxSummary(alerts=alerts, workflows=workflows, assignments=assigned),
     )
 
 
@@ -613,10 +660,19 @@ def build_router() -> APIRouter:
 
         return await _section(kind, as_of, read)
 
+    @router.get("/api/v1/overview/regions", tags=["overview"])
+    def directory(response: Response) -> RegionDirectory:
+        response.headers["Cache-Control"] = "private, max-age=300"
+        try:
+            return region_directory()
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            raise HTTPException(status_code=503, detail="区划目录暂不可用。") from exc
+
     @router.get("/api/v1/overview", tags=["overview"])
     async def overview(
         response: Response,
         ctn: PlatformContainer = Depends(get_container),
+        x_operator: OperatorHeader = None,
         region_code: str | None = Query(default=None, pattern=r"^[0-9A-Z]{6,24}$"),
         station_id: str | None = Query(default=None, min_length=1, max_length=128),
         warning_id: str | None = Query(default=None, pattern=r"^[A-Za-z0-9_.:-]{1,128}$"),
@@ -628,7 +684,7 @@ def build_router() -> APIRouter:
         as_of = utc_now()
         scope = Scope(region_code=region_code, station_id=station_id, metric=metric)
         inbox, risk, monitor, warnings = await asyncio.gather(
-            _inbox(ctn, as_of, include_inbox),
+            _inbox(ctn, as_of, include_inbox, x_operator),
             _section("risk", as_of, lambda: _risk(ctn, region_code)),
             _section("monitor", as_of, lambda: _monitor(ctn, scope)),
             _section("warnings", as_of, lambda: _warnings(ctn, region_code, warning_id)),

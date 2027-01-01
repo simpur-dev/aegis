@@ -111,6 +111,7 @@ async function expectDashboardCards(page: Page) {
 for (const width of [1024, 1440]) {
   test(`桌面值班总览刷新后保留卡面和来源按钮 @${width}`, async ({ page }) => {
     await page.setViewportSize({ width, height: 900 })
+    await stubOverview(page)
     await page.goto('/dashboard', { waitUntil: 'domcontentloaded' })
     await expectDashboardCards(page)
     await page.reload({ waitUntil: 'domcontentloaded' })
@@ -128,6 +129,7 @@ for (const [width, height] of [[320, 640], [390, 844]]) {
     page.on('request', request => requests.push(new URL(request.url()).pathname))
     const asOf = '2026-11-30T10:00:00Z'
     await stubOverview(page, 10)
+    await page.route('**/api/v1/telemetry*', route => route.fulfill({ json: { items: [], count: 0 } }))
     const section = (data: object) => ({ status: 'ready', as_of: asOf, data })
     await page.route('**/api/v1/overview/inbox?*', route => route.fulfill({ json: section({
       total: 10, items: Array.from({ length: 5 }, (_, i) => ({

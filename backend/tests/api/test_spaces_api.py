@@ -102,6 +102,26 @@ async def container() -> AsyncIterator[PlatformContainer]:
     await ctn.shutdown()
 
 
+async def test_overview_my_tasks_are_seat_bound_and_stop_at_receipt(container: PlatformContainer) -> None:
+    async with _client(container) as client:
+
+        async def read(seat: str):
+            response = await client.get("/api/v1/overview?region_code=540424", headers={"X-Aegis-Operator": seat})
+            return response.raise_for_status().json()["inbox"]["data"]["assignments"]
+
+        assert (await read("duty-01"))["status"] == "empty"
+        for task in (STU_A, STU_B):
+            (await client.post(f"/api/v1/spaces/{WRN}/tasks/{task}/claim", json={}, headers=DUTY_HEADERS)).raise_for_status()
+        assert (await read("duty-02"))["status"] == "empty"
+        mine = (await read("duty-01"))["data"]
+        assert mine["source_counts"] == {"drill": 0, "replay": 0, "unverified": 2, "field": 0}
+        assert len(mine["items"]) == 1 and mine["items"][0]["amount"] == 2
+        (await client.post(f"/api/v1/spaces/{WRN}/tasks/{STU_A}/ack", json={}, headers=DUTY_HEADERS)).raise_for_status()
+        assert (await read("duty-01"))["data"]["source_counts"]["unverified"] == 1
+        assert (await read("no-such-seat"))["status"] == "unavailable"
+        assert (await client.get("/api/v1/overview?operator_id=duty-01")).json()["inbox"]["data"]["assignments"] is None
+
+
 async def test_空间列表带任务计数(container: PlatformContainer) -> None:
     """夹具已通过 `ensure_from_chain` 建了一个空间：列表要如实给出它的计数。"""
     async with _client(container) as client:
