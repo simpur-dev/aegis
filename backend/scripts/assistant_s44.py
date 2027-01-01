@@ -292,6 +292,61 @@ async def evaluate_selection(ctn, client, store, out, folder, dist):
         )
         assert len(receipts) == fixture.calls
         results["mock_receipts"] = [dict(r) for r in receipts]
+    # Exercise the statement path separately. All billing inputs here are synthetic.
+    from aegis.services.llm.decision_accounts import accrue, post_statement
+
+    batch = limit_grant("batchtest", wallet="checkStatement", statement_period="off_peak", wallet_nano=2 * MAX_CHARGE)
+    await budget.provision(batch)
+    bill = b"request_id,model,currency,cache_hit,cache_miss,output,amount_cny\n"
+    for index in range(2):
+        current = await reserve(batch, 200 + index)
+        assert not isinstance(current, str)
+        await budget.sent(batch, current)
+        provider = f"verify-{index}"
+        await budget.attach(current, provider, invoice)
+        await accrue(budget, batch, current, provider, invoice, 0, 10000000)
+        bill += f"{provider},deepseek-flash,CNY,0,100,10,0.000140\n".encode()
+        try:
+            await budget.settle(current, provider, invoice, invoice.cost("off_peak"))
+        except Denied as exc:
+            assert str(exc) == "settlement_conflict"
+        else:
+            raise AssertionError("Accrual settled without statement")
+        if index == 0:
+            cross = batch.model_copy(update={"batch": "unrelated", "grant_id": "unrelated"})
+            await budget.provision(cross)
+            assert await reserve(cross, 301) == "wallet_open"
+    assert await reserve(batch, 302) == "budget_exhausted"
+    for invalid in (bill.replace(b"140", b"141"), bill.split(b"verify-1")[0], bill.replace(b"verify-1", b"verify-0")):
+        try:
+            await post_statement(budget, batch, invalid, invalid, "fixture")
+        except Denied:
+            pass
+        else:
+            raise AssertionError("Bad statement accepted")
+    async with db.acquire() as conn:
+        assert await conn.fetchval("SELECT count(*) FROM assistant_choice_calls WHERE state='pending' AND charged_nano IS NULL") == 2
+    matched = await post_statement(budget, batch, bill, bill, "fixture")
+    assert matched["confirmed_nano"] == 280000
+    assert await reserve(batch, 303) == "batch_closed"
+    try:
+        await post_statement(budget, batch, bill, bill, "fixture")
+    except Denied as exc:
+        assert str(exc) == "duplicate_statement"
+    else:
+        raise AssertionError("Duplicate billing")
+    results["controls"] += [
+        "accrual",
+        "same_batch_only",
+        "pending_reserve",
+        "no_bypass",
+        "reject_wrong_cost",
+        "reject_partial_bill",
+        "reject_duplicate_line",
+        "post_bill",
+        "seal_batch",
+        "reject_duplicate_bill",
+    ]
     assert initial == await ledger(ctn, store)
     results.update(provider="httpx.MockTransport", paid_calls=0, ledger_unchanged=True)
     harness.replay.save(out / "selection.json", results)

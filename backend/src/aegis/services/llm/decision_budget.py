@@ -56,6 +56,11 @@ class Grant(BaseModel):
     phase_nano: Cap
     wallet_nano: Cap
     max_calls: Annotated[int, Field(strict=True, ge=1, le=1000000)]
+    # Explicit opt-in only. Older authorizations retain exact per-call reconciliation.
+    statement_period: Literal["peak", "off_peak"] | None = None
+
+    def policy(self) -> dict[str, Any]:
+        return self.model_dump(mode="json", exclude_none=True)
 
     def valid(self) -> bool:
         return datetime.now(UTC) < min(self.expires_at, self.tariff_until)
@@ -101,9 +106,7 @@ class DecisionBudget:
         if not grant.valid():
             raise Denied("expired")
         async with self.store.acquire() as conn:
-            await conn.execute(
-                "INSERT INTO assistant_choice_grants(grant_id,policy) VALUES($1,$2)", grant.grant_id, grant.model_dump(mode="json")
-            )
+            await conn.execute("INSERT INTO assistant_choice_grants(grant_id,policy) VALUES($1,$2)", grant.grant_id, grant.policy())
 
     async def lookup(self, profile: str, question_hash: str, scope_hash: str, domain: Domain) -> Grant:
         async with self.store.acquire() as conn:
@@ -132,7 +135,7 @@ class DecisionBudget:
                    (policy->>'expires_at')::timestamptz,(policy->>'tariff_until')::timestamptz)
                    FROM assistant_choice_grants WHERE grant_id=$1 FOR UPDATE""",
             grant.grant_id,
-            grant.model_dump(mode="json"),
+            grant.policy(),
         )
         if not active or not grant.valid():
             raise Denied("grant_changed")
@@ -180,12 +183,26 @@ class DecisionBudget:
             used = {r["bucket"]: int(r["total"]) for r in totals}
             if any(used.get(k, 0) + MAX_CHARGE > limit for k, limit in caps.items()):
                 raise Denied("budget_exhausted")
-            # The before/after provider balance belongs to one request at a time.
-            # A crash, stale lease or timeout never releases funds automatically.
+            # Only individually receipted accruals with a compatible balance check
+            # may coexist, inside ONE authorized billing batch. Still reserve in full.
+            batch_scope = f"{grant.wallet}/{grant.phase}/{grant.batch}"
+            if await conn.fetchval("SELECT EXISTS(SELECT FROM assistant_choice_statements WHERE batch_scope=$1)", batch_scope):
+                raise Denied("batch_closed")
             if await conn.fetchval(
-                """SELECT EXISTS(SELECT 1 FROM assistant_choice_calls
-                    WHERE wallet=$1 AND state IN ('reserved','sent','pending'))""",
+                """SELECT EXISTS(SELECT FROM assistant_choice_calls c
+                    JOIN assistant_choice_grants g USING(grant_id)
+                    LEFT JOIN assistant_choice_accruals a USING(call_id)
+                    WHERE c.wallet=$1 AND c.state IN ('reserved','sent','pending') AND NOT (
+                        $2::boolean AND c.state='pending' AND c.reason='awaiting_statement'
+                        AND a.call_id IS NOT NULL AND $3=ANY(c.buckets)
+                        AND (g.policy->>'credential_hash') IS NOT DISTINCT FROM $4::text
+                        AND (g.policy->>'tariff') IS NOT DISTINCT FROM $5::text
+                    ))""",
                 grant.wallet,
+                grant.statement_period is not None,
+                batch_scope,
+                grant.credential_hash,
+                grant.tariff,
             ):
                 raise Denied("wallet_open")
             await conn.execute(
@@ -199,7 +216,7 @@ class DecisionBudget:
                 turn,
                 parent,
                 payload,
-                digest(grant.model_dump(mode="json")),
+                digest(grant.policy()),
                 grant.domain,
                 MAX_CHARGE,
             )
@@ -266,6 +283,9 @@ class DecisionBudget:
                 """UPDATE assistant_choice_calls SET state='settled',reason='settled',
                 charged_nano=$2,usage=$3,provider_id=$4,updated_at=clock_timestamp()
                 WHERE call_id=$1 AND state IN ('sent','pending') AND $2<=reserved_nano
+                  AND NOT EXISTS(SELECT FROM assistant_choice_accruals WHERE call_id=$1)
+                  AND NOT EXISTS(SELECT FROM assistant_choice_grants g WHERE g.grant_id=assistant_choice_calls.grant_id
+                      AND g.policy->>'statement_period' IS NOT NULL)
                   AND (provider_id IS NULL OR (provider_id=$4 AND usage=$5)) RETURNING grant_id,turn_key""",
                 call_id,
                 delta,
@@ -281,12 +301,16 @@ class DecisionBudget:
         async with self.store.acquire() as conn, conn.transaction():
             await self._lock(conn, grant)
             row = await conn.fetchrow(
-                """UPDATE assistant_choice_calls SET selected=$3,result_hash=$4,reason='verified',updated_at=clock_timestamp()
-                 WHERE call_id=$1 AND grant_id=$2 AND state='settled' AND selected IS NULL RETURNING turn_key""",
+                """UPDATE assistant_choice_calls SET selected=$3,result_hash=$4,
+                 reason=CASE WHEN state='settled' THEN 'verified' ELSE reason END,updated_at=clock_timestamp()
+                 WHERE call_id=$1 AND grant_id=$2 AND selected IS NULL AND (state='settled'
+                 OR ($5::boolean AND state='pending' AND reason='awaiting_statement'
+                 AND EXISTS(SELECT FROM assistant_choice_accruals WHERE call_id=$1))) RETURNING turn_key""",
                 call_id,
                 grant.grant_id,
                 selected,
                 result_hash,
+                grant.statement_period is not None,
             )
             if not row:
                 raise Denied("already_used")

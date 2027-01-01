@@ -13,6 +13,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict
 
 from aegis.integrations.dataset_catalog import digest
+from aegis.services.llm.decision_accounts import CENT, Balance
 from aegis.services.llm.decision_budget import MAX_OUTPUT, MODEL, ORIGIN, PRICES, Denied, Domain, Usage
 
 Check = Literal["inputs", "citations", "stages", "tasks", "batch", "quality"]
@@ -139,7 +140,7 @@ class DecisionChannel:
                 raise Denied("bad_envelope")
             return data
 
-    async def balance(self) -> int:
+    async def balance_sample(self) -> Balance:
         result = await self._request()
         [entry] = [r for r in result["balance_infos"] if r["currency"] == "CNY"]
         raw = entry["total_balance"]
@@ -149,9 +150,15 @@ class DecisionChannel:
         # Require the reported unit to represent each permitted token price exactly,
         # both before dispatch and after it. Never infer a zero charge from rounding.
         unit_nano = 10 ** (9 - len(raw.partition(".")[2]))
-        if any(price % unit_nano for rates in PRICES.values() for price in rates):
+        if unit_nano > CENT:
             raise Denied("balance_precision")
-        return int(Decimal(raw) * 1000000000)
+        return Balance(int(Decimal(raw) * 1000000000), unit_nano)
+
+    async def balance(self) -> int:
+        sample = await self.balance_sample()
+        if any(price % sample.unit for rates in PRICES.values() for price in rates):
+            raise Denied("balance_precision")
+        return sample.nano
 
     async def choose(self, menu: Menu) -> Receipt:
         return Receipt.parse(await self._request(menu))

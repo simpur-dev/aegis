@@ -7,10 +7,12 @@ import re
 import time
 from contextlib import suppress
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from uuid import UUID
 
 from aegis.integrations.dataset_catalog import digest
 from aegis.services.access import Access, current_access
+from aegis.services.llm.decision_accounts import accrue, check_window
 from aegis.services.llm.decision_budget import MAX_CHARGE, DecisionBudget, Denied, Domain
 from aegis.services.llm.decision_channel import Check, Facts, Menu
 from aegis.services.llm.llm_gateway import LlmGateway
@@ -168,7 +170,14 @@ class Selector:
                 call_id = await self.budget.reserve(grant, turn, parent, digest(menu.payload()))
                 await authorize()
                 await self.budget.check(grant)
-                before = await channel.balance()
+                sample = None
+                if grant.statement_period:
+                    check_window(grant.statement_period, datetime.now(UTC))
+                    sample = await channel.balance_sample()
+                    # Reserve a rounding margin as well as the maximum cost.
+                    before = sample.nano - sample.unit
+                else:
+                    before = await channel.balance()
                 if before < MAX_CHARGE:
                     raise Denied("balance_insufficient")
                 await authorize()
@@ -180,8 +189,12 @@ class Selector:
                 valid = False
                 try:
                     await self.budget.attach(call_id, response.provider_id, response.usage)
-                    after = await channel.balance()
-                    await self.budget.settle(call_id, response.provider_id, response.usage, before - after)
+                    if sample:
+                        delta, unit = sample.delta(await channel.balance_sample())
+                        await accrue(self.budget, grant, call_id, response.provider_id, response.usage, delta, unit)
+                    else:
+                        after = await channel.balance()
+                        await self.budget.settle(call_id, response.provider_id, response.usage, before - after)
                     selected = menu.resolve(response.content)
                     valid = True
                 finally:
