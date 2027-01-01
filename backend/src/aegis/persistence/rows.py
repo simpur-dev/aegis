@@ -17,6 +17,7 @@ import orjson
 from pydantic import ValidationError
 
 from aegis.domain.enums import RiskLevel
+from aegis.domain.field_report import FieldReport, FieldReportSupplement
 from aegis.domain.messages import (
     DeliveryAttempt,
     StandardizedTaskUnit,
@@ -151,6 +152,32 @@ NODE_STATE_COLUMNS = (
     "error",
     "notes",
 )
+FIELD_REPORT_COLUMNS = (
+    "report_id",
+    "reporter",
+    "region_code",
+    "note",
+    "hazard_hint",
+    "longitude",
+    "latitude",
+    "created_at",
+    "trace_id",
+    "event_id",
+    "warning_id",
+    "hazard_type",
+    "risk_level",
+    "confidence",
+    "decided_by",
+    "needs_review",
+    "review_why",
+    "chain_hazard_type",
+    "chain_risk_level",
+    "chain_ok",
+    "task_count",
+    "review_instance_id",
+    "review_node_id",
+)
+FIELD_REPORT_SUPPLEMENT_COLUMNS = ("supplement_id", "report_id", "author", "note", "created_at")
 
 
 # ---------- 值级校验：越界即拒绝，不留给数据库报错 ----------
@@ -288,6 +315,94 @@ def site_profile_from_row(row: Mapping[str, Any]) -> SiteProfile:
             "provenance": dict(row["provenance"] or {}),
         },
         field="site_profile",
+    )
+
+
+# ---------- field_reports / field_report_supplements ----------
+
+
+def field_report_params(report: FieldReport) -> tuple[Any, ...]:
+    check_json(report.review_why, field="review_why")
+    return (
+        check_id(report.report_id, field="report_id"),
+        check_text(report.reporter, field="reporter", allow_empty=False),
+        check_id(report.region_code, field="region_code"),
+        check_text(report.note, field="note", allow_empty=False),
+        None if report.hazard_hint is None else check_text(report.hazard_hint, field="hazard_hint"),
+        report.longitude,
+        report.latitude,
+        to_moment(report.created_at),
+        check_text(report.trace_id, field="trace_id"),
+        check_text(report.event_id, field="event_id"),
+        None if report.warning_id is None else check_id(report.warning_id, field="warning_id"),
+        check_id(report.hazard_type, field="hazard_type"),
+        report.risk_level,
+        float(report.confidence),
+        check_id(report.decided_by, field="decided_by"),
+        bool(report.needs_review),
+        list(report.review_why),
+        report.chain_hazard_type,
+        report.chain_risk_level,
+        bool(report.chain_ok),
+        int(report.task_count),
+        report.review_instance_id,
+        report.review_node_id,
+    )
+
+
+def field_report_from_row(row: Mapping[str, Any]) -> FieldReport:
+    return _revalidate(
+        FieldReport,
+        {
+            "report_id": row["report_id"],
+            "reporter": row["reporter"],
+            "region_code": row["region_code"],
+            "note": row["note"],
+            "hazard_hint": row["hazard_hint"],
+            "longitude": row["longitude"],
+            "latitude": row["latitude"],
+            "created_at": to_iso(row["created_at"]),
+            "trace_id": row["trace_id"],
+            "event_id": row["event_id"],
+            "warning_id": row["warning_id"],
+            "hazard_type": row["hazard_type"],
+            "risk_level": None if row["risk_level"] is None else int(row["risk_level"]),
+            "confidence": float(row["confidence"]),
+            "decided_by": row["decided_by"],
+            "needs_review": bool(row["needs_review"]),
+            "review_why": [str(item) for item in (row["review_why"] or [])],
+            "chain_hazard_type": row["chain_hazard_type"],
+            "chain_risk_level": None if row["chain_risk_level"] is None else int(row["chain_risk_level"]),
+            "chain_ok": bool(row["chain_ok"]),
+            "task_count": int(row["task_count"]),
+            "review_instance_id": row["review_instance_id"],
+            "review_node_id": row["review_node_id"],
+        },
+        field="field_report",
+    )
+
+
+def field_report_supplement_params(supplement: FieldReportSupplement) -> tuple[Any, ...]:
+    return (
+        check_id(supplement.supplement_id, field="supplement_id"),
+        check_id(supplement.report_id, field="report_id"),
+        check_text(supplement.author, field="author", allow_empty=False),
+        check_text(supplement.note, field="note", allow_empty=False),
+        to_moment(supplement.created_at),
+    )
+
+
+def field_report_supplement_from_row(row: Mapping[str, Any]) -> FieldReportSupplement:
+    return _revalidate(
+        FieldReportSupplement,
+        {
+            "supplement_id": row["supplement_id"],
+            "report_id": row["report_id"],
+            "author": row["author"],
+            "note": row["note"],
+            "created_at": to_iso(row["created_at"]),
+        },
+        field="field_report_supplement",
     )
 
 

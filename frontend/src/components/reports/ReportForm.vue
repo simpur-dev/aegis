@@ -1,14 +1,23 @@
 <script setup lang="ts">
+import { EnvironmentOutlined } from '@ant-design/icons-vue'
 import { message, Alert as AAlert, Button as AButton, Input as AInput, InputNumber as AInputNumber, Tag as ATag, Textarea as ATextarea } from 'ant-design-vue'
 import { computed, nextTick, reactive, ref, useId } from 'vue'
 
+import type { OverviewCounty } from '@/api/overview'
 import type { ReportDraftDto, ReportOutcomeDto } from '@/api/reports'
 import { describeValidationError, isParserUnavailable, legSourceLabel, preflightReport, REPORT_LIMITS, reportsApi, toReportBody } from '@/api/reports'
-import { HAZARD_LABELS, RISK_LABELS } from '@/api/types'
+import { HAZARD_LABELS, RISK_LABELS, type HazardType } from '@/api/types'
+import { formatOperatingTime } from '@/utils/clock'
 
 const props = withDefaults(
-  defineProps<{ initialRegionCode?: string; initialReporter?: string; initialHazardHint?: string }>(),
-  { initialRegionCode: '', initialReporter: '', initialHazardHint: '' },
+  defineProps<{
+    initialRegionCode?: string
+    initialReporter?: string
+    initialHazardHint?: string
+    /** 区划目录（可选）：有目录时给下拉选择，区划代码仍是唯一值来源。 */
+    regionDirectory?: OverviewCounty[]
+  }>(),
+  { initialRegionCode: '', initialReporter: '', initialHazardHint: '', regionDirectory: () => [] },
 )
 
 const emit = defineEmits<{ (event: 'submitted', outcome: ReportOutcomeDto): void }>()
@@ -54,6 +63,74 @@ function keyOf(body: { region_code: string; note: string }): string {
 const duplicateSubmit = computed(() => filedKey.value !== null && filedKey.value === keyOf(toReportBody(form)))
 
 const levelColors = ['default', 'red', 'orange', 'gold', 'blue', 'default']
+
+/** 常用灾种快选：点选写入枚举值（后端 `detect_hazard(hint=...)` 只认枚举值），再点一次取消。 */
+const HAZARD_QUICK: Array<{ value: HazardType; label: string }> = [
+  { value: 'debris_flow', label: HAZARD_LABELS.debris_flow },
+  { value: 'landslide', label: HAZARD_LABELS.landslide },
+  { value: 'rockfall', label: HAZARD_LABELS.rockfall },
+  { value: 'avalanche', label: HAZARD_LABELS.avalanche },
+  { value: 'lake_outburst', label: HAZARD_LABELS.lake_outburst },
+]
+const counties = computed(() => props.regionDirectory.filter(county => county && county.code && county.name))
+const selectedCounty = computed(() => counties.value.find(county => county.code === form.region_code.trim().toUpperCase()) ?? null)
+/** 选中快选后底层存的是后端认的枚举值，框里给一线人员看中文名。 */
+const hazardDisplay = computed(() => {
+  const value = form.hazard_hint ?? ''
+  return HAZARD_LABELS[value as HazardType] ?? value
+})
+
+function toggleHazard(value: HazardType): void {
+  if (submitting.value) return
+  form.hazard_hint = form.hazard_hint === value ? '' : value
+}
+
+function pickCounty(event: Event): void {
+  if (submitting.value) return
+  form.region_code = (event.target as HTMLSelectElement).value
+}
+
+const locating = ref(false)
+const geoStatus = ref('')
+const geoFailed = ref(false)
+
+/** 浏览器定位只作证据：填进经纬度框后用户仍可手动改，且后端不会拿坐标改判据。 */
+function locate(): void {
+  if (locating.value || submitting.value) return
+  geoStatus.value = ''
+  geoFailed.value = false
+  const geolocation = globalThis.navigator?.geolocation
+  if (!geolocation || typeof geolocation.getCurrentPosition !== 'function') {
+    geoFailed.value = true
+    geoStatus.value = '当前浏览器不支持定位，请手动填写经纬度。'
+    return
+  }
+  locating.value = true
+  geolocation.getCurrentPosition(
+    (position) => {
+      locating.value = false
+      const lon = Number(position.coords.longitude.toFixed(6))
+      const lat = Number(position.coords.latitude.toFixed(6))
+      if (!Number.isFinite(lon) || !Number.isFinite(lat)) {
+        geoFailed.value = true
+        geoStatus.value = '定位结果无效，请手动填写经纬度。'
+        return
+      }
+      form.lon = lon
+      form.lat = lat
+      geoFailed.value = false
+      geoStatus.value = '已填入当前定位，请核对经纬度是否与现场一致。'
+    },
+    (error) => {
+      locating.value = false
+      geoFailed.value = true
+      geoStatus.value = error.code === 1
+        ? '定位权限被拒绝，请在浏览器中允许定位，或手动填写经纬度。'
+        : '暂时无法获取定位（信号弱或超时），请手动填写经纬度。'
+    },
+    { enableHighAccuracy: true, timeout: 10_000, maximumAge: 60_000 },
+  )
+}
 const chainRisk = computed(() => outcome.value?.chain.risk ?? null)
 const levelMismatch = computed(() => {
   const initial = outcome.value?.parse.risk_level
@@ -180,6 +257,20 @@ function reset(): void {
       </div>
       <div>
         <label :for="formId + '-region'">区划代码 <span>必填</span></label>
+        <select
+          v-if="counties.length"
+          class="county-select"
+          :value="selectedCounty?.code ?? ''"
+          :disabled="submitting"
+          aria-label="从区划目录选择县区"
+          data-testid="field-region-select"
+          @change="pickCounty"
+        >
+          <option value="">手动填写区划代码</option>
+          <option v-for="county in counties" :key="county.code" :value="county.code">
+            {{ county.name }} · {{ county.prefecture }}（{{ county.code }}）
+          </option>
+        </select>
         <a-input
           :id="formId + '-region'"
           v-model:value="form.region_code"
@@ -190,6 +281,10 @@ function reset(): void {
           placeholder="例如 540121"
           data-testid="field-region"
         />
+        <p v-if="selectedCounty" class="region-note" data-testid="field-region-selected">
+          {{ selectedCounty.name }} · {{ selectedCounty.prefecture }}
+          <template v-if="selectedCounty.code_conflict">（该代码在区划目录中有重名冲突，请人工核对）</template>
+        </p>
       </div>
       <div class="wide">
         <label :for="formId + '-note'">
@@ -216,13 +311,26 @@ function reset(): void {
           <label :for="formId + '-hazard'">灾种 <span>选填</span></label>
           <a-input
             :id="formId + '-hazard'"
-            :value="form.hazard_hint ?? undefined"
+            :value="hazardDisplay || undefined"
             @update:value="form.hazard_hint = $event"
             :disabled="submitting"
             :maxlength="REPORT_LIMITS.hazard_hint.max"
             placeholder="例如 泥石流"
             data-testid="field-hazard-hint"
           />
+          <div class="hazard-chips" role="group" aria-label="常用灾种快选">
+            <button
+              v-for="hazard in HAZARD_QUICK"
+              :key="hazard.value"
+              type="button"
+              class="hazard-chip"
+              :class="{ active: form.hazard_hint === hazard.value }"
+              :aria-pressed="form.hazard_hint === hazard.value"
+              :disabled="submitting"
+              :data-testid="`hazard-chip-${hazard.value}`"
+              @click="toggleHazard(hazard.value)"
+            >{{ hazard.label }}</button>
+          </div>
         </div>
         <div>
           <label :for="formId + '-lon'">经度 <span>选填</span></label>
@@ -257,6 +365,13 @@ function reset(): void {
       </div>
       <div v-if="halfCoordinate" class="wide hint" role="status" data-testid="coordinate-warning">
         请同时填写经度和纬度。只填一项将按「未定位」处理。
+      </div>
+      <div class="wide geo">
+        <button type="button" class="geo-btn" :disabled="submitting || locating" data-testid="field-geolocate" @click="locate">
+          <EnvironmentOutlined aria-hidden="true" /> {{ locating ? '定位中…' : '使用当前定位' }}
+        </button>
+        <span class="geo-note">定位只作为上报证据，不改变定级。</span>
+        <p v-if="geoStatus" class="geo-status" :class="{ failed: geoFailed }" role="status" data-testid="geo-status">{{ geoStatus }}</p>
       </div>
       <a-alert
         v-if="unavailable"
@@ -348,6 +463,15 @@ function reset(): void {
         </div>
         <p v-else-if="outcome.human_review_required" class="ticket caution" data-testid="outcome-review-ticket">
           本次没有开出工单，请联系值班长核实。
+        </p>
+        <div v-if="outcome.report.report_id" class="ledger" data-testid="outcome-ledger">
+          <RouterLink :to="{ path: '/field', query: { report: outcome.report.report_id } }" data-testid="outcome-ledger-link">
+            查看现场信息 · {{ outcome.report.report_id }} →
+          </RouterLink>
+          <span v-if="outcome.report.created_at">入账 {{ formatOperatingTime(outcome.report.created_at) }}（UTC+8）</span>
+        </div>
+        <p v-else-if="outcome.report.ledger_error" class="ledger-error" data-testid="outcome-ledger-error">
+          {{ outcome.report.ledger_error }}，本次上报未进入现场信息清单（不影响受理与处置）。
         </p>
       </div>
 
@@ -531,6 +655,75 @@ label span, .report-actions > span {
 .leg { padding-block: 8px; }
 .leg + .leg { border-top: 1px solid var(--aeg-color-border-surface); }
 .leg p { font-size: 13px; }
+.county-select {
+  width: 100%;
+  min-height: 40px;
+  margin-bottom: 8px;
+  padding: 0 10px;
+  color: var(--aeg-color-text);
+  font: inherit;
+  border-radius: 10px;
+  border: 1px solid var(--aeg-color-border-strong);
+  background: var(--aeg-color-overview-tile);
+}
+.county-select:focus-visible { outline: 2px solid var(--aeg-color-overview-accent); outline-offset: 1px; }
+.region-note { margin: 6px 0 0; font-size: 13px; color: var(--aeg-color-text-secondary); }
+.hazard-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.hazard-chip {
+  min-height: 32px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--aeg-color-border-surface);
+  background: var(--aeg-color-sunken);
+  color: var(--aeg-color-text-secondary);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+  transition: background-color var(--aeg-motion-fast) ease, border-color var(--aeg-motion-fast) ease;
+}
+.hazard-chip:hover:not(:disabled) { color: var(--aeg-color-text); border-color: var(--aeg-color-border-strong); }
+.hazard-chip.active { background: var(--aeg-tag-blue-bg); border-color: var(--aeg-tag-blue-line); color: var(--aeg-tag-blue-text); font-weight: 600; }
+.hazard-chip:disabled { opacity: .6; cursor: not-allowed; }
+.geo { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.geo-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 36px;
+  padding: 4px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--aeg-color-border-strong);
+  background: var(--aeg-color-overview-tile);
+  color: var(--aeg-color-text);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+.geo-btn:hover:not(:disabled) { border-color: var(--aeg-color-overview-accent); color: var(--aeg-color-brand-hover); }
+.geo-btn:disabled { opacity: .6; cursor: not-allowed; }
+.geo-note { font-size: 13px; color: var(--aeg-color-text-secondary); }
+.geo-status { flex: 1 0 100%; margin: 0; font-size: 13px; color: var(--aeg-tag-green-text); }
+.geo-status.failed { color: var(--aeg-tag-orange-text); }
+.ledger {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--aeg-color-border-surface);
+  font-size: 13px;
+}
+.ledger a { display: inline-flex; align-items: center; min-height: 32px; color: var(--aeg-color-masthead-tab); font-weight: 600; }
+.ledger span { color: var(--aeg-color-text-secondary); }
+.ledger-error {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--aeg-tag-orange-bg);
+  color: var(--aeg-tag-orange-text);
+  font-size: 13px;
+}
 @container (max-width: 540px) {
   .report-grid, .extras { gap: 12px; }
   .extras { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -538,9 +731,16 @@ label span, .report-actions > span {
   .report-form :deep(:is(.ant-input, .ant-input-number-input)) { min-height: 44px; font-size: 16px; }
   .report-form :deep(.ant-input-number-input::placeholder) { font-size: 13px; }
   .report-actions :deep(.ant-btn) { height: 44px; flex: 1; }
+  .county-select { min-height: 44px; font-size: 16px; }
+  .hazard-chip { min-height: 40px; }
+  .geo-btn { min-height: 44px; }
+  .ledger a { min-height: 44px; }
+}
+@container (max-width: 420px) {
+  .report-grid { grid-template-columns: minmax(0, 1fr); }
+  label { flex-wrap: wrap; }
 }
 @container (max-width: 294px) {
   .report-grid, .extras { grid-template-columns: minmax(0, 1fr); }
-  label { flex-wrap: wrap; }
 }
 </style>

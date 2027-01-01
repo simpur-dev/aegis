@@ -748,7 +748,7 @@ onBeforeUnmount(() => {
       </nav>
     </div>
     <AModal v-model:open="reportOpen" title="人工上报" wrap-class-name="overview-report" :footer="null" width="720px" destroy-on-close>
-      <ReportForm v-if="reportOpen" :initial-region-code="reportCode" :initial-reporter="accessProfile?.operator_id || account" @submitted="refreshDashboard" />
+      <ReportForm v-if="reportOpen" :initial-region-code="reportCode" :initial-reporter="accessProfile?.operator_id || account" :region-directory="directory?.counties ?? []" @submitted="refreshDashboard" />
     </AModal>
   </div>
 </template>

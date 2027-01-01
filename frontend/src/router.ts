@@ -35,6 +35,7 @@ export const WORKSPACES = [
     to: '/dashboard',
     pages: [
       { to: '/dashboard', label: '态势总览' },
+      { to: '/field', label: '现场信息' },
       { to: '/warnings#handling', label: '告警与任务' },
     ],
   },
@@ -71,6 +72,12 @@ const routes: RouteRecordRaw[] = [
     name: 'dashboard',
     component: () => import('./views/DashboardView.vue'),
     meta: { title: '态势总览', workspace: 'duty' },
+  },
+  {
+    path: '/field',
+    name: 'field',
+    component: () => import('./views/FieldView.vue'),
+    meta: { title: '现场信息', workspace: 'duty' },
   },
   {
     path: '/data-processing',

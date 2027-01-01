@@ -92,7 +92,14 @@ def build_router() -> APIRouter:
             hazard_hint=payload.hazard_hint,
             location=location,
         )
-        return {"report": {"reporter": payload.reporter, "region_code": payload.region_code, "location": location}, **outcome}
+        ledger = outcome.pop("ledger", None) or {}
+        echo: dict[str, Any] = {"reporter": payload.reporter, "region_code": payload.region_code, "location": location}
+        if ledger.get("saved") and ledger.get("report_id"):
+            echo["report_id"] = ledger["report_id"]
+            echo["created_at"] = ledger.get("created_at")
+        elif ledger.get("error"):
+            echo["ledger_error"] = ledger["error"]
+        return {"report": echo, **outcome}
 
     @router.post("/api/v1/simulation/run", tags=["simulation"])
     async def simulation_run(payload: SimulationRequest, ctn: PlatformContainer = Depends(get_container)) -> dict[str, Any]:

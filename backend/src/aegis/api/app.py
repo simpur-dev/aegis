@@ -37,6 +37,7 @@ from aegis.api.routers import (
     data,
     datasets,
     drill,
+    field_reports,
     hazards,
     hazards_image,
     hazards_review,
@@ -212,6 +213,7 @@ def create_app(settings: Settings | None = None, *, container: PlatformContainer
     app.include_router(knowledge.build_router())
     app.include_router(rules.build_router())
     app.include_router(drill.build_router())
+    app.include_router(field_reports.build_router())
     app.include_router(hazards.build_router())
     app.include_router(hazards_image.build_router())
     app.include_router(hazards_review.build_router())

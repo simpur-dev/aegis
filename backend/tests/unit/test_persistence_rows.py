@@ -40,6 +40,8 @@ TABLE_COLUMNS: dict[str, tuple[str, ...]] = {
     "workflow_definitions": rows.WORKFLOW_DEF_COLUMNS,
     "workflow_instances": rows.WORKFLOW_INSTANCE_COLUMNS,
     "workflow_node_states": rows.NODE_STATE_COLUMNS,
+    "field_reports": rows.FIELD_REPORT_COLUMNS,
+    "field_report_supplements": rows.FIELD_REPORT_SUPPLEMENT_COLUMNS,
 }
 
 

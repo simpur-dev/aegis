@@ -16,12 +16,14 @@ from typing import Any, Protocol, runtime_checkable
 
 from aegis.domain.alert import ACTIONABLE_STATUSES, OPEN_STATUSES
 from aegis.domain.chain import ChainResult
+from aegis.domain.field_report import FieldReport, FieldReportSupplement
 from aegis.domain.messages import StandardizedTaskUnit, TelemetryReading, WarningRecord, parse_iso, utc_now
 from aegis.domain.operator import Operator
 from aegis.domain.overview_source import OVERVIEW_SOURCES, OverviewSource, UrgentInbox, WaitingRef, chain_source
 from aegis.domain.site import SiteProfile
 from aegis.domain.task import ACKABLE_STATUSES, CLAIMABLE_STATUSES, OPEN_TASK_STATUSES
 from aegis.storage.bounded import BoundedCollection
+from aegis.storage.field_reports import FieldReportStore
 from aegis.storage.site_profiles import SiteProfileStore
 from aegis.storage.telemetry import TelemetryStore
 from aegis.storage.telemetry import to_utc_moment as _to_utc_moment
@@ -886,6 +888,8 @@ class PlatformStore:
         self._station_dim: dict[str, dict[str, object]] = {}
         # 区域级站点画像（内存态）：静态孕灾属性，由 `scripts/import_site_profiles.py` 显式写入。
         self.site_profiles = SiteProfileStore()
+        # 现场信息台账（内存态）：人工上报记录与补充信息，持久形态落在 field_reports 两表。
+        self.field_reports = FieldReportStore()
 
     def get_chain(self, wanted: str) -> dict[str, Any] | None:
         """按 trace_id/event_id 取链路读视图（O(1) 旁路索引；未命中 None）。"""
@@ -980,6 +984,24 @@ class PlatformStore:
 
     async def list_site_profiles(self, *, region_code: str | None = None, limit: int = 200) -> list[SiteProfile]:
         return self.site_profiles.list(region_code=region_code, limit=limit)
+
+    async def save_field_report(self, report: FieldReport) -> None:
+        self.field_reports.upsert(report)
+
+    async def get_field_report(self, report_id: str) -> FieldReport | None:
+        return self.field_reports.get(report_id)
+
+    async def list_field_reports(self, *, limit: int = 50, region_code: str | None = None) -> list[FieldReport]:
+        return self.field_reports.list_reports(limit=limit, region_code=region_code)
+
+    async def add_field_report_supplement(self, supplement: FieldReportSupplement) -> None:
+        self.field_reports.add_supplement(supplement)
+
+    async def list_field_report_supplements(self, report_id: str) -> list[FieldReportSupplement]:
+        return self.field_reports.list_supplements(report_id)
+
+    async def field_report_supplement_map(self, report_ids: Sequence[str]) -> dict[str, list[FieldReportSupplement]]:
+        return self.field_reports.supplement_map(report_ids)
 
     # ---------- 动作执行记录（可选能力面：SupportsControlActions） ----------
 
@@ -1400,6 +1422,7 @@ class PlatformStore:
             "task_count": self.tasks.size,
             "chain_count": len(self.chains),
             "site_profile_count": self.site_profiles.size,
+            "field_report_count": self.field_reports.size,
         }
 
 
@@ -1579,6 +1602,18 @@ class StoreProtocol(Protocol):
     async def get_site_profile(self, region_code: str) -> SiteProfile | None: ...
 
     async def list_site_profiles(self, *, region_code: str | None = None, limit: int = 200) -> list[SiteProfile]: ...
+
+    async def save_field_report(self, report: FieldReport) -> None: ...
+
+    async def get_field_report(self, report_id: str) -> FieldReport | None: ...
+
+    async def list_field_reports(self, *, limit: int = 50, region_code: str | None = None) -> list[FieldReport]: ...
+
+    async def add_field_report_supplement(self, supplement: FieldReportSupplement) -> None: ...
+
+    async def list_field_report_supplements(self, report_id: str) -> list[FieldReportSupplement]: ...
+
+    async def field_report_supplement_map(self, report_ids: Sequence[str]) -> dict[str, list[FieldReportSupplement]]: ...
 
     def snapshot(self) -> dict[str, object]: ...
 

@@ -1207,7 +1207,7 @@ def create_container(
         bundle=bundle,
         datasets=datasets,
         rule_engine=rule_engine,
-        report_intake=ReportIntake(parser=parser, chain=chain, tracer=tracer, workflow=workflow, report_stats=report_stats),
+        report_intake=ReportIntake(parser=parser, chain=chain, tracer=tracer, workflow=workflow, report_stats=report_stats, store=store),
         report_stats=report_stats,
         assess_evidence=assess_evidence,
         analytics=analytics,

@@ -327,6 +327,10 @@ export interface ReportEchoDto {
   region_code: string
   /** `[lon, lat]`（经度在前，container.py:431 的 location 口径）。 */
   location: [number, number] | null
+  /** 现场信息台账编号与入账时刻（W3）：入账成功才有；台账失败时 `ledger_error` 说明原因。 */
+  report_id?: string | null
+  created_at?: string | null
+  ledger_error?: string | null
 }
 
 /**

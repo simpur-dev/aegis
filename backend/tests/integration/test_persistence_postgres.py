@@ -25,6 +25,7 @@ import pytest
 
 from aegis.domain.chain import ChainResult, StageResult
 from aegis.domain.enums import HazardType, OwnerRole, RiskLevel, TaskType
+from aegis.domain.field_report import FieldReport, FieldReportSupplement
 from aegis.domain.messages import (
     DeliveryAttempt,
     FallbackMode,
@@ -128,6 +129,7 @@ async def store() -> AsyncIterator[PostgresStore]:
     await pool.execute(
         "TRUNCATE telemetry_readings, warnings, warning_receipts, standardized_task_units, "
         "monitoring_stations, site_profiles, chain_runs, workflow_definitions, workflow_instances, workflow_node_states, "
+        "field_reports, field_report_supplements, "
         "audit_ops, handling_tasks, handling_spaces, assistant_alerts, assistant_notifications, "
         "control_actions, operators RESTART IDENTITY CASCADE"
     )
@@ -362,6 +364,7 @@ class TestMigrations:
             "022_assistant_decisions.sql",
             "023_assistant_reconciliation.sql",
             "024_overview_assignments.sql",
+            "025_field_reports.sql",
         ]
         assert {r["name"]: r["checksum"] for r in ledger} == {
             path.name: checksum(path.read_text(encoding="utf-8")) for path in migration_files()
@@ -790,6 +793,74 @@ class TestSiteProfiles:
         assert [row.region_code for row in await store.list_site_profiles(region_code="540121")] == ["540121"]
         assert await store.list_site_profiles(region_code="540221") == []
         assert await store.get_site_profile("540221") is None
+
+
+class TestFieldReports:
+    @staticmethod
+    def _report(report_id: str, *, region: str = "540402", created_at: str = "2026-11-21T08:00:00.000Z") -> FieldReport:
+        return FieldReport(
+            report_id=report_id,
+            reporter="巡护员扎西",
+            region_code=region,
+            note="沟道泥位抬升，下游有村庄",
+            hazard_hint="debris_flow",
+            longitude=94.36,
+            latitude=29.6,
+            created_at=created_at,
+            trace_id="trc_0123456789abcdef",
+            event_id="evt_0123456789ab",
+            warning_id=None,
+            hazard_type="debris_flow",
+            risk_level=2,
+            confidence=0.62,
+            decided_by="rule_declared",
+            needs_review=True,
+            review_why=["等级来自申报值"],
+            chain_hazard_type="debris_flow",
+            chain_risk_level=2,
+            chain_ok=True,
+            task_count=1,
+            review_instance_id="wfi_0123456789ab",
+            review_node_id="review",
+        )
+
+    @staticmethod
+    def _supplement(report_id: str, *, sid: str, created_at: str) -> FieldReportSupplement:
+        return FieldReportSupplement(
+            supplement_id=sid, report_id=report_id, author="值班员卓玛", note="现场新增一处裂缝", created_at=created_at
+        )
+
+    async def test_upsert_then_list_in_time_order_and_region_filter(self, store: PostgresStore) -> None:
+        first = self._report("rpt_" + "0" * 16, created_at="2026-11-21T08:00:00.000Z")
+        second = self._report("rpt_" + "1" * 16, region="540424", created_at="2026-11-21T09:00:00.000Z")
+        await store.save_field_report(first)
+        await store.save_field_report(second)
+        fetched = await store.get_field_report(first.report_id)
+        assert fetched == first
+        assert [row.report_id for row in await store.list_field_reports()] == [second.report_id, first.report_id]
+        assert [row.report_id for row in await store.list_field_reports(region_code="540402")] == [first.report_id]
+        assert [row.report_id for row in await store.list_field_reports(limit=1)] == [second.report_id]
+        await store.save_field_report(first.model_copy(update={"note": "更正后的原文"}))
+        assert await _count(store, "field_reports") == 2
+        updated = await store.get_field_report(first.report_id)
+        assert updated is not None and updated.note == "更正后的原文"
+
+    async def test_supplements_append_and_batch_map(self, store: PostgresStore) -> None:
+        report = self._report("rpt_" + "a" * 16)
+        await store.save_field_report(report)
+        later = self._supplement(report.report_id, sid="sup_" + "b" * 12, created_at="2026-11-21T08:10:00.000Z")
+        earlier = self._supplement(report.report_id, sid="sup_" + "a" * 12, created_at="2026-11-21T08:05:00.000Z")
+        await store.add_field_report_supplement(later)
+        await store.add_field_report_supplement(earlier)
+        await store.add_field_report_supplement(later)
+        assert await store.list_field_report_supplements(report.report_id) == [earlier, later]
+        # 读视图里没有这条上报时（模拟重启后未回填）仍以库为准
+        store._read.field_reports = store._read.field_reports.__class__()
+        grouped = await store.field_report_supplement_map([report.report_id, "rpt_" + "f" * 16])
+        assert grouped == {report.report_id: [earlier, later]}
+        orphan = self._supplement("rpt_" + "f" * 16, sid="sup_" + "c" * 12, created_at="2026-11-21T08:20:00.000Z")
+        with pytest.raises(LookupError):
+            await store.add_field_report_supplement(orphan)
 
 
 class TestStationInventory:

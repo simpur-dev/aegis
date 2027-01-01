@@ -20,6 +20,7 @@ import hashlib
 import importlib
 import logging
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -27,6 +28,7 @@ from typing import TYPE_CHECKING, Any
 import orjson
 
 from aegis.config import Settings, get_settings
+from aegis.domain.field_report import MAX_FIELD_REPORT_SUPPLEMENTS, FieldReport, FieldReportSupplement
 from aegis.domain.messages import StandardizedTaskUnit, WarningRecord, utc_now
 from aegis.domain.operator import Operator
 from aegis.domain.overview_source import OVERVIEW_SOURCES, OverviewSource, UrgentInbox, WaitingRef
@@ -107,6 +109,8 @@ RECEIPTS_TABLE = "warning_receipts"
 CHAINS_TABLE = "chain_runs"
 STATIONS_TABLE = "monitoring_stations"
 SITE_PROFILES_TABLE = "site_profiles"
+FIELD_REPORTS_TABLE = "field_reports"
+FIELD_REPORT_SUPPLEMENTS_TABLE = "field_report_supplements"
 WF_DEF_TABLE = "workflow_definitions"
 WF_INSTANCE_TABLE = "workflow_instances"
 WF_NODE_TABLE = "workflow_node_states"
@@ -154,6 +158,10 @@ SQL_SITE_PROFILE_COLUMNS = ("region_code", "name", "hazard_types", "attributes",
 SQL_SITE_PROFILE_UPSERT = insert_upsert(
     SITE_PROFILES_TABLE, SQL_SITE_PROFILE_COLUMNS, ("region_code",), _refreshable(SQL_SITE_PROFILE_COLUMNS)
 )
+SQL_FIELD_REPORT_UPSERT = insert_upsert(
+    FIELD_REPORTS_TABLE, rows.FIELD_REPORT_COLUMNS, ("report_id",), _refreshable(rows.FIELD_REPORT_COLUMNS, ("report_id", "created_at"))
+)
+SQL_FIELD_REPORT_SUPPLEMENT_IGNORE = insert_ignore(FIELD_REPORT_SUPPLEMENTS_TABLE, rows.FIELD_REPORT_SUPPLEMENT_COLUMNS, ("supplement_id",))
 SQL_WF_DEF_UPSERT = insert_upsert(WF_DEF_TABLE, rows.WORKFLOW_DEF_COLUMNS, ("workflow_id",), _refreshable(rows.WORKFLOW_DEF_COLUMNS))
 SQL_WF_INSTANCE_UPSERT = insert_upsert(
     WF_INSTANCE_TABLE, rows.WORKFLOW_INSTANCE_COLUMNS, ("instance_id",), _refreshable(rows.WORKFLOW_INSTANCE_COLUMNS)
@@ -828,6 +836,103 @@ class PostgresStore:
                 return [rows.site_profile_from_row(record) for record in fetched]
         return await self._read.list_site_profiles(region_code=region_code, limit=limit)
 
+    async def save_field_report(self, report: FieldReport) -> None:
+        """现场信息台账写入：直接 await 让失败可见；成功后再更新读视图。"""
+        params = rows.field_report_params(report)
+        async with self.acquire() as conn:
+            await conn.execute(SQL_FIELD_REPORT_UPSERT, *params)
+        await self._read.save_field_report(report)
+
+    async def get_field_report(self, report_id: str) -> FieldReport | None:
+        if self.connected:
+            try:
+                async with self.acquire() as conn:
+                    record = await conn.fetchrow(f"SELECT * FROM {FIELD_REPORTS_TABLE} WHERE report_id = $1", report_id)
+            except Exception as exc:
+                log.warning("现场信息读取失败，退回读视图", extra={"report_id": report_id, "error": f"{type(exc).__name__}: {exc}"})
+            else:
+                return None if record is None else rows.field_report_from_row(record)
+        return await self._read.get_field_report(report_id)
+
+    async def list_field_reports(self, *, limit: int = 50, region_code: str | None = None) -> list[FieldReport]:
+        if limit <= 0:
+            raise ValueError("limit 必须为正")
+        if self.connected:
+            try:
+                async with self.acquire() as conn:
+                    if region_code is None:
+                        fetched = await conn.fetch(
+                            f"SELECT * FROM {FIELD_REPORTS_TABLE} ORDER BY created_at DESC, report_id DESC LIMIT $1",
+                            int(limit),
+                        )
+                    else:
+                        fetched = await conn.fetch(
+                            f"SELECT * FROM {FIELD_REPORTS_TABLE} WHERE region_code = $1 ORDER BY created_at DESC, report_id DESC LIMIT $2",
+                            region_code,
+                            int(limit),
+                        )
+            except Exception as exc:
+                log.warning("现场信息清单读取失败，退回读视图", extra={"error": f"{type(exc).__name__}: {exc}"})
+            else:
+                return [rows.field_report_from_row(record) for record in fetched]
+        return await self._read.list_field_reports(limit=limit, region_code=region_code)
+
+    async def add_field_report_supplement(self, supplement: FieldReportSupplement) -> None:
+        """补充信息追加：存在性、幂等与单条上限在库侧一次判清，再同步读视图。"""
+        params = rows.field_report_supplement_params(supplement)
+        async with self.acquire() as conn, conn.transaction():
+            exists = await conn.fetchval(f"SELECT 1 FROM {FIELD_REPORTS_TABLE} WHERE report_id = $1", supplement.report_id)
+            if not exists:
+                raise LookupError(supplement.report_id)
+            duplicate = await conn.fetchval(
+                f"SELECT 1 FROM {FIELD_REPORT_SUPPLEMENTS_TABLE} WHERE supplement_id = $1", supplement.supplement_id
+            )
+            if not duplicate:
+                count = await conn.fetchval(
+                    f"SELECT count(*) FROM {FIELD_REPORT_SUPPLEMENTS_TABLE} WHERE report_id = $1", supplement.report_id
+                )
+                if int(count or 0) >= MAX_FIELD_REPORT_SUPPLEMENTS:
+                    raise ValueError(f"单条上报的补充上限为 {MAX_FIELD_REPORT_SUPPLEMENTS} 条")
+                await conn.execute(SQL_FIELD_REPORT_SUPPLEMENT_IGNORE, *params)
+        # 读视图里没有这条上报（进程重启后未回填）：库才是事实源，读路径仍以库为准。
+        with suppress(LookupError):
+            await self._read.add_field_report_supplement(supplement)
+
+    async def list_field_report_supplements(self, report_id: str) -> list[FieldReportSupplement]:
+        if self.connected:
+            try:
+                async with self.acquire() as conn:
+                    fetched = await conn.fetch(
+                        f"SELECT * FROM {FIELD_REPORT_SUPPLEMENTS_TABLE} WHERE report_id = $1 ORDER BY created_at, supplement_id",
+                        report_id,
+                    )
+            except Exception as exc:
+                log.warning("现场信息补充读取失败，退回读视图", extra={"report_id": report_id, "error": f"{type(exc).__name__}: {exc}"})
+            else:
+                return [rows.field_report_supplement_from_row(record) for record in fetched]
+        return await self._read.list_field_report_supplements(report_id)
+
+    async def field_report_supplement_map(self, report_ids: Sequence[str]) -> dict[str, list[FieldReportSupplement]]:
+        ids = list(dict.fromkeys(str(report_id) for report_id in report_ids if report_id))
+        if not ids:
+            return {}
+        if self.connected:
+            try:
+                async with self.acquire() as conn:
+                    fetched = await conn.fetch(
+                        f"SELECT * FROM {FIELD_REPORT_SUPPLEMENTS_TABLE} WHERE report_id = ANY($1::text[]) "
+                        "ORDER BY report_id, created_at, supplement_id",
+                        ids,
+                    )
+            except Exception as exc:
+                log.warning("现场信息补充批量读取失败，退回读视图", extra={"error": f"{type(exc).__name__}: {exc}"})
+            else:
+                grouped: dict[str, list[FieldReportSupplement]] = {}
+                for record in fetched:
+                    grouped.setdefault(str(record["report_id"]), []).append(rows.field_report_supplement_from_row(record))
+                return grouped
+        return await self._read.field_report_supplement_map(ids)
+
     async def update_task_embedding(self, task_unit_id: str, embedding: Sequence[float], *, model: str) -> None:
         """向量回填由检索模块离线调用，不经写缓冲：回填失败必须让调用方看见。
 
@@ -1228,6 +1333,24 @@ class PostgresStore:
                 return None
             states = await conn.fetch(f"SELECT * FROM {WF_NODE_TABLE} WHERE instance_id = $1 ORDER BY node_id", instance_id)
             return rows.workflow_instance_from_row(row, list(states))
+
+    async def load_workflow_instances(self, instance_ids: Sequence[str]) -> dict[str, WorkflowInstance]:
+        """批量取实例（含节点态）：现场信息清单一次读回多条核签单，避免逐条往返。"""
+        ids = list(dict.fromkeys(str(instance_id) for instance_id in instance_ids if instance_id))
+        if not ids:
+            return {}
+        async with self.acquire() as conn:
+            instance_rows = await conn.fetch(f"SELECT * FROM {WF_INSTANCE_TABLE} WHERE instance_id = ANY($1::text[])", ids)
+            state_rows = await conn.fetch(
+                f"SELECT * FROM {WF_NODE_TABLE} WHERE instance_id = ANY($1::text[]) ORDER BY instance_id, node_id", ids
+            )
+        by_instance: dict[str, list[Mapping[str, Any]]] = {}
+        for state in state_rows:
+            by_instance.setdefault(str(state["instance_id"]), []).append(state)
+        return {
+            str(row["instance_id"]): rows.workflow_instance_from_row(row, by_instance.get(str(row["instance_id"]), []))
+            for row in instance_rows
+        }
 
     async def load_open_workflow_instances(self, *, limit: int = 1_000) -> list[InstanceCheckpoint]:
         """启动恢复的读面：只取 running/waiting 的实例现场，按创建时间升序（先起先恢复）。

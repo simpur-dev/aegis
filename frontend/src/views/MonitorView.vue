@@ -22,6 +22,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 
 import api, { ApiError, type TelemetryQuery } from '@/api/client'
+import { account, accessProfile } from '@/api/access'
 import { fetchIntegrations, IntegrationsApiError } from '@/api/integrations'
 import { serviceToken } from '@/api/serviceToken'
 import type { DrillResponse, TelemetryReading } from '@/api/types'
@@ -772,7 +773,7 @@ onBeforeUnmount(() => {
     </div>
 
     <a-modal v-model:open="reportOpen" title="人工上报（群防群治 / 巡查）" :footer="null" width="720px" data-testid="report-modal">
-      <ReportForm :initial-region-code="region" />
+      <ReportForm :initial-region-code="region" :initial-reporter="accessProfile?.operator_id || account" />
     </a-modal>
 
   </div>

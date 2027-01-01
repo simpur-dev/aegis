@@ -2,6 +2,7 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { message } from 'ant-design-vue'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
+import type { OverviewCounty } from '@/api/overview'
 import type { ReportOutcomeDto } from '@/api/reports'
 import { REPORT_LIMITS, ReportApiError, reportsApi } from '@/api/reports'
 import ReportForm from '@/components/reports/ReportForm.vue'
@@ -15,6 +16,11 @@ const mockedSubmit = vi.mocked(reportsApi.submit)
 
 /** 只替到"表单用到什么"的程度：双向绑定的输入、标签的文案、警示的有无。 */
 const STUBS = {
+  RouterLink: {
+    name: 'RouterLink',
+    props: ['to'],
+    template: '<a :data-path="to.path ?? to" :data-query="JSON.stringify(to.query ?? {})"><slot /></a>',
+  },
   'a-alert': {
     name: 'AAlert',
     props: ['message', 'description', 'type', 'showIcon', 'banner'],
@@ -98,7 +104,7 @@ function outcome(overrides: Partial<ReportOutcomeDto> = {}): ReportOutcomeDto {
   }
 }
 
-async function renderForm(props: Record<string, string> = {}) {
+async function renderForm(props: Record<string, unknown> = {}) {
   const wrapper = mount(ReportForm, { props, global: { stubs: STUBS } })
   await flushPromises()
   return wrapper
@@ -533,5 +539,167 @@ describe('后端拒绝时读后端的话', () => {
     await flushPromises()
     expect(byTestid(wrapper, 'report-outcome').exists()).toBe(true)
     expect(byTestid(wrapper, 'report-error').exists()).toBe(false)
+  })
+})
+
+function county(overrides: Partial<OverviewCounty> & { code: string; name: string }): OverviewCounty {
+  return { prefecture: '林芝市', latitude: 29.65, longitude: 94.36, code_conflict: false, archive: null, ...overrides }
+}
+
+async function withGeolocation<T>(geolocation: unknown, run: () => Promise<T> | T): Promise<T> {
+  Object.defineProperty(window.navigator, 'geolocation', { value: geolocation, configurable: true })
+  try {
+    return await run()
+  } finally {
+    Reflect.deleteProperty(window.navigator, 'geolocation')
+  }
+}
+
+describe('区划目录与灾种快选', () => {
+  it('没有区划目录时不渲染下拉；有目录时选县区写入区划代码，手动输入也回显县区名', async () => {
+    const plain = await renderForm()
+    expect(byTestid(plain, 'field-region-select').exists()).toBe(false)
+
+    const wrapper = await renderForm({
+      regionDirectory: [county({ code: '540402', name: '巴宜区' }), county({ code: '540424', name: '波密县', code_conflict: true })],
+    })
+    const select = byTestid(wrapper, 'field-region-select')
+    expect(select.findAll('option').map(option => option.text())).toEqual([
+      '手动填写区划代码',
+      '巴宜区 · 林芝市（540402）',
+      '波密县 · 林芝市（540424）',
+    ])
+    await select.setValue('540402')
+    expect((byTestid(wrapper, 'field-region').element as HTMLInputElement).value).toBe('540402')
+    expect(byTestid(wrapper, 'field-region-selected').text()).toBe('巴宜区 · 林芝市')
+
+    await select.setValue('540424')
+    expect(byTestid(wrapper, 'field-region-selected').text()).toContain('重名冲突')
+
+    await byTestid(wrapper, 'field-region').setValue('540402')
+    expect(byTestid(wrapper, 'field-region-selected').text()).toContain('巴宜区')
+    expect((select.element as HTMLSelectElement).value).toBe('540402')
+
+    await byTestid(wrapper, 'field-region').setValue('999999')
+    expect(byTestid(wrapper, 'field-region-selected').exists()).toBe(false)
+    expect((select.element as HTMLSelectElement).value).toBe('')
+  })
+
+  it('灾种快选写入枚举值，框里显示中文名、再点取消；写成枚举值时对应快选同步点亮', async () => {
+    const wrapper = await renderForm()
+    const chip = byTestid(wrapper, 'hazard-chip-debris_flow')
+    expect(chip.attributes('aria-pressed')).toBe('false')
+    await chip.trigger('click')
+    expect(chip.attributes('aria-pressed')).toBe('true')
+    expect((byTestid(wrapper, 'field-hazard-hint').element as HTMLInputElement).value).toBe('泥石流')
+
+    await chip.trigger('click')
+    expect(chip.attributes('aria-pressed')).toBe('false')
+    expect((byTestid(wrapper, 'field-hazard-hint').element as HTMLInputElement).value).toBe('')
+
+    await byTestid(wrapper, 'field-hazard-hint').setValue('rockfall')
+    expect(byTestid(wrapper, 'hazard-chip-rockfall').attributes('aria-pressed')).toBe('true')
+    expect((byTestid(wrapper, 'field-hazard-hint').element as HTMLInputElement).value).toBe('崩塌危岩')
+  })
+
+  it('快选后提交带的是后端认的枚举值，不是中文名', async () => {
+    const wrapper = await renderForm()
+    await fill(wrapper, { 'field-reporter': '村民', 'field-region': '540402', 'field-note': '坡面裂缝加宽，局部掉块' })
+    await byTestid(wrapper, 'hazard-chip-landslide').trigger('click')
+    mockedSubmit.mockResolvedValue(outcome())
+    await byTestid(wrapper, 'report-submit').trigger('click')
+    await flushPromises()
+    expect(mockedSubmit).toHaveBeenCalledWith(expect.objectContaining({ hazard_hint: 'landslide' }))
+  })
+})
+
+describe('使用当前定位', () => {
+  it('定位成功把经纬度保留 6 位填入，并提示核对', async () => {
+    await withGeolocation(
+      { getCurrentPosition: (success: (position: unknown) => void) => success({ coords: { longitude: 94.36123456, latitude: 29.65432149 } }) },
+      async () => {
+        const wrapper = await renderForm()
+        await byTestid(wrapper, 'field-geolocate').trigger('click')
+        expect((byTestid(wrapper, 'field-lon').element as HTMLInputElement).value).toBe('94.361235')
+        expect((byTestid(wrapper, 'field-lat').element as HTMLInputElement).value).toBe('29.654321')
+        expect(byTestid(wrapper, 'geo-status').text()).toBe('已填入当前定位，请核对经纬度是否与现场一致。')
+        expect(byTestid(wrapper, 'geo-status').classes()).not.toContain('failed')
+        expect(byTestid(wrapper, 'coordinate-warning').exists()).toBe(false)
+      },
+    )
+  })
+
+  it('权限被拒绝与信号弱超时分开说，失败态有标记', async () => {
+    await withGeolocation(
+      { getCurrentPosition: (_success: unknown, error: (failure: unknown) => void) => error({ code: 1 }) },
+      async () => {
+        const wrapper = await renderForm()
+        await byTestid(wrapper, 'field-geolocate').trigger('click')
+        expect(byTestid(wrapper, 'geo-status').text()).toBe('定位权限被拒绝，请在浏览器中允许定位，或手动填写经纬度。')
+        expect(byTestid(wrapper, 'geo-status').classes()).toContain('failed')
+        expect((byTestid(wrapper, 'field-lon').element as HTMLInputElement).value).toBe('')
+      },
+    )
+    await withGeolocation(
+      { getCurrentPosition: (_success: unknown, error: (failure: unknown) => void) => error({ code: 3 }) },
+      async () => {
+        const wrapper = await renderForm()
+        await byTestid(wrapper, 'field-geolocate').trigger('click')
+        expect(byTestid(wrapper, 'geo-status').text()).toBe('暂时无法获取定位（信号弱或超时），请手动填写经纬度。')
+        expect(byTestid(wrapper, 'geo-status').classes()).toContain('failed')
+      },
+    )
+  })
+
+  it('浏览器不支持定位时明说并让用户手填', async () => {
+    Reflect.deleteProperty(window.navigator, 'geolocation')
+    const wrapper = await renderForm()
+    await byTestid(wrapper, 'field-geolocate').trigger('click')
+    expect(byTestid(wrapper, 'geo-status').text()).toBe('当前浏览器不支持定位，请手动填写经纬度。')
+    expect(byTestid(wrapper, 'geo-status').classes()).toContain('failed')
+  })
+})
+
+describe('回执里的入账去向', () => {
+  it('入账后给出直达现场信息的链接与入账时刻', async () => {
+    const wrapper = await renderForm()
+    await fill(wrapper, { 'field-reporter': '村民', 'field-region': '540121', 'field-note': '沟道泥位抬升' })
+    mockedSubmit.mockResolvedValue(outcome({
+      report: {
+        reporter: '村民',
+        region_code: '540121',
+        location: null,
+        report_id: 'rpt_0123456789abcdef',
+        created_at: '2026-12-01T02:00:00.000Z',
+      },
+    }))
+    await byTestid(wrapper, 'report-submit').trigger('click')
+    await flushPromises()
+    const ledger = byTestid(wrapper, 'outcome-ledger')
+    expect(ledger.text()).toContain('查看现场信息 · rpt_0123456789abcdef')
+    expect(ledger.text()).toContain('入账 2026-12-01 10:00:00（UTC+8）')
+    const link = byTestid(wrapper, 'outcome-ledger-link')
+    expect(link.attributes('data-path')).toBe('/field')
+    expect(JSON.parse(link.attributes('data-query') ?? '{}')).toEqual({ report: 'rpt_0123456789abcdef' })
+  })
+
+  it('台账写入失败时回执照样给受理结论，但明说未进入现场信息清单', async () => {
+    const wrapper = await renderForm()
+    await fill(wrapper, { 'field-reporter': '村民', 'field-region': '540121', 'field-note': '沟道泥位抬升' })
+    mockedSubmit.mockResolvedValue(outcome({
+      report: {
+        reporter: '村民',
+        region_code: '540121',
+        location: null,
+        report_id: null,
+        created_at: null,
+        ledger_error: '现场信息台账写入失败',
+      },
+    }))
+    await byTestid(wrapper, 'report-submit').trigger('click')
+    await flushPromises()
+    expect(byTestid(wrapper, 'report-outcome').text()).toContain('上报已受理')
+    expect(byTestid(wrapper, 'outcome-ledger-error').text()).toBe('现场信息台账写入失败，本次上报未进入现场信息清单（不影响受理与处置）。')
+    expect(byTestid(wrapper, 'outcome-ledger').exists()).toBe(false)
   })
 })

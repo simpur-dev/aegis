@@ -7,6 +7,7 @@
 import axios, { type AxiosInstance, type AxiosRequestConfig } from 'axios'
 
 import { installServiceToken } from '@/api/serviceToken'
+import { installOperatorHeader } from '@/api/operatorSeat'
 import type { WorkflowGateway } from './contract'
 import {
   WorkflowError,
@@ -245,9 +246,10 @@ export function createWorkflowClient(instance: AxiosInstance): WorkflowGateway {
   }
 }
 
-/** 生产默认实例：与旧工作流 API 相同的超时与凭据头。 */
+/** 生产默认实例：与旧工作流 API 相同的超时与凭据头；人工决策需要 X-Aegis-Operator 席位头（DUTY 及以上）。 */
 export function createDefaultWorkflowClient(): WorkflowGateway {
   const http = axios.create({ baseURL: '/', timeout: 20_000 })
   installServiceToken(http)
+  installOperatorHeader(http)
   return createWorkflowClient(http)
 }

@@ -19,7 +19,7 @@ export const OPERATOR_HEADER = 'X-Aegis-Operator'
 const STORAGE_KEY = 'aegis.operatorSeat'
 const http = installServiceToken(axios.create({ baseURL: '/', timeout: 8_000 }))
 
-interface OperatorProfile {
+export interface OperatorProfile {
   operator_id: string | null
   display_name: string | null
   role: 'duty' | 'lead' | 'admin' | null

@@ -17,12 +17,15 @@ import time
 from typing import Any
 
 from aegis.domain.chain import ChainResult
+from aegis.domain.field_report import new_report_id
 from aegis.domain.messages import TriggerHit, now_iso
 from aegis.domain.verdict import RiskVerdict
 from aegis.observability.tracer import Tracer
 from aegis.pipeline.workflow_chain import WorkflowChain
+from aegis.services.field_reports import build_field_report
 from aegis.services.interpret.semantic_parser import DisasterTextParser, ParsedDisaster
 from aegis.services.memory.label_flywheel import CAPTURE_MARKER
+from aegis.storage.store import StoreProtocol
 from aegis.workflow.engine import WorkflowEngine
 from aegis.workflow.templates import REPORT_REVIEW_TEMPLATE
 
@@ -78,6 +81,7 @@ class ReportIntake:
         tracer: Tracer,
         workflow: WorkflowEngine,
         report_stats: dict[str, int],
+        store: StoreProtocol | None = None,
     ) -> None:
         self.parser = parser
         self.chain = chain
@@ -85,6 +89,8 @@ class ReportIntake:
         self.workflow = workflow
         #: 计数仍挂在容器上（`latency_report()` 的 `reports` 一格读它），这里拿的是同一个 dict 引用。
         self.report_stats = report_stats
+        #: 现场信息台账（可选）：装配了就记一条受理记录；缺装配时如实回传"未入台账"，不拦上报本身。
+        self.store = store
 
     async def submit(
         self,
@@ -141,13 +147,64 @@ class ReportIntake:
             if parsed.needs_review
             else None
         )
+        ledger = await self._record_report(
+            reporter=reporter,
+            region=region,
+            hazard_hint=hazard_hint,
+            note=note,
+            location=location,
+            parsed=parsed,
+            result=result,
+            review=review,
+        )
         return {
             "parse": parsed.as_dict(),
             "human_review_required": parsed.needs_review,
             "review": review,
             "intake_seconds": round(intake_seconds, 3),
             "chain": result.as_dict(),
+            "ledger": ledger,
         }
+
+    async def _record_report(
+        self,
+        *,
+        reporter: str,
+        region: str,
+        hazard_hint: str | None,
+        note: str,
+        location: tuple[float, float] | None,
+        parsed: ParsedDisaster,
+        result: ChainResult,
+        review: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        """把本次受理写进现场信息台账（W3）。
+
+        台账写入失败不拦上报：解析、链路与核签工单已经完成，丢一张清单记录不该让一线看到"上报失败"；
+        但也不能装作写成功了——失败原因随受理回执一起外显，现场信息页因此看不到这一条时能对上账。
+        """
+        if self.store is None:
+            return {"saved": False, "report_id": None, "created_at": None, "error": "现场信息台账未装配"}
+        report_id = new_report_id()
+        created_at = now_iso()
+        try:
+            record = build_field_report(
+                report_id=report_id,
+                created_at=created_at,
+                reporter=reporter,
+                region_code=region,
+                hazard_hint=hazard_hint,
+                note=note,
+                location=location,
+                parsed=parsed,
+                chain=result,
+                review=review,
+            )
+            await self.store.save_field_report(record)
+        except Exception as exc:
+            log.warning("现场信息台账写入失败", extra={"report_id": report_id, "error": f"{type(exc).__name__}: {exc}"})
+            return {"saved": False, "report_id": None, "created_at": None, "error": "现场信息台账写入失败"}
+        return {"saved": True, "report_id": report_id, "created_at": created_at, "error": None}
 
     async def _open_report_review(
         self,
