@@ -12,7 +12,7 @@ from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Generic, Literal, TypeVar
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Response
 from pydantic import BaseModel, Field
 
 from aegis.api.deps import get_container
@@ -23,6 +23,7 @@ from aegis.domain.messages import DELIVERED_STATUSES, DeliveryAttempt, Telemetry
 from aegis.domain.operator import OperatorRole
 from aegis.domain.overview_source import OVERVIEW_SOURCES, OverviewSource, WaitingRef, chain_source
 from aegis.services.alerting.service import AlertUnavailableError
+from aegis.services.overview_brief import RegionBrief, UnknownRegionError, region_brief
 from aegis.services.overview_regions import RegionDirectory, region_directory
 
 _RISK_WINDOW = 20
@@ -667,6 +668,27 @@ def build_router() -> APIRouter:
             return region_directory()
         except (OSError, ValueError, TypeError, KeyError) as exc:
             raise HTTPException(status_code=503, detail="区划目录暂不可用。") from exc
+
+    @router.get("/api/v1/overview/regions/{region_code}/brief", tags=["overview"])
+    async def region_brief_view(
+        response: Response,
+        region_code: str = Path(pattern=r"^[0-9A-Z]{6,24}$"),
+        ctn: PlatformContainer = Depends(get_container),
+    ) -> RegionBrief:
+        response.headers["Cache-Control"] = "private, max-age=300"
+        try:
+            profile = await ctn.store.get_site_profile(region_code)
+            profile_error = False
+        except Exception:
+            profile = None
+            profile_error = True
+            log.exception("区域简报读取历史画像失败", extra={"region_code": region_code})
+        try:
+            return region_brief(region_code, profile=profile, profile_error=profile_error)
+        except UnknownRegionError as exc:
+            raise HTTPException(status_code=404, detail="区划目录中没有该县区。") from exc
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            raise HTTPException(status_code=503, detail="区域简报暂不可用。") from exc
 
     @router.get("/api/v1/overview", tags=["overview"])
     async def overview(

@@ -22,10 +22,11 @@ import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, r
 import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 
 import { account, accessProfile, accessRevision } from '@/api/access'
-import { fetchRegions, overviewSelection, selectionQuery, type RegionDirectory, type OverviewScopeQuery, type OverviewSelection } from '@/api/overview'
+import { fetchRegionBrief, fetchRegions, overviewSelection, selectionQuery, type RegionBrief, type RegionDirectory, type OverviewScopeQuery, type OverviewSelection } from '@/api/overview'
 import { HAZARD_LABELS, RISK_LABELS } from '@/api/types'
 import { observationLabel, readingText, regionRisk } from '@/components/dashboard/dutyAssessment'
 import RegionWatch from '@/components/dashboard/RegionWatch.vue'
+import RegionBriefPanel from '@/components/dashboard/RegionBrief.vue'
 import RegionEvidence from '@/components/dashboard/RegionEvidence.vue'
 import { metricLabels } from '@/utils/telemetryLabels'
 import AgentBoard from '@/components/dashboard/AgentBoard.vue'
@@ -72,6 +73,74 @@ async function loadDirectory() {
     if (!request.signal.aborted) directoryFailed.value = true
   }
 }
+const panel = ref<NonNullable<OverviewSelection>['kind']>(rememberedNavigation?.panel ?? 'region')
+const desktop = useMediaQuery('(min-width: 900px)')
+const dashboard = ref<HTMLElement | null>(null)
+const brief = ref<RegionBrief>()
+const briefFailed = ref(false)
+const briefPending = ref(false)
+let briefRequest: AbortController | undefined
+// 窄屏选区后已滚动到详情顶部；简报异步增高时浏览器滚动锚定会把视口推到下方区块，到达后需重新对齐。
+let alignDetailOnBrief = false
+let stopAlignCancel: (() => void) | undefined
+function cancelDetailAlign() {
+  alignDetailOnBrief = false
+  stopAlignCancel?.()
+  stopAlignCancel = undefined
+}
+function armDetailAlign() {
+  cancelDetailAlign()
+  const main = dashboard.value?.closest('.main-content')
+  if (!main) return
+  alignDetailOnBrief = true
+  const gestures = new AbortController()
+  for (const event of ['wheel', 'touchstart', 'pointerdown', 'keydown']) {
+    main.addEventListener(event, () => cancelDetailAlign(), { once: true, passive: true, signal: gestures.signal })
+  }
+  stopAlignCancel = () => gestures.abort()
+}
+async function loadBrief(regionCode: string) {
+  briefRequest?.abort()
+  const request = new AbortController()
+  briefRequest = request
+  briefPending.value = true
+  briefFailed.value = false
+  try {
+    const result = await fetchRegionBrief(regionCode, request.signal)
+    if (request.signal.aborted) return
+    if (selection.value?.kind === 'region' && selection.value.regionCode === regionCode) {
+      brief.value = result
+      if (alignDetailOnBrief && !desktop.value) {
+        cancelDetailAlign()
+        await nextTick()
+        if (selection.value?.kind === 'region' && selection.value.regionCode === regionCode) {
+          dashboard.value?.querySelector<HTMLElement>('[data-testid="overview-selection"]')?.scrollIntoView?.({ block: 'start' })
+        }
+      }
+    }
+  } catch {
+    if (!request.signal.aborted) briefFailed.value = true
+  } finally {
+    if (briefRequest === request) briefPending.value = false
+  }
+}
+const selectedBrief = computed(() =>
+  selection.value?.kind === 'region' && brief.value?.region_code === selection.value.regionCode ? brief.value : undefined)
+watch(() => selection.value?.kind === 'region' ? selection.value.regionCode : '', (code) => {
+  briefFailed.value = false
+  if (!code) {
+    briefRequest?.abort()
+    briefPending.value = false
+    cancelDetailAlign()
+    return
+  }
+  if (brief.value?.region_code === code) {
+    briefPending.value = false
+    return
+  }
+  if (!desktop.value) armDetailAlign()
+  void loadBrief(code)
+}, { immediate: true })
 const reportOpen = ref(false)
 const reportCode = ref('')
 function dismissOpeningReport(event: KeyboardEvent) {
@@ -90,9 +159,6 @@ function openReport() {
   reportCode.value = verified && county.value && !county.value.code_conflict ? county.value.code : ''
   reportOpen.value = true
 }
-const panel = ref<NonNullable<OverviewSelection>['kind']>(rememberedNavigation?.panel ?? 'region')
-const desktop = useMediaQuery('(min-width: 900px)')
-const dashboard = ref<HTMLElement | null>(null)
 const mapPanel = ref<HTMLElement | null>(null)
 const mapViewport = ref<HTMLElement | null>(null)
 const monitorPanel = ref<HTMLElement | null>(null)
@@ -359,6 +425,8 @@ function selectMonitorRegion(regionCode: string): void {
 function refreshDashboard(): void {
   manualRefresh.value++
   if (directoryFailed.value) void loadDirectory()
+  const currentRegion = selection.value?.kind === 'region' ? selection.value.regionCode : ''
+  if (currentRegion) void loadBrief(currentRegion)
   if (online.value) incompatibleMap.value = false
   void refresh()
 }
@@ -471,6 +539,8 @@ onMounted(() => {
 })
 onBeforeUnmount(() => {
   catalogRequest?.abort()
+  briefRequest?.abort()
+  stopAlignCancel?.()
   if (mapTimeout !== undefined) clearTimeout(mapTimeout)
   if (viewportFrame !== undefined) window.cancelAnimationFrame(viewportFrame)
   if (savedScrollFrame !== undefined) window.cancelAnimationFrame(savedScrollFrame)
@@ -648,6 +718,8 @@ onBeforeUnmount(() => {
             <RouterLink v-if="/^\d{6}$/.test(selection.regionCode) && !county?.code_conflict" class="overview-action"
               :to="{ path: '/assistant', query: { region: selection.regionCode } }">查历史灾情 <ArrowRightOutlined aria-hidden="true" /></RouterLink>
           </nav>
+          <RegionBriefPanel :code="selection.regionCode" :brief="selectedBrief" :snapshot="snapshot" :pending="briefPending"
+            :failed="briefFailed" :paused="!online || requestFailed" @retry="loadBrief(selection.regionCode)" />
           <RegionEvidence :code="selection.regionCode" :county="county" :snapshot="snapshot" :pending="refreshing"
             :paused="!online || requestFailed" :archive-available="directory?.archive_available" @select="setSelection" />
         </template>

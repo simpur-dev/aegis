@@ -66,6 +66,84 @@ export interface SeatTasks {
   items: { warning_id: string; title: string; updated_at: string; source: OverviewSource; amount: number }[]
 }
 
+export interface BriefSection<T> {
+  status: 'ready' | 'empty' | 'unavailable'
+  reason?: string | null
+  data?: T | null
+}
+
+export interface BriefHazardCount { hazard: string; label: string; count: number }
+
+export interface BriefHistory {
+  total_events: number
+  events: BriefHazardCount[]
+  dominant_hazard?: string | null
+  peak_month?: string | null
+  peak_year?: string | null
+  potential_sites?: number | null
+  glc_landslides?: number | null
+  sources: string[]
+  surveyed_at?: string | null
+  window: string
+  disclaimer: string
+  note?: string | null
+  zero_classified: boolean
+}
+
+export interface BriefTerrain {
+  latitude: number
+  longitude: number
+  radius_km: number
+  elevation_m: { min: number; max: number; mean: number; median: number }
+  slope_deg: { mean_deg: number; median_deg: number; p90_deg: number; max_deg: number }
+  slope_bands: { lt15: number; b15_30: number; b30_45: number; ge45: number }
+  valid_cells: number
+  missing_cells: number
+  slope_cells: number
+  tiles: string[]
+  source: string
+  method: string
+  window_note: string
+  computed_at?: string | null
+}
+
+export interface BriefLiterature {
+  document: string
+  title: string
+  publication: string
+  locator: string
+  section: string
+  topic: string
+  application: string
+  scope: 'reference_only'
+}
+
+export interface BriefPrecip {
+  station_id: string
+  source: string
+  dataset: string
+  years: string[]
+  months: number
+  complete_months: number
+  days: number
+}
+
+export interface BriefSource { name: string; note: string }
+
+export interface RegionBrief {
+  region_code: string
+  name: string
+  prefecture: string
+  code_conflict: boolean
+  generated_at: string
+  history: BriefSection<BriefHistory>
+  terrain: BriefSection<BriefTerrain>
+  literature: BriefSection<BriefLiterature[]>
+  precip: BriefSection<BriefPrecip>
+  gaps: string[]
+  sources: BriefSource[]
+}
+
 export type OverviewWarning = WarningRecord & { source_scope?: OverviewSource; revoked_at?: string | null }
 
 export interface OverviewReading extends Omit<TelemetryReading, 'value' | 'ingested_at'> {
@@ -149,6 +227,14 @@ installServiceToken(http)
 export async function fetchRegions(signal: AbortSignal): Promise<RegionDirectory> {
   const { data } = await http.get<RegionDirectory>('/api/v1/overview/regions', { signal })
   if (!Array.isArray(data?.counties)) throw new Error('区划目录不可用')
+  return data
+}
+
+export async function fetchRegionBrief(regionCode: string, signal: AbortSignal): Promise<RegionBrief> {
+  const { data } = await http.get<RegionBrief>(`/api/v1/overview/regions/${encodeURIComponent(regionCode)}/brief`, { signal })
+  if (!data || data.region_code !== regionCode || !data.history || !data.terrain || !data.precip || !Array.isArray(data.sources)) {
+    throw new Error('区域简报数据不完整')
+  }
   return data
 }
 

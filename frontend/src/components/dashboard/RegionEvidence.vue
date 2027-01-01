@@ -5,7 +5,7 @@ import type { OverviewCounty, OverviewSelection, OverviewSnapshot } from '@/api/
 import { RISK_LABELS } from '@/api/types'
 import { metricLabels } from '@/utils/telemetryLabels'
 import { formatOperatingTime } from '@/utils/clock'
-import { observationLabel, readingText } from './dutyAssessment'
+import { observationLabel, readingText, regionReadings, regionWarnings } from './dutyAssessment'
 
 const props = defineProps<{
   code: string
@@ -17,9 +17,8 @@ const props = defineProps<{
 }>()
 defineEmits<{ select: [NonNullable<OverviewSelection>] }>()
 const data = computed(() => props.snapshot?.scope.region_code === props.code ? props.snapshot : undefined)
-const readings = computed(() => data.value?.monitor.data?.readings.filter(r => r.region_code === props.code) || [])
-const warnings = computed(() => data.value?.warnings.data?.items.filter(w =>
-  w.source_scope === 'field' && w.released_at && !w.revoked_at && w.region_codes.includes(props.code)) ?? [])
+const readings = computed(() => regionReadings(data.value, props.code))
+const warnings = computed(() => regionWarnings(data.value, props.code))
 const warningState = computed(() => {
   if (!data.value?.warnings.data) return props.pending ? '查询中' : '暂不可用'
   if (props.paused || data.value.warnings.status === 'unavailable') return '更新暂停'

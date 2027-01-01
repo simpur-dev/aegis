@@ -1,0 +1,1136 @@
+{
+ "schema": "aegis.overview.county_terrain.v1",
+ "source": "Mapzen Terrain Tiles / Skadi · AWS Open Data · 1 arc-second",
+ "attribution": "https://github.com/tilezen/joerd/blob/master/docs/attribution.md",
+ "method": "Horn 3×3 坡度（度）；1 角秒（约 30 m）格网；窗口内全部有效格点参与统计，空洞不插值。",
+ "window": "以县域行政中心点为圆心、半径 8 km；非全县范围。",
+ "computed_at": "2027-01-01T06:11:00.306200Z",
+ "counties": {
+  "540202": {
+   "center": {
+    "latitude": 29.267003,
+    "longitude": 88.88667
+   },
+   "radius_km": 8.0,
+   "tiles": [
+    "N29E088"
+   ],
+   "elevation_m": {
+    "min": 3817,
+    "max": 4613,
+    "mean": 3924.6,
+    "median": 3865
+   },
+   "slope_deg": {
+    "mean_deg": 9.14,
+    "median_deg": 3.34,
+    "p90_deg": 27.06,
+    "max_deg": 55.18
+   },
+   "slope_bands": {
+    "lt15": 0.7437,
+    "b15_30": 0.1909,
+    "b30_45": 0.0647,
+    "ge45": 0.0007
+   },
+   "valid_cells": 309400,
+   "missing_cells": 0,
+   "slope_cells": 307174
+  },
+  "540221": {
+   "center": {
+    "latitude": 29.680459,
+    "longitude": 89.099434
+   },
+   "radius_km": 8.0,
+   "tiles": [
+    "N29E089"
+   ],
+   "elevation_m": {
+    "min": 3949,
+    "max": 5622,
+    "mean": 4553.1,
+    "median": 4517
+   },
+   "slope_deg": {
+    "mean_deg": 21.89,
+    "median_deg": 23.98,
+    "p90_deg": 35.51,
+    "max_deg": 70.09
+   },
+   "slope_bands": {
+    "lt15": 0.2946,
+    "b15_30": 0.4194,
+    "b30_45": 0.2796,
+    "ge45": 0.0065
+   },
+   "valid_cells": 311480,
+   "missing_cells": 0,
+   "slope_cells": 309246
+  },
+  "540222": {
+   "center": {
+    "latitude": 28.908845,
+    "longitude": 89.605044
+   },
+   "radius_km": 8.0,
+   "tiles": [
+    "N28E089"
+   ],
+   "elevation_m": {
+    "min": 3975,
+    "max": 5166,
+    "mean": 4183.3,
+    "median": 4091
+   },
+   "slope_deg": {
+    "mean_deg": 11.3,
+    "median_deg": 5.62,
+    "p90_deg": 28.56,
+    "max_deg": 61.56
+   },
+   "slope_bands": {
+    "lt15": 0.6502,
+    "b15_30": 0.2724,
+    "b30_45": 0.0766,
+    "ge45": 0.0008
+   },
+   "valid_cells": 308880,
+   "missing_cells": 0,
+   "slope_cells": 306656
+  },
+  "540223": {
+   "center": {
+    "latitude": 28.656667,
+    "longitude": 87.123887
+   },
+   "radius_km": 8.0,
+   "tiles": [
+    "N28E087"
+   ],
+   "elevation_m": {
+    "min": 4239,
+    "max": 5217,
+    "mean": 4466.7,
+    "median": 4429
+   },
+   "slope_deg": {
+    "mean_deg": 12.16,
+    "median_deg": 9.94,
+    "p90_deg": 26.34,
+    "max_deg": 58.73
+   },
+   "slope_bands": {
+    "lt15": 0.6698,
+    "b15_30": 0.2695,
+    "b30_45": 0.0591,
+    "ge45": 0.0016
+   },
+   "valid_cells": 307767,
+   "missing_cells": 0,
+   "slope_cells": 305547
+  },
+  "540224": {
+   "center": {
+    "latitude": 28.901077,
+    "longitude": 88.023007
+   },
+   "radius_km": 8.0,
+   "tiles": [
+    "N28E087",
+    "N28E088"
+   ],
+   "elevation_m": {
+    "min": 4178,
+    "max": 5506,
+    "mean": 4616.1,
+    "median": 4595
+   },
+   "slope_deg": {
+    "mean_deg": 14.13,
+    "median_deg": 13.48,
+    "p90_deg": 25.02,
+    "max_deg": 67.85
+   },
+   "slope_bands": {
+    "lt15": 0.5705,
+    "b15_30": 0.3896,
+    "b30_45": 0.039,
+    "ge45": 0.001
+   },
+   "valid_cells": 308880,
+   "missing_cells": 0,
+   "slope_cells": 306656
+  },
+  "540225": {
+   "center": {
+    "latitude": 29.085136,
+    "longitude": 87.63743
+   },
+   "radius_km": 8.0,
+   "tiles": [
+    "N29E087"
+   ],
+   "elevation_m": {
+    "min": 3967,
+    "max": 5656,
+    "mean": 4261.5,
+    "median": 4106
+   },
+   "slope_deg": {
+    "mean_deg": 13.46,
+    "median_deg": 11.43,
+    "p90_deg": 30.08,
+    "max_deg": 64.29
+   },
+   "slope_bands": {
+    "lt15": 0.5639,
+    "b15_30": 0.3347,
+    "b30_45": 0.0983,
+    "ge45": 0.0031
+   },
+   "valid_cells": 309400,
+   "missing_cells": 0,
+   "slope_cells": 307174
+  },
+  "540226": {
+   "center": {
+    "latitude": 29.294758,
+    "longitude": 87.23578
+   },
+   "radius_km": 8.0,
+   "tiles": [
+    "N29E087"
+   ],
+   "elevation_m": {
+    "min": 4201,
+    "max": 5358,
+    "mean": 4561.5,
+    "median": 4536
+   },
+   "slope_deg": {
+    "mean_deg": 15.57,
+    "median_deg": 14.74,
+    "p90_deg": 30.28,
+    "max_deg": 66.4
+   },
+   "slope_bands": {
+    "lt15": 0.5075,
+    "b15_30": 0.3883,
+    "b30_45": 0.0997,
+    "ge45": 0.0045
+   },
+   "valid_cells": 309920,
+   "missing_cells": 0,
+   "slope_cells": 307692
+  },
+  "540227": {
+   "center": {
+    "latitude": 29.431597,
+    "longitude": 88.260517
+   },
+   "radius_km": 8.0,
+   "tiles": [
+    "N29E088"
+   ],
+   "elevation_m": {
+    "min": 3884,
+    "max": 5358,
+    "mean": 4252.1,
+    "median": 4195
+   },
+   "slope_deg": {
+    "mean_deg": 15.06,
+    "median_deg": 14.47,
+    "p90_deg": 29.06,
+    "max_deg": 59.38
+   },
+   "slope_bands": {
+    "lt15": 0.5143,
+    "b15_30": 0.4021,
+    "b30_45": 0.0825,
+    "ge45": 0.0011
+   },
+   "valid_cells": 310440,
+   "missing_cells": 0,
+   "slope_cells": 308210
+  },
+  "540228": {
+   "center": {
+    "latitude": 29.106627,
+    "longitude": 89.263618
+   },
+   "radius_km": 8.0,
+   "tiles": [
+    "N29E089"
+   ],
+   "elevation_m": {
+    "min": 3873,
+    "max": 5482,
+    "mean": 4202.1,
+    "median": 4101
+   },
+   "slope_deg": {
+    "mean_deg": 15.84,
+    "median_deg": 16.03,
+    "p90_deg": 31.63,
+    "max_deg": 60.85
+   },
+   "slope_bands": {
+    "lt15": 0.4759,
+    "b15_30": 0.3939,
+    "b30_45": 0.1272,
+    "ge45": 0.003
+   },
+   "valid_cells": 309400,
+   "missing_cells": 0,
+   "slope_cells": 307174
+  },
+  "540229": {
+   "center": {
+    "latitude": 29.230299,
+    "longitude": 89.843207
+   },
+   "radius_km": 8.0,
+   "tiles": [
+    "N29E089"
+   ],
+   "elevation_m": {
+    "min": 3746,
+    "max": 5466,
+    "mean": 4404.3,
+    "median": 4378
+   },
+   "slope_deg": {
+    "mean_deg": 22.6,
+    "median_deg": 23.37,
+    "p90_deg": 35.15,
+    "max_deg": 70.97
+   },
+   "slope_bands": {
+    "lt15": 0.218,
+    "b15_30": 0.5418,
+    "b30_45": 0.2317,
+    "ge45": 0.0086
+   },
+   "valid_cells": 309920,
+   "missing_cells": 0,
+   "slope_cells": 307692
+  },
+  "540230": {
+   "center": {
+    "latitude": 28.554719,
+    "longitude": 89.683406
+   },
+   "radius_km": 8.0,
+   "tiles": [
+    "N28E089"
+   ],
+   "elevation_m": {
+    "min": 4215,
+    "max": 5791,
+    "mean": 4914.4,
+    "median": 4900
+   },
+   "slope_deg": {
+    "mean_deg": 23.49,
+    "median_deg": 24.26,
+    "p90_deg": 34.42,
+    "max_deg": 71.85
+   },
+   "slope_bands": {
+    "lt15": 0.1873,
+    "b15_30": 0.5553,
+    "b30_45": 0.2512,
+    "ge45": 0.0062
+   },
+   "valid_cells": 307248,
+   "missing_cells": 0,
+   "slope_cells": 305030
+  },
+  "540231": {
+   "center": {
+    "latitude": 28.36409,
+    "longitude": 87.767723
+   },
+   "radius_km": 8.0,
+   "tiles": [
+    "N28E087"
+   ],
+   "elevation_m": {
+    "min": 4038,
+    "max": 6081,
+    "mean": 4625.1,
+    "median": 4424
+   },
+   "slope_deg": {
+    "mean_deg": 15.63,
+    "median_deg": 14.05,
+    "p90_deg": 32.2,
+    "max_deg": 66.2
+   },
+   "slope_bands": {
+    "lt15": 0.5179,
+    "b15_30": 0.3337,
+    "b30_45": 0.1445,
+    "ge45": 0.0038
+   },
+   "valid_cells": 307320,
+   "missing_cells": 0,
+   "slope_cells": 305102
+  },
+  "540232": {
+   "center": {
+    "latitude": 29.768336,
+    "longitude": 84.032826
+   },
+   "radius_km": 8.0,
+   "tiles": [
+    "N29E083",
+    "N29E084"
+   ],
+   "elevation_m": {
+    "min": 4545,
+    "max": 5582,
+    "mean": 4768.5,
+    "median": 4707
+   },
+   "slope_deg": {
+    "mean_deg": 9.9,
+    "median_deg": 7.25,
+    "p90_deg": 23.01,
+    "max_deg": 52.4
+   },
+   "slope_bands": {
+    "lt15": 0.7383,
+    "b15_30": 0.2365,
+    "b30_45": 0.0251,
+    "ge45": 0.0001
+   },
+   "valid_cells": 310881,
+   "missing_cells": 0,
+   "slope_cells": 308649
+  },
+  "540233": {
+   "center": {
+    "latitude": 27.482772,
+    "longitude": 88.906806
+   },
+   "radius_km": 8.0,
+   "tiles": [
+    "N27E088"
+   ],
+   "elevation_m": {
+    "min": 2785,
+    "max": 4849,
+    "mean": 3738.6,
+    "median": 3730
+   },
+   "slope_deg": {
+    "mean_deg": 28.95,
+    "median_deg": 29.75,
+    "p90_deg": 40.36,
+    "max_deg": 73.85
+   },
+   "slope_bands": {
+    "lt15": 0.0864,
+    "b15_30": 0.4242,
+    "b30_45": 0.4549,
+    "ge45": 0.0345
+   },
+   "valid_cells": 304134,
+   "missing_cells": 0,
+   "slope_cells": 301928
+  },
+  "540234": {
+   "center": {
+    "latitude": 28.852416,
+    "longitude": 85.298349
+   },
+   "radius_km": 8.0,
+   "tiles": [
+    "N28E085"
+   ],
+   "elevation_m": {
+    "min": 3982,
+    "max": 5416,
+    "mean": 4462.9,
+    "median": 4417
+   },
+   "slope_deg": {
+    "mean_deg": 18.15,
+    "median_deg": 17.27,
+    "p90_deg": 31.31,
+    "max_deg": 65.75
+   },
+   "slope_bands": {
+    "lt15": 0.406,
+    "b15_30": 0.4717,
+    "b30_45": 0.1186,
+    "ge45": 0.0037
+   },
+   "valid_cells": 308360,
+   "missing_cells": 0,
+   "slope_cells": 306138
+  },
+  "540235": {
+   "center": {
+    "latitude": 28.15595,
+    "longitude": 85.981953
+   },
+   "radius_km": 8.0,
+   "tiles": [
+    "N28E085",
+    "N28E086"
+   ],
+   "elevation_m": {
+    "min": 3210,
+    "max": 6009,
+    "mean": 4551.5,
+    "median": 4552
+   },
+   "slope_deg": {
+    "mean_deg": 28.02,
+    "median_deg": 28.41,
+    "p90_deg": 42.4,
+    "max_deg": 74.08
+   },
+   "slope_bands": {
+    "lt15": 0.1409,
+    "b15_30": 0.4193,
+    "b30_45": 0.3685,
+    "ge45": 0.0714
+   },
+   "valid_cells": 306280,
+   "missing_cells": 0,
+   "slope_cells": 304066
+  },
+  "540236": {
+   "center": {
+    "latitude": 29.328194,
+    "longitude": 85.234622
+   },
+   "radius_km": 8.0,
+   "tiles": [
+    "N29E085"
+   ],
+   "elevation_m": {
+    "min": 4459,
+    "max": 5381,
+    "mean": 4743.3,
+    "median": 4697
+   },
+   "slope_deg": {
+    "mean_deg": 14.77,
+    "median_deg": 15.1,
+    "p90_deg": 26.69,
+    "max_deg": 55.5
+   },
+   "slope_bands": {
+    "lt15": 0.4952,
+    "b15_30": 0.4588,
+    "b30_45": 0.0457,
+    "ge45": 0.0002
+   },
+   "valid_cells": 309920,
+   "missing_cells": 0,
+   "slope_cells": 307692
+  },
+  "540237": {
+   "center": {
+    "latitude": 28.274371,
+    "longitude": 88.518903
+   },
+   "radius_km": 8.0,
+   "tiles": [
+    "N28E088"
+   ],
+   "elevation_m": {
+    "min": 4440,
+    "max": 5312,
+    "mean": 4652.8,
+    "median": 4602
+   },
+   "slope_deg": {
+    "mean_deg": 8.19,
+    "median_deg": 5.31,
+    "p90_deg": 20.02,
+    "max_deg": 50.86
+   },
+   "slope_bands": {
+    "lt15": 0.8185,
+    "b15_30": 0.1702,
+    "b30_45": 0.0113,
+    "ge45": 0.0
+   },
+   "valid_cells": 307320,
+   "missing_cells": 0,
+   "slope_cells": 305102
+  },
+  "540302": {
+   "center": {
+    "latitude": 31.137035,
+    "longitude": 97.178255
+   },
+   "radius_km": 8.0,
+   "tiles": [
+    "N31E097"
+   ],
+   "elevation_m": {
+    "min": 3183,
+    "max": 4871,
+    "mean": 3796.1,
+    "median": 3768
+   },
+   "slope_deg": {
+    "mean_deg": 27.25,
+    "median_deg": 28.54,
+    "p90_deg": 38.56,
+    "max_deg": 67.71
+   },
+   "slope_bands": {
+    "lt15": 0.1269,
+    "b15_30": 0.4337,
+    "b30_45": 0.4238,
+    "ge45": 0.0156
+   },
+   "valid_cells": 315640,
+   "missing_cells": 0,
+   "slope_cells": 313390
+  },
+  "540321": {
+   "center": {
+    "latitude": 31.499534,
+    "longitude": 98.218351
+   },
+   "radius_km": 8.0,
+   "tiles": [
+    "N31E098"
+   ],
+   "elevation_m": {
+    "min": 3384,
+    "max": 5020,
+    "mean": 4129.7,
+    "median": 4103
+   },
+   "slope_deg": {
+    "mean_deg": 27.45,
+    "median_deg": 28.29,
+    "p90_deg": 38.99,
+    "max_deg": 75.92
+   },
+   "slope_bands": {
+    "lt15": 0.1215,
+    "b15_30": 0.4506,
+    "b30_45": 0.3964,
+    "ge45": 0.0315
+   },
+   "valid_cells": 316680,
+   "missing_cells": 0,
+   "slope_cells": 314426
+  },
+  "540322": {
+   "center": {
+    "latitude": 30.859206,
+    "longitude": 98.271191
+   },
+   "radius_km": 8.0,
+   "tiles": [
+    "N30E098"
+   ],
+   "elevation_m": {
+    "min": 3544,
+    "max": 5045,
+    "mean": 4021.6,
+    "median": 3928
+   },
+   "slope_deg": {
+    "mean_deg": 19.71,
+    "median_deg": 19.08,
+    "p90_deg": 33.73,
+    "max_deg": 73.8
+   },
+   "slope_bands": {
+    "lt15": 0.3624,
+    "b15_30": 0.464,
+    "b30_45": 0.1592,
+    "ge45": 0.0144
+   },
+   "valid_cells": 315120,
+   "missing_cells": 0,
+   "slope_cells": 312872
+  },
+  "540323": {
+   "center": {
+    "latitude": 31.213048,
+    "longitude": 96.601259
+   },
+   "radius_km": 8.0,
+   "tiles": [
+    "N31E096"
+   ],
+   "elevation_m": {
+    "min": 3754,
+    "max": 4905,
+    "mean": 4183.3,
+    "median": 4188
+   },
+   "slope_deg": {
+    "mean_deg": 24.79,
+    "median_deg": 26.35,
+    "p90_deg": 35.85,
+    "max_deg": 58.29
+   },
+   "slope_bands": {
+    "lt15": 0.1625,
+    "b15_30": 0.5035,
+    "b30_45": 0.3306,
+    "ge45": 0.0034
+   },
+   "valid_cells": 315552,
+   "missing_cells": 0,
+   "slope_cells": 313302
+  },
+  "540324": {
+   "center": {
+    "latitude": 31.410681,
+    "longitude": 95.597748
+   },
+   "radius_km": 8.0,
+   "tiles": [
+    "N31E095"
+   ],
+   "elevation_m": {
+    "min": 3730,
+    "max": 5066,
+    "mean": 4277.6,
+    "median": 4236
+   },
+   "slope_deg": {
+    "mean_deg": 20.89,
+    "median_deg": 20.37,
+    "p90_deg": 34.09,
+    "max_deg": 65.22
+   },
+   "slope_bands": {
+    "lt15": 0.3054,
+    "b15_30": 0.4994,
+    "b30_45": 0.1888,
+    "ge45": 0.0064
+   },
+   "valid_cells": 316680,
+   "missing_cells": 0,
+   "slope_cells": 314426
+  },
+  "540325": {
+   "center": {
+    "latitude": 30.653038,
+    "longitude": 97.565701
+   },
+   "radius_km": 8.0,
+   "tiles": [
+    "N30E097"
+   ],
+   "elevation_m": {
+    "min": 3033,
+    "max": 4677,
+    "mean": 3716.3,
+    "median": 3681
+   },
+   "slope_deg": {
+    "mean_deg": 26.5,
+    "median_deg": 27.09,
+    "p90_deg": 39.12,
+    "max_deg": 76.57
+   },
+   "slope_bands": {
+    "lt15": 0.1471,
+    "b15_30": 0.4599,
+    "b30_45": 0.3657,
+    "ge45": 0.0273
+   },
+   "valid_cells": 314080,
+   "missing_cells": 0,
+   "slope_cells": 311836
+  },
+  "540326": {
+   "center": {
+    "latitude": 30.053408,
+    "longitude": 96.917893
+   },
+   "radius_km": 8.0,
+   "tiles": [
+    "N29E096",
+    "N29E097",
+    "N30E096",
+    "N30E097"
+   ],
+   "elevation_m": {
+    "min": 3123,
+    "max": 5374,
+    "mean": 4247.7,
+    "median": 4238
+   },
+   "slope_deg": {
+    "mean_deg": 25.41,
+    "median_deg": 26.22,
+    "p90_deg": 38.78,
+    "max_deg": 73.75
+   },
+   "slope_bands": {
+    "lt15": 0.1985,
+    "b15_30": 0.4262,
+    "b30_45": 0.3503,
+    "ge45": 0.0251
+   },
+   "valid_cells": 312000,
+   "missing_cells": 0,
+   "slope_cells": 309764
+  },
+  "540327": {
+   "center": {
+    "latitude": 29.671335,
+    "longitude": 97.840532
+   },
+   "radius_km": 8.0,
+   "tiles": [
+    "N29E097"
+   ],
+   "elevation_m": {
+    "min": 3754,
+    "max": 5454,
+    "mean": 4394.9,
+    "median": 4373
+   },
+   "slope_deg": {
+    "mean_deg": 27.9,
+    "median_deg": 29.38,
+    "p90_deg": 38.54,
+    "max_deg": 76.05
+   },
+   "slope_bands": {
+    "lt15": 0.1122,
+    "b15_30": 0.4157,
+    "b30_45": 0.4537,
+    "ge45": 0.0184
+   },
+   "valid_cells": 311480,
+   "missing_cells": 0,
+   "slope_cells": 309246
+  },
+  "540328": {
+   "center": {
+    "latitude": 29.686615,
+    "longitude": 98.596444
+   },
+   "radius_km": 8.0,
+   "tiles": [
+    "N29E098"
+   ],
+   "elevation_m": {
+    "min": 3575,
+    "max": 4731,
+    "mean": 4170.8,
+    "median": 4166
+   },
+   "slope_deg": {
+    "mean_deg": 16.56,
+    "median_deg": 16.42,
+    "p90_deg": 26.9,
+    "max_deg": 53.66
+   },
+   "slope_bands": {
+    "lt15": 0.4306,
+    "b15_30": 0.5201,
+    "b30_45": 0.0489,
+    "ge45": 0.0004
+   },
+   "valid_cells": 310960,
+   "missing_cells": 0,
+   "slope_cells": 308728
+  },
+  "540329": {
+   "center": {
+    "latitude": 30.741947,
+    "longitude": 95.823418
+   },
+   "radius_km": 8.0,
+   "tiles": [
+    "N30E095"
+   ],
+   "elevation_m": {
+    "min": 3494,
+    "max": 4968,
+    "mean": 4189.8,
+    "median": 4204
+   },
+   "slope_deg": {
+    "mean_deg": 21.46,
+    "median_deg": 21.79,
+    "p90_deg": 32.0,
+    "max_deg": 55.95
+   },
+   "slope_bands": {
+    "lt15": 0.2229,
+    "b15_30": 0.6219,
+    "b30_45": 0.1544,
+    "ge45": 0.0008
+   },
+   "valid_cells": 313995,
+   "missing_cells": 0,
+   "slope_cells": 311751
+  },
+  "540330": {
+   "center": {
+    "latitude": 30.933849,
+    "longitude": 94.707504
+   },
+   "radius_km": 8.0,
+   "tiles": [
+    "N30E094",
+    "N31E094"
+   ],
+   "elevation_m": {
+    "min": 3560,
+    "max": 5259,
+    "mean": 4303.3,
+    "median": 4290
+   },
+   "slope_deg": {
+    "mean_deg": 26.87,
+    "median_deg": 27.57,
+    "p90_deg": 37.85,
+    "max_deg": 70.96
+   },
+   "slope_bands": {
+    "lt15": 0.1085,
+    "b15_30": 0.4944,
+    "b30_45": 0.3849,
+    "ge45": 0.0123
+   },
+   "valid_cells": 314600,
+   "missing_cells": 0,
+   "slope_cells": 312354
+  },
+  "540402": {
+   "center": {
+    "latitude": 29.653732,
+    "longitude": 94.360987
+   },
+   "radius_km": 8.0,
+   "tiles": [
+    "N29E094"
+   ],
+   "elevation_m": {
+    "min": 2957,
+    "max": 4931,
+    "mean": 3590.4,
+    "median": 3462
+   },
+   "slope_deg": {
+    "mean_deg": 20.67,
+    "median_deg": 21.84,
+    "p90_deg": 38.98,
+    "max_deg": 73.95
+   },
+   "slope_bands": {
+    "lt15": 0.3973,
+    "b15_30": 0.2819,
+    "b30_45": 0.2871,
+    "ge45": 0.0337
+   },
+   "valid_cells": 310960,
+   "missing_cells": 0,
+   "slope_cells": 308728
+  },
+  "540421": {
+   "center": {
+    "latitude": 29.88447,
+    "longitude": 93.246515
+   },
+   "radius_km": 8.0,
+   "tiles": [
+    "N29E093"
+   ],
+   "elevation_m": {
+    "min": 3373,
+    "max": 5533,
+    "mean": 4334.6,
+    "median": 4366
+   },
+   "slope_deg": {
+    "mean_deg": 29.32,
+    "median_deg": 32.16,
+    "p90_deg": 43.15,
+    "max_deg": 76.48
+   },
+   "slope_bands": {
+    "lt15": 0.1676,
+    "b15_30": 0.2561,
+    "b30_45": 0.5073,
+    "ge45": 0.069
+   },
+   "valid_cells": 312000,
+   "missing_cells": 0,
+   "slope_cells": 309764
+  },
+  "540422": {
+   "center": {
+    "latitude": 29.213811,
+    "longitude": 94.213679
+   },
+   "radius_km": 8.0,
+   "tiles": [
+    "N29E094"
+   ],
+   "elevation_m": {
+    "min": 2912,
+    "max": 5289,
+    "mean": 3648.9,
+    "median": 3584
+   },
+   "slope_deg": {
+    "mean_deg": 25.34,
+    "median_deg": 28.5,
+    "p90_deg": 42.29,
+    "max_deg": 78.22
+   },
+   "slope_bands": {
+    "lt15": 0.2814,
+    "b15_30": 0.2577,
+    "b30_45": 0.4003,
+    "ge45": 0.0605
+   },
+   "valid_cells": 309920,
+   "missing_cells": 0,
+   "slope_cells": 307692
+  },
+  "540423": {
+   "center": {
+    "latitude": 29.32573,
+    "longitude": 95.332245
+   },
+   "radius_km": 8.0,
+   "tiles": [
+    "N29E095"
+   ],
+   "elevation_m": {
+    "min": 640,
+    "max": 3718,
+    "mean": 1840.7,
+    "median": 1877
+   },
+   "slope_deg": {
+    "mean_deg": 30.69,
+    "median_deg": 31.96,
+    "p90_deg": 44.11,
+    "max_deg": 74.51
+   },
+   "slope_bands": {
+    "lt15": 0.1106,
+    "b15_30": 0.3192,
+    "b30_45": 0.4858,
+    "ge45": 0.0844
+   },
+   "valid_cells": 310440,
+   "missing_cells": 0,
+   "slope_cells": 308210
+  },
+  "540424": {
+   "center": {
+    "latitude": 29.858771,
+    "longitude": 95.768151
+   },
+   "radius_km": 8.0,
+   "tiles": [
+    "N29E095"
+   ],
+   "elevation_m": {
+    "min": 2688,
+    "max": 5308,
+    "mean": 3699.7,
+    "median": 3686
+   },
+   "slope_deg": {
+    "mean_deg": 31.4,
+    "median_deg": 33.39,
+    "p90_deg": 48.72,
+    "max_deg": 75.68
+   },
+   "slope_bands": {
+    "lt15": 0.1644,
+    "b15_30": 0.2399,
+    "b30_45": 0.432,
+    "ge45": 0.1637
+   },
+   "valid_cells": 312000,
+   "missing_cells": 0,
+   "slope_cells": 309764
+  },
+  "540425": {
+   "center": {
+    "latitude": 28.660244,
+    "longitude": 97.465002
+   },
+   "radius_km": 8.0,
+   "tiles": [
+    "N28E097"
+   ],
+   "elevation_m": {
+    "min": 2208,
+    "max": 5093,
+    "mean": 3669.9,
+    "median": 3765
+   },
+   "slope_deg": {
+    "mean_deg": 33.31,
+    "median_deg": 34.58,
+    "p90_deg": 47.25,
+    "max_deg": 83.23
+   },
+   "slope_bands": {
+    "lt15": 0.0867,
+    "b15_30": 0.2541,
+    "b30_45": 0.5173,
+    "ge45": 0.1418
+   },
+   "valid_cells": 308360,
+   "missing_cells": 0,
+   "slope_cells": 306138
+  },
+  "540426": {
+   "center": {
+    "latitude": 29.0446,
+    "longitude": 93.073429
+   },
+   "radius_km": 8.0,
+   "tiles": [
+    "N28E092",
+    "N28E093",
+    "N29E092",
+    "N29E093"
+   ],
+   "elevation_m": {
+    "min": 2899,
+    "max": 5221,
+    "mean": 3913.7,
+    "median": 3894
+   },
+   "slope_deg": {
+    "mean_deg": 31.66,
+    "median_deg": 32.45,
+    "p90_deg": 44.78,
+    "max_deg": 74.72
+   },
+   "slope_bands": {
+    "lt15": 0.0789,
+    "b15_30": 0.3248,
+    "b30_45": 0.5001,
+    "ge45": 0.0963
+   },
+   "valid_cells": 308880,
+   "missing_cells": 0,
+   "slope_cells": 306656
+  }
+ }
+}

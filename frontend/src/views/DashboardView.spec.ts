@@ -4,7 +4,7 @@ import { createMemoryHistory, createRouter, RouterView } from 'vue-router'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { api } from '@/api/client'
-import { fetchOverview, fetchOverviewInbox, fetchRegions, type OverviewRisk, type OverviewSnapshot, type RegionDirectory } from '@/api/overview'
+import { fetchOverview, fetchOverviewInbox, fetchRegionBrief, fetchRegions, type OverviewRisk, type OverviewSnapshot, type RegionBrief, type RegionDirectory } from '@/api/overview'
 import { operatorSeat } from '@/api/operatorSeat'
 import type { StreamEvent } from '@/composables/useEventStream'
 import DashboardView from '@/views/DashboardView.vue'
@@ -14,6 +14,7 @@ vi.mock('@/api/overview', async (importOriginal) => ({
   fetchOverview: vi.fn(),
   fetchRegions: vi.fn(),
   fetchOverviewInbox: vi.fn(),
+  fetchRegionBrief: vi.fn(),
 }))
 vi.mock('@/api/client', () => ({ api: { agents: vi.fn() } }))
 vi.mock('@/views/MapView.vue', () => ({
@@ -55,7 +56,42 @@ function snapshot(): OverviewSnapshot {
   }
 }
 
-async function render(path = '/dashboard') {
+function briefFixture(regionCode = '540402', overrides: Partial<RegionBrief> = {}): RegionBrief {
+  return {
+    region_code: regionCode, name: regionCode === '540424' ? '波密县' : '巴宜区', prefecture: '林芝市', code_conflict: false,
+    generated_at: STAMP,
+    history: { status: 'ready', data: {
+      total_events: 14, events: [{ hazard: 'rockfall', label: '崩塌', count: 12 }, { hazard: 'debris_flow', label: '泥石流', count: 2 }],
+      dominant_hazard: '崩塌', peak_month: '7月', peak_year: '2021年', potential_sites: 3, glc_landslides: null,
+      sources: ['sciencedb-road-census'], surveyed_at: '2026-11-21T10:46:44Z', window: '近 10 年（2013-01-01 起）',
+      disclaimer: '公路沿线台账统计（非全县面覆盖）；先验供研判参考，不得据此抬等级',
+      note: '年份和月份统计包含灾种未明确的已发生记录。', zero_classified: false,
+    } },
+    terrain: { status: 'ready', data: {
+      latitude: 29.65, longitude: 94.36, radius_km: 8,
+      elevation_m: { min: 2957, max: 4931, mean: 3590.4, median: 3590 },
+      slope_deg: { mean_deg: 20.67, median_deg: 19.5, p90_deg: 38.98, max_deg: 62.1 },
+      slope_bands: { lt15: 0.3973, b15_30: 0.2819, b30_45: 0.2871, ge45: 0.0337 },
+      valid_cells: 310960, missing_cells: 0, slope_cells: 310000, tiles: ['N29E094'],
+      source: 'Mapzen Terrain Tiles / Skadi · AWS Open Data · 1 arc-second',
+      method: 'Horn 3×3 坡度（度）；1 角秒（约 30 m）格网；窗口内全部有效格点参与统计，空洞不插值。',
+      window_note: '以县域行政中心点为圆心、半径 8 km；非全县范围。', computed_at: STAMP,
+    } },
+    literature: { status: 'ready', data: [{
+      document: 'general', title: '西藏自治区地质灾害危险性评估报告编制及审查技术要求（试行）', publication: '导入的试行文本',
+      locator: '转换版第 25 页', section: '第二章 4.1 地质灾害类型特征', topic: '崩塌调查要素',
+      application: '核查危岩位置和堆积体记录。', scope: 'reference_only',
+    }] },
+    precip: { status: 'ready', data: {
+      station_id: 'PR-540121-01', source: 'CHM_PRE V2.1.1', dataset: 'precip-daily',
+      years: ['2020', '2021', '2022'], months: 36, complete_months: 36, days: 1096,
+    } },
+    gaps: [], sources: [{ name: '区划目录', note: 'test' }, { name: '历史灾害画像', note: 'test' }],
+    ...overrides,
+  }
+}
+
+async function render(path = '/dashboard', options: { main?: boolean } = {}) {
   const empty = { template: '<span />' }
   const router = createRouter({
     history: createMemoryHistory(),
@@ -66,7 +102,7 @@ async function render(path = '/dashboard') {
     ],
   })
   await router.push(path)
-  const wrapper = mount(RouterView, {
+  const wrapper = mount(options.main ? { template: '<div class="main-content"><RouterView /></div>' } : RouterView, {
     global: { plugins: [router], stubs: { 'a-drawer': true, 'a-button': { template: '<button><slot name="icon" /><slot /></button>' } } },
   })
   await flushPromises()
@@ -78,6 +114,7 @@ beforeEach(() => {
   vi.mocked(fetchOverview).mockReset().mockResolvedValue(snapshot())
   vi.mocked(api.agents).mockReset().mockResolvedValue({ online: 0, items: [], gateway_counters: {} })
   vi.mocked(fetchOverviewInbox).mockReset().mockResolvedValue({ status: 'empty', as_of: STAMP, data: { total: 0, items: [] } })
+  vi.mocked(fetchRegionBrief).mockReset().mockImplementation((code: string) => Promise.resolve(briefFixture(code)))
   stream.events.value = []
   stream.connected.value = false
   Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true })
@@ -370,5 +407,88 @@ describe('态势总览', () => {
     Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true })
     await vi.advanceTimersByTimeAsync(15_000)
     expect(fetchOverview).toHaveBeenCalledTimes(2)
+  })
+
+  it('区域简报随选区加载，切换区划时旧简报与迟到响应不会串用', async () => {
+    let releaseFirst!: (brief: RegionBrief) => void
+    let releaseSecond!: (brief: RegionBrief) => void
+    vi.mocked(fetchRegionBrief).mockImplementation((code: string) => new Promise<RegionBrief>((resolve) => {
+      if (code === '540402') releaseFirst = resolve
+      else releaseSecond = resolve
+    }))
+    const { wrapper, router } = await render('/dashboard?region=540402')
+    expect(fetchRegionBrief).toHaveBeenCalledWith('540402', expect.any(AbortSignal))
+    const firstSignal = vi.mocked(fetchRegionBrief).mock.calls[0]![1]
+    expect(wrapper.get('[data-testid="region-brief"]').text()).toContain('正在读取')
+    await router.push('/dashboard?region=540424')
+    await flushPromises()
+    expect(firstSignal.aborted).toBe(true)
+    releaseFirst(briefFixture('540402'))
+    await flushPromises()
+    expect(wrapper.get('[data-testid="region-brief"]').text()).not.toContain('14 起')
+    expect(wrapper.get('[data-testid="region-brief"]').text()).toContain('正在读取')
+    const bomi = briefFixture('540424')
+    releaseSecond(briefFixture('540424', { history: { status: 'ready', data: {
+      ...bomi.history.data!, total_events: 47,
+      events: [{ hazard: 'debris_flow', label: '泥石流', count: 30 }, { hazard: 'rockfall', label: '崩塌', count: 17 }],
+      dominant_hazard: '泥石流',
+    } } }))
+    await flushPromises()
+    expect(wrapper.get('[data-testid="brief-facts"]').text()).toContain('47 起')
+    expect(wrapper.get('[data-testid="brief-facts"]').text()).toContain('以泥石流为主')
+    wrapper.unmount()
+  })
+
+  it('区域简报读取失败可原地重试，重试前保留已读取的内容', async () => {
+    const { wrapper } = await render('/dashboard?region=540402')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="brief-facts"]').text()).toContain('14 起')
+    const updated = briefFixture('540402')
+    updated.terrain = { status: 'ready', data: {
+      ...updated.terrain.data!, slope_deg: { mean_deg: 31.2, median_deg: 30, p90_deg: 45, max_deg: 70 },
+    } }
+    vi.mocked(fetchRegionBrief).mockRejectedValueOnce(new Error('down')).mockResolvedValueOnce(updated)
+    await wrapper.get('[data-testid="dashboard-refresh"]').trigger('click')
+    await flushPromises()
+    const brief = wrapper.get('[data-testid="region-brief"]')
+    expect(brief.text()).toContain('区域简报更新失败，显示上次读取结果')
+    expect(wrapper.get('[data-testid="brief-facts"]').text()).toContain('20.7°')
+    await brief.get('.brief__notice button').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="brief-facts"]').text()).toContain('31.2°')
+    expect(wrapper.get('[data-testid="region-brief"]').text()).not.toContain('更新失败')
+    wrapper.unmount()
+  })
+
+  it('手机上选区后简报到达时回到区划详情顶部，用户已开始滚动则不再调整', async () => {
+    const scroll = vi.fn()
+    const original = HTMLElement.prototype.scrollIntoView
+    HTMLElement.prototype.scrollIntoView = scroll
+    try {
+      let release!: (brief: RegionBrief) => void
+      vi.mocked(fetchRegionBrief).mockImplementation(() => new Promise<RegionBrief>((resolve) => { release = resolve }))
+      const { wrapper, router } = await render('/dashboard', { main: true })
+      await router.push('/dashboard?region=540402')
+      await flushPromises()
+      release(briefFixture('540402'))
+      await flushPromises()
+      expect(scroll).toHaveBeenCalledTimes(1)
+      expect((scroll.mock.instances[0] as HTMLElement).dataset.testid).toBe('overview-selection')
+      expect(scroll).toHaveBeenCalledWith({ block: 'start' })
+      wrapper.unmount()
+
+      scroll.mockReset()
+      vi.mocked(fetchRegionBrief).mockImplementation(() => new Promise<RegionBrief>((resolve) => { release = resolve }))
+      const second = await render('/dashboard', { main: true })
+      await second.router.push('/dashboard?region=540424')
+      await flushPromises()
+      second.wrapper.get('.main-content').element.dispatchEvent(new Event('wheel'))
+      release(briefFixture('540424'))
+      await flushPromises()
+      expect(scroll).not.toHaveBeenCalled()
+      second.wrapper.unmount()
+    } finally {
+      HTMLElement.prototype.scrollIntoView = original
+    }
   })
 })

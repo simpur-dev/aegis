@@ -10,6 +10,20 @@ export async function stubOverview(page: Page, drills = 0) {
   }))
   const asOf = '2026-11-30T10:00:00Z'
   const empty = <T>(data: T) => ({ status: 'empty' as const, as_of: asOf, data })
+  await page.route('**/api/v1/overview/regions/*/brief', route => {
+    const code = decodeURIComponent(new URL(route.request().url()).pathname.split('/').at(-2) ?? '')
+    const gap = (reason: string) => ({ status: 'empty' as const, reason, data: null })
+    const gaps = [
+      '该县区暂无历史灾害画像（数据集未覆盖或尚未导入）',
+      '驻地周边地形摘要未覆盖该县区。',
+      '当前历史降水档案未覆盖该县区。',
+    ]
+    return route.fulfill({ json: {
+      region_code: code, name: code, prefecture: '', code_conflict: false, generated_at: asOf,
+      history: gap(gaps[0]), terrain: gap(gaps[1]), literature: gap('暂无适用方法参考。'), precip: gap(gaps[2]),
+      gaps, sources: [{ name: '区划目录', note: 'DataV 行政区划边界，仅用于县区定位' }],
+    } })
+  })
   const inboxSection = <T>(data: T) => ({ status: drills ? 'ready' as const : 'empty' as const, as_of: asOf, data })
   const counts = { field: 0, drill: 0, replay: 0, unverified: 0 }
   const snapshot = {
